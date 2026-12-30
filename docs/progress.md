@@ -1,0 +1,37 @@
+# NeoTS2 Native DXR Renderer — Progress
+
+Snapshot: 2026-12-30 audit pass against upstream `main` @ `1b67a931c3cab7180922a30505b5bc3db409cb8b`.
+Branch: `feature/native-dxr-renderer` (local only; nothing pushed).
+
+Status labels: `NOT STARTED` · `IN PROGRESS` · `BLOCKED` · `IMPLEMENTED — NOT VERIFIED` · `VERIFIED` · `REGRESSION`
+
+| Milestone | Status | Evidence / notes |
+| --- | --- | --- |
+| M0 — Upstream audit (source-backed) | `VERIFIED` (audit only) | `docs/upstream-audit.md`, `docs/renderer-interface-coverage.md`, `docs/scene-to-dxr-map.md` |
+| M0 — Architecture decision | `VERIFIED` (decision written) | `docs/dxr-integration-decision.md` → **Strategy C** |
+| M0 — Hardware/toolchain inventory | `VERIFIED` | `docs/hardware-capabilities.md` (+ D3D12 probe output) |
+| M0 — Build baseline of unmodified upstream | `NOT STARTED` — prerequisites missing | SDL 3.4.22-patched and FreeType 2.13 are not installed on this machine; see `docs/baseline.md` |
+| M0 — Runtime baseline (menu / neighborhood / lot / live mode) | `NOT STARTED` | Game data located (Steam *The Sims Legacy Collection*); no isolated test save folder created yet |
+| M1 — Isolated native DXR dispatch smoke test | `NOT STARTED` | Only a read-only capability probe exists (`tools/dxr_probe/`, outside this repo) |
+| M2 — Native renderer window/presentation prototype | `NOT STARTED` | Blocked on M0 decision review + M1 |
+| M3+ | `NOT STARTED` | See milestone table in the engineering prompt §9 |
+
+## What was actually done in this pass
+
+1. Cloned `https://github.com/Asli-s/NeoTS2` into `neots2-rtx/`; recorded commit, branch, clean tree.
+2. Read README, BUILDING, LICENSE, CONTRIBUTING-relevant text, `CMakeLists.txt` renderer/SDL/shader sections, `third_party/sdl/README.md` and the patch marker lines.
+3. Audited `src/render/irenderer.hpp`, `make_renderer.*`, `renderer.*`, `renderer_internals.hpp`, `frame_plan.*`, `mesh_pack.*`, `shared_state.*`, `src/scene/scene.hpp`, `src/platform/sdl3/platform_sdl3.cpp`, `app/main.cpp`, `app/open_renderer.cpp`, `app/menu.cpp`, `app/launcher/*`.
+4. Confirmed against the public SDL 3.4.22 header (`include/SDL3/SDL_gpu.h` at tag `release-3.4.22`, commit `4efb4a0d95e8187a77f2574d197e6843e483c5bf`) that no documented native D3D12 interop exists in SDL GPU.
+5. Built and ran a read-only D3D12 capability probe (`D3D12CreateDevice`, `CheckFeatureSupport`) on the RTX 2070; recorded DXR tier, shader model, binding tier, debug layer availability.
+6. Wrote the Milestone 0 documents listed in the table above.
+
+## What was **not** done
+
+- No build of NeoTS2, SDL, or FreeType was attempted (prerequisites missing; see `docs/baseline.md`).
+- No game was launched; no screenshot or baseline behaviour was captured.
+- No renderer source code was modified. The only non-doc artifact is the probe under `tools/dxr_probe/` (untracked, outside the clone).
+- No commits were pushed.
+
+## Next smallest task
+
+Install the two missing prerequisites (patched SDL 3.4.22 and FreeType 2.13) and produce the unmodified-upstream build per `docs/baseline.md`, then capture the baseline acceptance evidence. Acceptance: `neots2.exe` + `neots2-launcher.exe` build clean, launcher opens, one neighborhood and one furnished lot load, screenshot + log stored.

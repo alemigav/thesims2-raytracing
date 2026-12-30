@@ -1,0 +1,137 @@
+# IRenderer Interface Coverage Matrix
+
+Source: `src/render/irenderer.hpp` @ `1b67a931c3cab7180922a30505b5bc3db409cb8b` (497 lines).
+Regenerate with: parse every `virtual` declaration in that header; re-run whenever upstream changes (prompt §20.1).
+
+## Summary
+
+| Metric | Count |
+| --- | --- |
+| `virtual` declarations in `irenderer.hpp` (incl. 5 `= default` dtors and nested helper bases) | 106 |
+| Pure virtual (`= 0`) | 69 |
+| Default implementation (inline body) | 32 |
+| `= default` destructor | 5 |
+| Native DXR backend methods implemented | **0** (`NOT STARTED`) |
+
+**Key finding for capability semantics:** in this checkout the engine reads only six `Capabilities` fields outside the renderer implementations: `keptFrames` (`app/game_graphics.cpp:145`), `projectedShadows` (`app/game_graphics.cpp:300-301`, `app/lot_view.hpp:580`, `src/render/frame_plan.cpp:687`), `threadedPrepare` (`app/game_lot_load.cpp:548`, `app/game_snow.cpp:87`, `app/game_surroundings.cpp:1000`, `app/imposter_baker.cpp:80,221`), `blockTextures` (`app/game_surroundings.cpp:1012`), `refill` (`app/game_surroundings.cpp:1380`), `mostSmoothEdgeSamples` (`app/menu.cpp:282`). The other eight fields (`bumpMapping`, `floorWallNormalMapping`, `waterReflection`, `terrainLayers`, `gpuSkinning`, `anisotropic`, `offscreen`, `maxTextureSize`) are set by the renderers themselves (see `src/render/gl/gl_renderer.cpp:89-95`) and are **not** consulted by app code — the renderer is expected to honour the corresponding setting itself ("A renderer given a setting it lacks leaves it alone", `irenderer.hpp:41`). A false capability never removes the obligation to implement a pure method.
+
+## Threading / ownership requirements (from the contract comments)
+
+- `prepare(scene)` may run on a worker thread when `capabilities().threadedPrepare` is true and must then upload on that thread (`irenderer.hpp:120-122`; the SDL renderer shares its single device under `geometryLock_`, `renderer.hpp:799-803`; app uses `std::async`).
+- `prepareAddition`, `prepareImposterTextures` likewise (`irenderer.hpp:258-268,349-354`).
+- Everything else is called from the game/drawing thread.
+- `Prepared`, `Addition`, `Pictures`, `ImposterTextures` are opaque renderer-owned handles; `Prepared`/`Addition` are only handed back to the renderer that made them (`irenderer.hpp:98-114`).
+
+## Table
+
+Columns: header line | declaration | pure/default | renderer-typed call sites found in `app/` + `src/` (regex on lines mentioning `renderer`; excludes `src/render/renderer*`, `src/render/gl/`, `shared_state.*`; an upper bound used to rank effort) | capability guard(s) | native backend status | unsupported behaviour / test — the last three columns are filled in as the native backend is implemented (all currently `NOT IMPLEMENTED` / not defined).
+
+| Line | Declaration | Kind | Call-site density | Capability guard | Native implementation | Unsupported behaviour / test |
+| --- | --- | --- | --- | --- | --- | --- |
+<!-- rows generated from irenderer.hpp; regenerate after upstream changes -->
+| 78 | `~IRenderer() = default` | default-decl | 0 in 0 files; — | — | NOT IMPLEMENTED | — |
+| 87 | `~PreparedBase() = default` | default-decl | 0 in 0 files; — | — | NOT IMPLEMENTED | — |
+| 90 | `void releaseSome(std::size_t textures) = 0` | pure | 0 in 0 files; — | — | NOT IMPLEMENTED | — |
+| 116 | `Capabilities capabilities() const = 0` | pure | 12 in 7 files; `app/game_graphics.cpp`:3, `app/game_surroundings.cpp`:3 | read by app (see above) | NOT IMPLEMENTED | — |
+| 122 | `Prepared prepare(const scene::Scene& scene) const = 0` | pure | 4 in 4 files; `app/game_lot_dialogs.cpp`:1, `app/game_lot_load.cpp`:1 | `threadedPrepare` | NOT IMPLEMENTED | — |
+| 124 | `void upload(Prepared prepared) = 0` | pure | 3 in 2 files; `app/game_neighborhood.cpp`:2, `app/main.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 126 | `Prepared swap(Prepared prepared) = 0` | pure | 2 in 1 files; `app/game_lot_load.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 129 | `bool uploaded() = 0` | pure | 4 in 2 files; `app/menu.cpp`:3, `app/game_create_sim.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 132 | `void show(std::vector<std::uint8_t> visible) = 0` | pure | 54 in 26 files; `app/game_sim_pictures.cpp`:11, `app/portraits.cpp`:5 | — | NOT IMPLEMENTED | — |
+| 133 | `bool posedInView(std::size_t instance, const Camera& camera, unsigned width, unsigned height) const = 0` | pure | 1 in 1 files; `app/sims_in_view.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 136 | `void setSprites(const std::vector<std::pair<int, const scene::Image*>>& images) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 138 | `void setClearColor(float r, float g, float b) = 0` | pure | 2 in 2 files; `app/game_neighborhood.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 141 | `void showSprites(std::vector<Sprite>& sprites, bool scene = true) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 144 | `void showParticles(std::vector<scene::ParticleVertex>& vertices, std::vector<ParticleBatch>& batches) = 0` | pure | 3 in 1 files; `app/game_effects.cpp`:3 | — | NOT IMPLEMENTED | — |
+| 147 | `void setSpriteScale(float scale) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 151 | `bool draw(const Camera& camera) = 0` | pure | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 154 | `bool deviceLost() const` | default-body | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 157 | `bool drawToFile(const Camera& camera, unsigned width, unsigned height, const std::filesystem::path& path) = 0` | pure | 3 in 2 files; `app/menu.cpp`:2, `app/main.cpp`:1 | `offscreen` | NOT IMPLEMENTED | — |
+| 159 | `std::optional<scene::Image> drawViewToImage(const Camera& camera, unsigned width, unsigned height) = 0` | pure | 3 in 1 files; `app/game_snapshot.cpp`:3 | `offscreen` | NOT IMPLEMENTED | — |
+| 166 | `std::optional<scene::Image> drawInstancesToImage(const Camera& camera, unsigned width, unsigned height, std…` | pure | 8 in 4 files; `app/portraits.cpp`:5, `app/game_decorations.cpp`:1 | `offscreen` | NOT IMPLEMENTED | — |
+| 182 | `bool makePreparedLevels(Prepared& scene, std::size_t textures)` | default-body | 1 in 1 files; `app/imposter_baker.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 189 | `void releasePictureTargets()` | default-body | 1 in 1 files; `app/game_surroundings.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 193 | `~PicturesBase() = default` | default-decl | 0 in 0 files; — | — | NOT IMPLEMENTED | — |
+| 199 | `Pictures startPreparedImages(Prepared& scene, const std::vector<PreparedShot>& shots)` | default-body | 1 in 1 files; `app/imposter_baker.cpp`:1 | `offscreen`? | NOT IMPLEMENTED | — |
+| 206 | `std::optional<std::vector<scene::Image>> takePreparedImages(PicturesBase& pictures)` | default-body | 1 in 1 files; `app/imposter_baker.cpp`:1 | `offscreen`? | NOT IMPLEMENTED | — |
+| 212 | `std::string backend() const = 0` | pure | 0 in 0 files; — | — | NOT IMPLEMENTED | — |
+| 214 | `std::string device() const = 0` | pure | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 217 | `void benchmark(const Camera& camera, unsigned width, unsigned height, int frames) = 0` | pure | 1 in 1 files; `app/main.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 221 | `void setJoints(std::size_t instance, const std::vector<scene::Transform>& joints) = 0` | pure | 7 in 3 files; `app/portraits.cpp`:5, `app/game_sim_pictures.cpp`:1 | `gpuSkinning` (contract-level) | NOT IMPLEMENTED | — |
+| 224 | `void setMorphWeights(std::size_t instance, const std::vector<float>& weights) = 0` | pure | 7 in 3 files; `app/portraits.cpp`:5, `app/game_sim_pictures.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 227 | `void setEyes(std::size_t instance, const std::array<float, 4>& eyes) = 0` | pure | 6 in 2 files; `app/portraits.cpp`:5, `app/lot_view.hpp`:1 | — | NOT IMPLEMENTED | — |
+| 229 | `void setPlace(std::size_t instance, const scene::Transform& transform) = 0` | pure | 13 in 8 files; `app/game_decorations.cpp`:3, `app/game_effects.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 232 | `void setMaterials(std::size_t instance, std::vector<int> materials) = 0` | pure | 3 in 3 files; `app/game_recolour_window.cpp`:1, `app/main.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 235 | `void addMaterials(const scene::Scene& scene) = 0` | pure | 38 in 17 files; `app/game_effects.cpp`:6, `app/game_recolour_window.cpp`:4 | — | NOT IMPLEMENTED | — |
+| 236 | `void changeMaterials(const scene::Scene& scene, const std::vector<int>& indexes) = 0` | pure | 2 in 1 files; `app/game_recolour_window.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 238 | `void addMeshes(const scene::Scene& scene) = 0` | pure | 24 in 16 files; `app/game_sim_pictures.cpp`:4, `app/family_picture_save.cpp`:3 | — | NOT IMPLEMENTED | — |
+| 241 | `std::size_t imagesUploaded() const` | default-body | 1 in 1 files; `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 244 | `void replaceMeshes(const scene::Scene& scene, const std::vector<std::size_t>& indexes) = 0` | pure | 10 in 8 files; `app/game_move_lot.cpp`:2, `app/game_walls.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 247 | `void updateMeshVertices(const scene::Scene& scene, std::size_t mesh, const std::vector<std::pair<std::uint3…` | default-body | 6 in 5 files; `app/game_walls.cpp`:2, `app/game_create_sim_face_sliders.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 255 | `~AdditionBase() = default` | default-decl | 0 in 0 files; — | — | NOT IMPLEMENTED | — |
+| 263 | `Addition prepareAddition(const scene::Scene& add, const std::vector<int>& shared, bool removable) const` | default-body | 0 in 0 files; — | `threadedPrepare` | NOT IMPLEMENTED | — |
+| 271 | `void leaveOutPrepared(Addition& addition, const std::vector<std::size_t>& positions) const` | default-body | 1 in 1 files; `app/game_surroundings.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 278 | `void addPrepared(const scene::Scene& scene, Addition addition)` | default-body | 2 in 2 files; `app/game_snow.cpp`:1, `app/game_surroundings.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 285 | `bool releaseUploaded(const std::vector<std::size_t>& meshes, const std::vector<int>& images, const std::vec…` | default-body | 2 in 2 files; `app/game_surroundings.cpp`:1, `app/menu.cpp`:1 | `refill` | NOT IMPLEMENTED | — |
+| 294 | `bool refillPrepared(Addition addition, std::size_t firstMesh, std::size_t firstMaterial, const std::vector<…` | default-body | 1 in 1 files; `app/game_surroundings.cpp`:1 | `refill` | NOT IMPLEMENTED | — |
+| 305 | `void setInstance(const scene::Scene& scene, std::size_t index) = 0` | pure | 43 in 15 files; `app/game_snow.cpp`:10, `app/game_sim_pictures.cpp`:9 | — | NOT IMPLEMENTED | — |
+| 307 | `void setLights(const scene::Scene& scene, std::size_t index) = 0` | pure | 4 in 3 files; `app/main.cpp`:2, `app/lot_daylight.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 310 | `void replaceLightSets(const scene::Scene& scene) = 0` | pure | 1 in 1 files; `app/lot_daylight.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 314 | `void setImages(const scene::Scene& scene, const std::vector<int>& indexes, bool fade = false, bool levels =…` | pure | 9 in 6 files; `app/game_recolour_window.cpp`:3, `app/game_surroundings.cpp`:2 | `refill`/`keptFrames` no; fade path | NOT IMPLEMENTED | — |
+| 318 | `void setImagePixels(int index, const scene::Image& image) = 0` | pure | 1 in 1 files; `app/tv_stations.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 320 | `void setLightMapFade(float fade) = 0` | pure | 3 in 1 files; `app/lot_daylight.cpp`:3 | — | NOT IMPLEMENTED | — |
+| 322 | `void setLightMapFadeFrom(const std::map<int, scene::Image>& images) = 0` | pure | 1 in 1 files; `app/lot_daylight.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 325 | `void setSkybox(const std::vector<scene::Image>& faces) = 0` | pure | 1 in 1 files; `app/lot_daylight.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 328 | `void setTerrainLightMap(const scene::Image& lightMap) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 332 | `void setTerrainGround(const scene::PaintedTerrain&)` | default-body | 1 in 1 files; `app/game_move_lot.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 335 | `void setSeaLight(float)` | default-body | 1 in 1 files; `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 339 | `void setNeighborhoodSky(const std::vector<scene::Image>& faces) = 0` | pure | 2 in 2 files; `app/game_lot_load.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 342 | `void setSurroundings(const scene::Scene& scene) = 0` | pure | 1 in 1 files; `app/game_surroundings.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 346 | `~ImposterTexturesBase() = default` | default-decl | 0 in 0 files; — | — | NOT IMPLEMENTED | — |
+| 351 | `ImposterTextures prepareImposterTextures(const scene::SharedImages& images) const` | default-body | 1 in 1 files; `app/imposter_baker.cpp`:1 | `threadedPrepare` | NOT IMPLEMENTED | — |
+| 359 | `void addImposters(const scene::Scene& scene, ImposterTextures ahead = {})` | default-body | 4 in 3 files; `app/game_place_lot.cpp`:2, `app/game_move_lot.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 365 | `void setImposterLight(const std::array<float, 3>& light) = 0` | pure | 7 in 4 files; `app/game_lot_load.cpp`:2, `app/game_neighborhood.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 368 | `void setImpostersShown(bool shown) = 0` | pure | 2 in 2 files; `app/game_lot_load.cpp`:1, `app/game_surroundings.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 373 | `void setImposterAlpha(std::uint32_t lot, float alpha) = 0` | pure | 3 in 1 files; `app/game_surroundings.cpp`:3 | — | NOT IMPLEMENTED | — |
+| 376 | `void setImpostersLeftOut(std::set<std::uint32_t> lots) = 0` | pure | 6 in 4 files; `app/game_neighborhood.cpp`:3, `app/game_lot_load.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 378 | `void setObjectLighting(std::optional<scene::ObjectLighting> lighting) = 0` | pure | 4 in 3 files; `app/lot_daylight.cpp`:2, `app/game_lot_load.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 382 | `void setTime(float seconds) = 0` | pure | 5 in 3 files; `app/menu.cpp`:3, `app/game_create_sim.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 385 | `void setLotTime(double seconds) = 0` | pure | 2 in 2 files; `app/menu.cpp`:1, `app/lot_view.hpp`:1 | — | NOT IMPLEMENTED | — |
+| 388 | `void setShadowOptions(const scene::objectshadow::Options& options) = 0` | pure | 1 in 1 files; `app/game_graphics.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 390 | `void setReflections(bool on) = 0` | pure | 2 in 1 files; `app/game_graphics.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 392 | `void setWaterReflections(bool on) = 0` | pure | 2 in 1 files; `app/game_graphics.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 395 | `void setSmoothEdges(int samples)` | default-body | 3 in 3 files; `app/game_graphics.cpp`:1, `app/main.cpp`:1 | `mostSmoothEdgeSamples` | NOT IMPLEMENTED | — |
+| 398 | `void setNeighborGrounds(const std::vector<std::array<float, 4>>& lots)` | default-body | 2 in 2 files; `app/game_lot_load.cpp`:1, `app/game_surroundings.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 401 | `void setAmbientOcclusion(float strength)` | default-body | 3 in 3 files; `app/game_graphics.cpp`:1, `app/main.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 404 | `void setAmbientOcclusionHalfSize(bool half)` | default-body | 3 in 3 files; `app/game_graphics.cpp`:1, `app/main.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 406 | `void setFilmEffects(const std::optional<FilmEffects>& effects)` | default-body | 1 in 1 files; `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 409 | `bool holdView(const Camera& camera)` | default-body | 2 in 2 files; `app/game_cutscene.cpp`:1, `app/game_hood_flight.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 411 | `void setHeldView(float strength)` | default-body | 4 in 2 files; `app/game_cutscene.cpp`:2, `app/game_hood_flight.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 412 | `void dropHeldView()` | default-body | 2 in 2 files; `app/game_cutscene.cpp`:1, `app/game_hood_flight.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 415 | `bool drawInset(const Camera& camera, unsigned width, unsigned height)` | default-body | 1 in 1 files; `app/game_picture.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 421 | `void dropInset()` | default-body | 1 in 1 files; `app/game_picture.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 426 | `void setTerrainTiles(float tiles)` | default-body | 2 in 2 files; `app/game_graphics.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 429 | `void setDetailedTrees(bool on)` | default-body | 2 in 2 files; `app/game_graphics.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 431 | `void setSeaReflections(bool on) = 0` | pure | 1 in 1 files; `app/game_effects.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 434 | `void setSpecularHighlights(bool on) = 0` | pure | 1 in 1 files; `app/game_graphics.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 437 | `void setWaitForScreen(bool on) = 0` | pure | 1 in 1 files; `app/game_graphics.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 439 | `double screenRefreshRate() const` | default-body | 2 in 1 files; `app/game_graphics.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 441 | `void setKeepFrames(bool on)` | default-body | 3 in 1 files; `app/game_graphics.cpp`:3 | `keptFrames` | NOT IMPLEMENTED | — |
+| 444 | `bool showAgain()` | default-body | 2 in 1 files; `app/game_graphics.cpp`:2 | `keptFrames` | NOT IMPLEMENTED | — |
+| 447 | `bool drawKept(const Camera& camera)` | default-body | 1 in 1 files; `app/menu.cpp`:1 | `keptFrames` | NOT IMPLEMENTED | — |
+| 451 | `void setBumpMapping(bool on) = 0` | pure | 3 in 3 files; `app/game_graphics.cpp`:1, `app/main.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 454 | `void setMaterialDetailBumps(bool on) = 0` | pure | 1 in 1 files; `app/game_graphics.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 457 | `void setFloorAndWallNormalMapping(bool on) = 0` | pure | 3 in 3 files; `app/game_graphics.cpp`:1, `app/main.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 460 | `void setSoftSkinLight(bool on) = 0` | pure | 1 in 1 files; `app/game_graphics.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 463 | `void setSnowShimmer(bool on) = 0` | pure | 1 in 1 files; `app/game_graphics.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 466 | `void setSnowCursor(std::optional<std::array<float, 3>> ground) = 0` | pure | 1 in 1 files; `app/game_snow.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 469 | `void setSunCasters(std::vector<std::uint8_t> casters) = 0` | pure | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 473 | `void setStreetShadow(int image, const std::array<std::array<float, 4>, 2>& rows) = 0` | pure | 2 in 1 files; `app/game_lot_load.cpp`:2 | — | NOT IMPLEMENTED | — |
+| 476 | `void setShadows(Shadows shadows) = 0` | pure | 1 in 1 files; `app/lot_view.hpp`:1 | `projectedShadows` (via `setShadowOptions`/shadows data) | NOT IMPLEMENTED | — |
+| 478 | `void setHighlight(std::uint32_t object, float ambient) = 0` | pure | 2 in 2 files; `app/game_lot_load.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 481 | `void setCensorBoxes(std::vector<scene::CensorBox> boxes) = 0` | pure | 1 in 1 files; `app/lot_view.hpp`:1 | — | NOT IMPLEMENTED | — |
+| 483 | `void setTileHighlight(std::optional<TileHighlight> highlight) = 0` | pure | 2 in 2 files; `app/game_lot_load.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 486 | `void setShapeColor(std::size_t instance, std::optional<std::array<float, 4>> color) = 0` | pure | 13 in 6 files; `app/game_decorations.cpp`:4, `app/game_surroundings.cpp`:3 | — | NOT IMPLEMENTED | — |
+| 489 | `void setRefusedLook(std::size_t instance, bool on) = 0` | pure | 4 in 3 files; `app/game_recolour_window.cpp`:2, `app/game_walls.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 492 | `void setNoReflection(std::size_t instance, bool on) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
+| 494 | `void setObjectShadow(std::size_t instance, scene::objectshadow::Kind shadow) = 0` | pure | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | NOT IMPLEMENTED | — |
