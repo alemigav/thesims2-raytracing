@@ -11,7 +11,7 @@ Status labels: `NOT STARTED` · `IN PROGRESS` · `BLOCKED` · `IMPLEMENTED — N
 | M0 — Architecture decision | `VERIFIED` (decision written) | `docs/dxr-integration-decision.md` → **Strategy C** |
 | M0 — Hardware/toolchain inventory | `VERIFIED` | `docs/hardware-capabilities.md` (+ D3D12 probe output) |
 | M0 — Build baseline of unmodified upstream | `VERIFIED` | SDL 3.4.22+patch and FreeType 2.13.3 built/installed; NeoTS2 `1b67a931` Release built (exit 0, 0 errors/warnings); artifacts + commands in `docs/baseline.md` §6 |
-| M0 — Runtime baseline (menu / neighborhood / lot / live mode) | `BLOCKED` | Renderer initialises on RTX 2070/D3D12 (1.1 s device, 14.5 s shaders/pipelines) but game data is not loadable: Steam Legacy Collection is FAR-archive based, checkout finds 0 products (`docs/baseline.md` blocker). Next experiment: point at an unpacked (Ultimate Collection layout) install |
+| M0 — Runtime baseline (menu / neighborhood / lot / live mode) | `IN PROGRESS` — menu, neighborhood N001, lot N001_Lot82 renders VERIFIED on SDL GPU/D3D12; live mode + save round-trip + launcher GUI NOT VERIFIED | Unpacked install `…\The Sims 2 Legacy Collection` works (`16 products`, `230 UI packages`, `6 neighborhoods` added to isolated `baseline-save/`); screenshots/logs in project-level `artifacts/baseline/`; see `docs/baseline.md` |
 | M1 — Isolated native DXR dispatch smoke test | `NOT STARTED` | Only a read-only capability probe exists (`tools/dxr_probe/`, outside this repo) |
 | M2 — Native renderer window/presentation prototype | `NOT STARTED` | Blocked on M0 decision review + M1 |
 | M3+ | `NOT STARTED` | See milestone table in the engineering prompt §9 |

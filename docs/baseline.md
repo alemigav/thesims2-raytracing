@@ -1,13 +1,18 @@
 # Baseline — Build and Behaviour of Unmodified Upstream
 
-Status: build step **VERIFIED** (2026-12-30); runtime baseline **BLOCKED** on game-data format.
+Status: build step **VERIFIED**; runtime baseline **PARTIAL — VERIFIED for menu, neighborhood and lot renders; live-mode/save round-trip NOT VERIFIED** (2026-12-30).
 
 - Built unmodified upstream at `1b67a931` (Release, VS 2022 generator, MSVC 14.44, SDK 10.0.26100.0) against SDL 3.4.22 + NeoTS2 D3D12 patch and FreeType 2.13.3 → `neots2.exe`, `neots2-launcher.exe`, 44 `.dxil` shaders, `SDL3.dll`; build log: 0 errors, 0 warnings.
-- Launched `neots2.exe "<install>" --menu --user <isolated> --size 1280 720 --shot menu.png`: the SDL GPU/D3D12 renderer initialised on the RTX 2070 (`renderer: the GPU device took 1.1 s and the shaders and pipelines 14.5 s`, `drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12)`), but the run failed with `0 products in <install>` / `0 UI and text packages` / `error: the main menu's UI script is missing`.
+- Two installs exist on this machine: `…\SteamLibrary\steamapps\common\The Sims Legacy Collection` (Steam, **FAR-archive** format: `Deluxe.far`, `ExpansionPack*.far`, `GameData\Objects\Objects.far`, no `TSData`/`objects.package`) and `…\SteamLibrary\steamapps\common\The Sims 2 Legacy Collection` (unpacked: `Base\TSData`, `EP1..EP9\TSData`, `SP1..SP7\TSData`, 7675 files). The checkout's `findProducts` (`src/content/install.cpp:223-315`) only reads the unpacked layout; the FAR install yields `0 products` / `error: the main menu's UI script is missing`. **Use the unpacked `The Sims 2 Legacy Collection` folder.**
+- With the unpacked install: `16 products … (installed mask 0x37FFF)`, `230 UI and text packages, 13 font faces`, main menu renders (`artifacts/baseline/menu_neighborhoods.png`).
+- With `--add-neighborhoods` the isolated save folder was filled: `6 neighborhoods` (E001, F001, G001, N001, N002, N003, Tutorial).
+- Neighborhood `N001`: `neighborhood 128 x 128 tiles, Temperate, sea level 312.50, 26 lots (26 imposters), 763 plants (763 shown), 72 decorations (72 shown)`, `GPU upload: 1053 copies in 0.51 s, in one batch, video memory: 154 MB used of a 7.1 GB budget` (`artifacts/baseline/neighborhood_N001.png`).
+- Lot `N001_Lot82.package` (`722 objects, 620 walls, 19 roofs, 9 terrain paints`): shot written after 140.4 s wall (first-run catalog reads; GPU device 2.0 s, shaders/pipelines 14.9 s; `GPU upload: 2123 copies in 0.91 s … 166 MB used`; `lot light (day): 0 lamps, 204 windows and doors, 24 rooms in 373.7 ms`) (`artifacts/baseline/lot_N001_Lot82.png`).
+- SDL GPU/D3D12 init on the RTX 2070: `drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12)`; feature level 12_1, shader model 6.5, binding tier 3, 7.8 GB dedicated. Recurring non-fatal SDL warning: `CheckFeatureSupport for UnrestrictedBufferTextureCopyPitchSupported failed. You may need to provide a vendored D3D12Core.dll …` → upstream logs `copies from any row pitch: unknown`.
 
-**Blocker (exact):** the installed game is the Steam *The Sims 2 Legacy Collection*, whose packs are FAR archives (`Deluxe.far`, `ExpansionPack*.far`, `ExpansionShared.far`, `GameData\Objects\Objects.far`, `UIGraphics\UIGraphics.far`; no `objects.package` / `TSData` tree anywhere under the install). `findProducts` (`src/content/install.cpp:223-315`) only counts `objects.package`/`spobjects.package`/object bundles, and `src/` contains no `.far` reader (`Edition::LegacyCollection` is only used for folder discovery in `src/paths/windows_folders.cpp:149-216`). Result: 0 products, installed mask `0x1000` only. No other (unpacked, Ultimate Collection-style) Sims 2 installation exists on this machine.
+**Not verified yet:** interactive live mode (Sim animation / camera movement / input / audio), `neots2-launcher.exe` GUI, a save-and-reload round-trip, repeated lot load cycles. The shots above are `--shot` one-frame captures without live UI. Artifacts (screenshots, logs) are kept in the project-level `artifacts/baseline/` folder, outside the repo.
 
-**Next experiment to resolve:** provide an unpacked install with `TSData/Res/Objects/objects.package` per pack (e.g. Ultimate Collection layout) and point `neots2.exe`/launcher at it; otherwise the runtime baseline on this machine waits for upstream FAR support. The build and renderer-initialisation evidence below stands regardless.
+**Legacy Collection FAR note:** a FAR-only install is not loadable at this commit — no `.far` reader exists in `src/`; `Edition::LegacyCollection` is used only for folder discovery (`src/paths/windows_folders.cpp:149-216`).
 
 ## 1. Checkout state to build
 
@@ -49,16 +54,16 @@ Note: the SDL README's example uses generator `"Visual Studio 17 2022"`. This ma
 
 | Item | Expected | Result |
 | --- | --- | --- |
-| Clean configure + build of unmodified upstream | exit 0 | NOT STARTED |
-| `neots2-launcher.exe` starts | window opens | NOT STARTED |
-| Select game installation | install path accepted | NOT STARTED |
-| One neighborhood loads | reproducible N001-like scene | NOT STARTED |
-| One furnished lot loads | reproducible lot | NOT STARTED |
-| One live-mode scenario | Sim animates, camera moves | NOT STARTED |
-| UI, input, audio | functioning | NOT STARTED |
-| Save in isolated folder, reload | round-trips; user folder untouched | NOT STARTED |
-| Baseline screenshot (interior + exterior) | stored under `docs/artifacts/baseline/` | NOT STARTED |
-| Log + commit + build config recorded | `docs/artifacts/baseline/` | NOT STARTED |
+| Clean configure + build of unmodified upstream | exit 0 | VERIFIED — exit 0, 0 errors/warnings |
+| `neots2-launcher.exe` starts | window opens | NOT VERIFIED (GUI not opened in this pass) |
+| Select game installation | install path accepted | VERIFIED via CLI with unpacked `The Sims 2 Legacy Collection` |
+| One neighborhood loads | reproducible N001-like scene | VERIFIED — N001, seed 1, `neighborhood_N001.png` |
+| One furnished lot loads | reproducible lot | VERIFIED — `N001_Lot82.package`, 722 objects, `lot_N001_Lot82.png` |
+| One live-mode scenario | Sim animates, camera moves | NOT VERIFIED (needs interactive/`--play` session) |
+| UI, input, audio | functioning | NOT VERIFIED (main menu UI renders; live UI/input/audio not exercised) |
+| Save in isolated folder, reload | round-trips; user folder untouched | PARTIAL — `--add-neighborhoods` wrote 6 neighborhoods into `baseline-save/`; in-game save/reload not exercised |
+| Baseline screenshot (interior + exterior) | stored under `docs/artifacts/baseline/` | PARTIAL — menu, neighborhood, lot exterior saved in project-level `artifacts/baseline/` (outside repo); no interior/live screenshot yet |
+| Log + commit + build config recorded | `docs/artifacts/baseline/` | VERIFIED — logs in `artifacts/baseline/`, commit `1b67a931`, commands in §6 |
 
 Upstream limitations observed at baseline must be written down here and treated as **not** DXR regressions.
 
