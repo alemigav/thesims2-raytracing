@@ -78,9 +78,10 @@ Upstream `BUILDING.md`/`README.md` requires **SDL 3 (patched)** and **FreeType 2
 | Item | Value |
 | --- | --- |
 | Installation found | `G:\SteamLibrary\steamapps\common\The Sims Legacy Collection` (Steam library `G:\SteamLibrary` listed in `libraryfolders.vdf`) |
-| Layout | `Deluxe`, `ExpansionPack`…`ExpansionPack7`, `ExpansionShared`, `GameData`, `SoundData`, `Template*`, `UserData*`, `Sims.exe` + Steam/DLSS/ReShade DLLs at root |
+| Layout | `Deluxe`, `ExpansionPack`…`ExpansionPack7`, `ExpansionShared`, `GameData`, `SoundData`, `Template*`, `UserData*`, `Sims.exe` + Steam/DLSS/ReShade DLLs at root; pack content is stored in **FAR archives** (`Deluxe.far` 32 MB, `ExpansionPack.far` 92 MB, `ExpansionPack7.far` 192 MB, `GameData\Objects\Objects.far` 72 MB, `UIGraphics\UIGraphics.far` 53 MB, …), **no** `objects.package` / `TSData` tree anywhere (0 `.package` files) |
 | Existing save folder | **not found** in `%USERPROFILE%\Documents\EA Games`, OneDrive Documents, or `Saved Games\EA Games` |
-| Implication | A dedicated isolated test save folder must be created (as upstream's launcher supports) before any baseline run, so no user saves are touched. Exact edition support must be confirmed against `runMenu`/`paths/game_folders` at baseline time. |
+| Loader result at `1b67a931` | `0 products`, `0 UI and text packages`, `error: the main menu's UI script is missing` — `findProducts` (`src/content/install.cpp:223-315`) counts only `objects.package`/`spobjects.package`/object bundles; `src/` has no `.far` reader. Runtime baseline blocked on game-data format (see `docs/baseline.md`) |
+| Implication | A dedicated isolated test save folder (`baseline-save/` in the project folder) was created and used; it received 0 files because no products were found. An unpacked (Ultimate Collection style) install is required to run the baseline at this commit |
 
 ## 6. What still needs measuring at runtime (not yet known)
 
