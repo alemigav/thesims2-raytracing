@@ -54,6 +54,10 @@ This keeps the initial risk low: the scene comes through the same CPU-side plan 
 - No changes to simulation, save or scene-building code.
 - No modification of original game assets; any material metadata is external and optional (prompt §12).
 
+## 6a. Runtime constraint discovered in M1 (must be respected by `dxr/accel.*` and `dxr/device.*`)
+
+The OS D3D12 runtime here is `10.0.19041.5794`. It rejects the newer `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE` flag. `dxr/accel.*` must create AS result buffers as `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` directly in `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE`, scratch as `ALLOW_UNORDERED_ACCESS` in `COMMON`, and use `UAV` barriers after each build (no state transitions into the AS state). See `docs/dxr-smoke-test.md` §6. Whether to also ship an Agility SDK `D3D12Core.dll` (which would make the newer pattern available) is an open decision; the smoke test proves it is not required for Tier 1.0 dispatch.
+
 ## 7. Open questions
 
 1. Root-constant size limits (D3D12: 256 bytes) vs the SDL path pushing large uniform sets (`VertexUniforms` with 8 object lights, `FragmentUniforms` etc. in `frame_plan.hpp`) — may need a constant buffer instead of inline root constants.
