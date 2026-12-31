@@ -1,4 +1,4 @@
-﻿// M6 native D3D12: the geometry pre-pass pixel shader for surfaces without holes (ps_6_0, entry
+// M6 native D3D12: the geometry pre-pass pixel shader for surfaces without holes (ps_6_0, entry
 // main): dxr_gbuffer.frag without its texture reads and discards. The scene's opaque list is mostly
 // solid walls, floors and objects whose materials carry neither a wall mask nor an alpha test, so the
 // pre-pass binds this and skips both texture samples per pixel.
@@ -27,6 +27,7 @@ cbuffer Material : register(b1) {
     float4 waterModel[4];    // the instance's placement, four rows (only water shaders read it)
     float4 pbr0;           // T20: rgb albedo multiplier, w roughness (0 = faithful default: no jitter)
     float4 pbr1;           // T20: x metallic, y dielectric IOR, z emission scale (scene shader), w unused
+    float4 pbr2;           // T20: x opacity multiplier (blended draws only; not read here), y cutoff override, z unused
 };
 
 // The same input signature as the scene pixel shader (so the stage registers line up with what

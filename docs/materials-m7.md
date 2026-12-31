@@ -1,8 +1,9 @@
 # M7 / T20 — Faithful material layer and optional PBR metadata
 
-Status: **first slice in** (branch `feature/native-dxr-renderer`). The faithful default mode is
-byte-identical to the pre-M7 renderer (lot default `3DC18A64…`); the optional metadata layer is a
-sidecar file the user points at, never committed and never derived from game data automatically.
+Status: **slices 1–2 in** (branch `feature/native-dxr-renderer`). The faithful default mode is
+byte-identical to the pre-M7 renderer (lot default `3DC18A64…`, sun+full AO `C0998792…`); the
+optional metadata layer is a sidecar file the user points at, never committed and never derived
+from game data automatically.
 
 ## Scope (engineering prompt, Milestone 7)
 
@@ -60,19 +61,54 @@ falls back to faithful defaults. Reversible: remove the variable or the file.
   - The shared GI ray pass, composite and colour-copy logic are untouched: they already read the
     normal and reflection scale from the G-buffer.
 
-### Not in slice 1 (next slices of M7)
+## Slice 2 — opacity / cutoff channels and per-hit metadata
 
+### PBR channels added
+
+- **`opacity=0..1`** (default 1): multiplies the surface alpha. In `dxr_scene.frag`
+  `albedo.a *= input.alpha * pbr2.x` (so the cut-out test and the blended-list blend weights see
+  it) and in `dxr_gbuffer.frag` the alpha-test copy (`color.w * input.alpha * pbr2.x * texelAlpha`).
+  In the ray scene the cut-out test's colour alpha (`sd.b[3]`) is scaled by it.
+- **`cutoff=0..1`** (default: faithful, the material's own): replaces the material's alpha-test
+  cutoff. Applied by the renderer in `writeList` (`mat.extra[3] = cutoff`) so the scene shader, the
+  G-buffer prepass (which then also switches to the textured/discarding G-buffer shader) and, in
+  the ray scene, the alpha reference (`sd.b[2]`) all use it; a material that had no cut-out
+  becomes alpha-tested.
+- **IOR** already scales the dielectric reflection weight `F0 = ((ior−1)/(ior+1))²` relative to
+  0.04 in the reflection G-buffers. Refraction / transparency in the ray hit test is still not
+  implemented (that is the shared-transparency work on the path to M9); IOR currently shapes the
+  dielectric reflectance only.
+- These travel in a third `DxrMaterial` float4 `pbr2 = (opacity, cutoff, 1, unused)`;
+  `DxrMaterial` 432 → 448 bytes, still inside the 1536-byte draw-constant stride.
+
+### Per-hit material in the ray scene (`dxr_gi.hlsl` `GiHit`)
+
+The ray draw table (`ShadowDraw`, used by `dxr_sun.hlsl` and `dxr_gi.hlsl`) grew from 5 to 7
+float4 rows (80 → 112 bytes): `f = (PBR albedo multiplier rgb, metallic)`,
+`g = (emission coefficient rgb, roughness)`. The renderer fills `f`/`g` per caster from the
+material's metadata and its emissive (`material.emissive × emission scale`); the faithful rows are
+`f = (1,1,1,0)` and `g = (emissive, 0)`. The generic hit fallback now shades
+
+```
+albedo  = material colour × texel × f.rgb × (1 − metallic)
+emitted = g.rgb × texel
+colour  = albedo × (ambient + sun colour × facing × sunSeen) + emitted
+```
+
+Visible hits still take the frame's rendered colour copy (which already carries the scene
+shader's PBR albedo/metallic/emission); the formula is for off-screen or occluded hits. `roughness`
+is stored in `g.w` for the M8/M9 guides and hit shading but is not consumed by the flat fallback
+yet. `dxr_sun.hlsl` reads only rows a–d and now indexes the table with stride 7.
+
+### Still not in M7 (next slices)
+
+- The remaining faithful branches of `dxr_scene.frag`: `simLighting` (entangled with skin light,
+  ground bounce and lamp shade in `scene.frag`; not a small port), bump-mapped standard lighting,
+  caustics, cel shading, snow, underwater and pool-sea haze, detail textures, tile animation,
+  roof/sim lighting variants, lamp/Sim projected shadows.
 - Normal maps / normal strength: the ray path still reflects about the drawn vertex normal;
-  painted bump maps are not reinterpreted as geometry (per the prompt's rule). The scene shader's
-  remaining normal-mapped/faithful material behaviours (bump-mapped standard lighting, caustics,
-  cel shading, snow, underwater and pool-sea haze, detail textures, tile animation, roof/sim
-  lighting variants) are still the un-ported list in `dxr_scene.frag` and follow as the "faithful
-  material layer" slice.
-- Opacity / alpha-test cutoff override and IOR-driven refraction (transparency in the hit test)
-  are not added; cut-out opacity stays the material's own.
-- Ray-hit fallback shading (`dxr_gi.hlsl` `GiHit`) still uses the material colour and cut-out
-  texel; per-hit albedo/roughness/emission from metadata (and a shadow-draw table row for it) is
-  the next step, together with the `albedo`/`emission` channels on hits.
+  painted bump maps are not reinterpreted as geometry (per the prompt's rule).
+- Refraction and blended transparency in the hit test (rays still treat cut-outs only).
 - No automatic derivation of roughness/normals from painted textures; no generated maps.
 
 ## Verification (`artifacts/dxr-m6/`, `artifacts/dxr-m7/`)
@@ -83,6 +119,12 @@ falls back to faithful defaults. Reversible: remove the variable or the file.
 | Lot default, `--gpu-debug` | `* roughness=0.45` | `10907E1A…` (`t20_pbr_rough_dbg.png`); 0 debug errors/warnings; vs default mean 0.018/255, 0.17 % of pixels > 4, 0.02 % > 24, max 40; changes sit only on reflective surfaces (`artifacts/dxr-m7/pbr_rough_diff.png`: pond edge, pool, windows, indoor highlights) |
 | Lot default | `* albedo=0.85,0.85,1.0` | `F12E97F3…` (`t20_pbr_tint.png`); whole-scene tint/dim as expected: mean 2.39/255, 21.7 % > 4, max 39 |
 | Lot default | `bad.txt` (two malformed lines, one valid entry) | 2 `line N not understood, skipped` warnings, 1 entry loaded, default hash `3DC18A64…` (`t20_pbr_bad.png`) — a malformed file cannot change the faithful look |
+| Slice 2: lot default, `--gpu-debug`, no sidecar | none | `3DC18A64…` (`t20_s2_default_dbg.png`) — still byte-identical with per-hit emission added (no off-screen hit lands on an emissive material in this view); 0 debug errors/warnings |
+| Slice 2: lot sun + reflections + full AO, `--gpu-debug` | none | `C0998792…` (`t20_s2_sun_ao.png`) — identical; exercises the 7-row draw table in `dxr_sun.hlsl`; 0 debug errors/warnings |
+| Slice 2: lot default, `--gpu-debug` | `* opacity=0.5` | `E5830DC9…` (`t20_s2_opacity_dbg.png`); 13.2 % of pixels > 4, 5.5 % > 24, max 236 — cut-out foliage and blended surfaces lose half their alpha; 0 debug errors/warnings |
+| Slice 2: lot default | `* cutoff=0.5` | `2524297C…` (`t20_s2_cutoff.png`); 7.2 % > 4, 1.6 % > 24, max 202 — alpha test moved to the override in scene + G-buffer (and in the ray table) |
+| Slice 2: lot default | `* metallic=0.8` | `EF26AD24…` (`t20_s2_metal.png`); mean 29.6/255, 38.0 % > 24 — diffuse fades to 20 % and reflections take the albedo, as designed for a global metal override |
+| Slice 2: neighborhood F001, `--gpu-debug` | none | `hood_t20_s2_dbg.png`; reflections + AO with the 7-row table, no D3D12 validation messages |
 
 Test sidecars live in `artifacts/dxr-m7/` (outside the repository); no game assets or derived maps
 are stored or committed. Run with e.g. `$env:NEOTS2_PBR_MATERIALS = "...\\rough.txt"` before

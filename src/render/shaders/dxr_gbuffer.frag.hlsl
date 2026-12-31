@@ -1,4 +1,4 @@
-﻿// M6 native D3D12: the geometry pre-pass pixel shader (ps_6_0, entry main).
+// M6 native D3D12: the geometry pre-pass pixel shader (ps_6_0, entry main).
 // Drawn over the opaque list into the depth buffer and two screen-sized G-buffer targets before the
 // ray passes read them:
 //   Target0: xyz the unit world-space vertex normal (as drawn; the ray generator turns it toward the
@@ -38,6 +38,7 @@ cbuffer Material : register(b1) {
     float4 waterModel[4];    // the instance's placement, four rows (only water shaders read it)
     float4 pbr0;           // T20: rgb albedo multiplier, w roughness (0 = faithful default: no jitter)
     float4 pbr1;           // T20: x metallic, y dielectric IOR, z emission scale (scene shader), w unused
+    float4 pbr2;           // T20: x opacity multiplier (cut-out test), y cutoff override (renderer applies), z unused
 };
 
 // The same input signature as the scene pixel shader (so the stage registers line up with what
@@ -65,7 +66,7 @@ PSOut main(PSInput input) {
     }
     if (extra.w > 0.0) {
         const float texelAlpha = extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv).a : 1.0;
-        if (color.w * input.alpha * texelAlpha < extra.w) {
+        if (color.w * input.alpha * pbr2.x * texelAlpha < extra.w) {  // T20: opacity multiplier (1 by default)
             discard;
         }
     }

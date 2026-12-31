@@ -126,8 +126,9 @@ struct alignas(16) DxrMaterial {
     // reflection-direction jitter), metallic 0, dielectric IOR 1.5, emission scale 1.
     float pbr0[4];              // rgb: albedo multiplier on the material's diffuse; w: roughness 0..1 (0 = faithful)
     float pbr1[4];              // x: metallic 0..1; y: dielectric IOR; z: emission scale; w: unused
+    float pbr2[4];              // x: opacity multiplier (alpha, cut-out test); y: cutoff override (negative = faithful); z: 1 (reserved); w: unused
 };
-static_assert(sizeof(DxrMaterial) == 432 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
+static_assert(sizeof(DxrMaterial) == 448 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
 
 constexpr unsigned kSpriteFloats = 8;  // position, texture coordinates, colour
 constexpr unsigned kSamplerCount = 24;
@@ -172,16 +173,19 @@ struct ImageBytes {
     std::vector<std::uint8_t> rgba;
 };
 
-// One ray instance's record for dxr_sun.hlsl and dxr_gi.hlsl (5 float4 rows, see the shaders'
-// comments; the last row is only read by the GI pass).
+// One ray instance's record for dxr_sun.hlsl and dxr_gi.hlsl (7 float4 rows, see the shaders'
+// comments; rows e..g are only read by the GI pass: e the material colour, f/g the T20 per-hit PBR
+// metadata — albedo multiplier + metallic, emission coefficient + roughness).
 struct alignas(16) ShadowDraw {
     float a[4];  // firstVertex, firstIndex, uvTile.x, uvTile.y
     float b[4];  // uvTile.z, uvTile.w, alphaReference, material colour alpha
     float c[4];  // cut-out slice + 1, wall-mask slice + 1, flags, hair flag
     float d[4];  // turning uv: add v to u, add u to v
     float e[4];  // material colour rgb, 0
+    float f[4];  // T20: PBR albedo multiplier rgb, metallic
+    float g[4];  // T20: emission coefficient rgb (material emissive × emission scale), roughness
 };
-static_assert(sizeof(ShadowDraw) == 80);
+static_assert(sizeof(ShadowDraw) == 112);
 
 // The sun shadow ray pass's constants (dxr_sun.hlsl, cbuffer Sun, 24 floats).
 struct alignas(16) SunConstants {
@@ -576,6 +580,8 @@ struct NativeDxrRenderer::Impl {
         float metallic = 0.0f;                  // 0..1: diffuse fades, reflections take the albedo
         float ior = 1.5f;                       // dielectric index of refraction: F0 = ((ior-1)/(ior+1))^2
         float emission = 1.0f;                  // scale on the material's emissive term
+        float opacity = 1.0f;                   // multiplier on the alpha (cut-out test and blending; 1 = faithful)
+        float cutoff = -1.0f;                   // >= 0: replaces the material's alpha-test cutoff (-1 = faithful)
     };
     std::unordered_map<std::string, PbrMaterial> pbrRegistry;
     std::unordered_map<const scene::Material*, PbrMaterial> pbrCache;  // resolved per material of the current scene
@@ -673,6 +679,12 @@ struct NativeDxrRenderer::Impl {
                 } else if (name == "emission") {
                     bad = !numbers(v, 1) || !std::isfinite(v[0]);
                     m.emission = std::clamp(v[0], 0.0f, 16.0f);
+                } else if (name == "opacity") {
+                    bad = !numbers(v, 1) || !std::isfinite(v[0]);
+                    m.opacity = std::clamp(v[0], 0.0f, 1.0f);
+                } else if (name == "cutoff") {
+                    bad = !numbers(v, 1) || !std::isfinite(v[0]);
+                    m.cutoff = std::clamp(v[0], 0.0f, 1.0f);
                 } else {
                     bad = true;
                 }
@@ -3057,6 +3069,27 @@ struct NativeDxrRenderer::Impl {
             } else {
                 sd.e[0] = sd.e[1] = sd.e[2] = 1.0f;
             }
+            // T20 (M7): the material's optional PBR metadata for the ray-hit shading (albedo,
+            // metallic, emission, roughness) and the opacity / alpha-test cutoff overrides for the
+            // cut-out test above. Defaults leave the faithful values untouched.
+            const PbrMaterial& pbr = pbrFor(mat);
+            sd.f[0] = pbr.albedo[0];
+            sd.f[1] = pbr.albedo[1];
+            sd.f[2] = pbr.albedo[2];
+            sd.f[3] = pbr.metallic;
+            sd.g[0] = sd.g[1] = sd.g[2] = 0.0f;
+            sd.g[3] = pbr.roughness;
+            if (mat != nullptr) {
+                sd.g[0] = mat->emissive[0] * pbr.emission;
+                sd.g[1] = mat->emissive[1] * pbr.emission;
+                sd.g[2] = mat->emissive[2] * pbr.emission;
+            }
+            if (pbr.cutoff >= 0.0f) {
+                sd.b[2] = pbr.cutoff;
+            }
+            if (pbr.opacity != 1.0f) {
+                sd.b[3] *= pbr.opacity;
+            }
         }
         // T16: the terrain grid as the last instance: identity transform, an opaque hit with no
         // cut-outs (flag bit 8 in the draw table) and a grass-ground colour for the flat fallback.
@@ -4663,6 +4696,16 @@ struct NativeDxrRenderer::Impl {
                         mat.pbr1[1] = pbr.ior;
                         mat.pbr1[2] = pbr.emission;
                         mat.pbr1[3] = 0.0f;
+                        mat.pbr2[0] = pbr.opacity;
+                        mat.pbr2[1] = pbr.cutoff;
+                        mat.pbr2[2] = 1.0f;
+                        mat.pbr2[3] = 0.0f;
+                        if (pbr.cutoff >= 0.0f) {
+                            // The metadata's alpha-test cutoff replaces the material's: the scene shader
+                            // and the G-buffer prepass both test alpha against extra.w, and a material
+                            // that had no cut-out becomes alpha-tested.
+                            mat.extra[3] = pbr.cutoff;
+                        }
                     }
                     if (water != 0) {
                         // The water shaders have their own model; identity metadata keeps the constants
@@ -4673,6 +4716,10 @@ struct NativeDxrRenderer::Impl {
                         mat.pbr1[1] = 1.5f;
                         mat.pbr1[2] = 1.0f;
                         mat.pbr1[3] = 0.0f;
+                        mat.pbr2[0] = 1.0f;
+                        mat.pbr2[1] = -1.0f;
+                        mat.pbr2[2] = 1.0f;
+                        mat.pbr2[3] = 0.0f;
                         std::memcpy(mat.color, d.material->color.data(), sizeof mat.color);
                         mat.waterMode[0] = static_cast<float>(water);
                         mat.waterMode[3] = 1.0f;
@@ -4847,6 +4894,9 @@ struct NativeDxrRenderer::Impl {
                     mat.pbr0[0] = mat.pbr0[1] = mat.pbr0[2] = 1.0f;
                     mat.pbr1[1] = 1.5f;
                     mat.pbr1[2] = 1.0f;
+                    mat.pbr2[0] = 1.0f;
+                    mat.pbr2[1] = -1.0f;
+                    mat.pbr2[2] = 1.0f;
                     std::memcpy(drawConstantsMapped + offset, &frame, sizeof(VertexUniforms));
                     std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
                     waterDraws.push_back({sheetRow, r.scene_->waterSheetIndexCount, 0, 0, &r.scene_->waterSheetVertexView,

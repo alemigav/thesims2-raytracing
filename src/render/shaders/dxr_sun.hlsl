@@ -9,9 +9,10 @@
 //
 // Vertex stream: MeshPack's 17 floats per vertex: position 0..2, normal 3..5, uv 6..7, alpha 8,
 // light-map uv 9..10, colour 11..13, tangent 14..16.
-// Draw table per caster (5 float4 rows, written by the renderer; the last row is for the GI pass):
+// Draw table per caster (7 float4 rows since T20, written by the renderer; rows e..g are for the GI
+// pass only, the sun pass reads a..d):
 //   a = (firstVertex, firstIndex, uvTile.x, uvTile.y)
-//   b = (uvTile.z, uvTile.w, alphaRef, material colour alpha)
+//   b = (uvTile.z, uvTile.w, alphaRef, material colour alpha; alphaRef and alpha carry the T20 PBR opacity/cutoff overrides)
 //   c = (cut-out slice + 1, wall-mask slice + 1, flags, hair flag)   flags: 1 texture, 2 wall mask, 4 mask mirrored
 //   d = (turn u, turn v, 0, 0)
 //   e = (material colour rgb, 0)
@@ -97,10 +98,10 @@ void Miss(inout Payload p) {
 [shader("closesthit")]
 void ShadowHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) {
     const uint inst = InstanceID();
-    const float4 a = Draws[inst * 5 + 0];
-    const float4 b = Draws[inst * 5 + 1];
-    const float4 c = Draws[inst * 5 + 2];
-    const float4 d = Draws[inst * 5 + 3];
+    const float4 a = Draws[inst * 7 + 0];
+    const float4 b = Draws[inst * 7 + 1];
+    const float4 c = Draws[inst * 7 + 2];
+    const float4 d = Draws[inst * 7 + 3];
     const uint hitFlags = (uint)c.z;
     if ((hitFlags & 8u) != 0u) {
         // T16: the terrain grid: always opaque, no cut-outs (its vertices are not MeshPack's).

@@ -18,9 +18,9 @@
 //    scale: the material's env-cube colour, 1 for a mirror, or the specular weight).
 //
 // Vertex stream: MeshPack's 17 floats per vertex (see dxr_sun.hlsl).
-// Draw table per ray instance (5 float4 rows, written by the renderer):
+// Draw table per ray instance (7 float4 rows, written by the renderer):
 //   a = (firstVertex, firstIndex, uvTile.x, uvTile.y)
-//   b = (uvTile.z, uvTile.w, alphaRef, material colour alpha)
+//   b = (uvTile.z, uvTile.w, alphaRef, material colour alpha; alphaRef and alpha carry the T20 PBR opacity/cutoff overrides)
 //   c = (cut-out slice + 1, wall-mask slice + 1, flags, hair flag)
 //       flags: 1 texture, 2 wall mask, 4 mask mirrored, 8 terrain grid, 16 mirror glass,
 //              32 lot imposters' mesh and 64 road quads (T19: raster-only passes as opaque stand-in
@@ -30,6 +30,8 @@
 //   (relative tolerance) rather than raw reversed-Z depth values.
 //   d = (turn u, turn v, 0, 0)
 //   e = (material colour rgb, 0)
+//   f = (T20 PBR albedo multiplier rgb, metallic)
+//   g = (T20 emission coefficient rgb, roughness)
 
 RaytracingAccelerationStructure SceneBVH : register(t0, space0);
 StructuredBuffer<float> Vertices : register(t1, space0);
@@ -277,11 +279,13 @@ void Miss(inout GiPayload p) {
 [shader("closesthit")]
 void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
     const uint inst = InstanceID();
-    const float4 a = Draws[inst * 5 + 0];
-    const float4 b = Draws[inst * 5 + 1];
-    const float4 c = Draws[inst * 5 + 2];
-    const float4 d = Draws[inst * 5 + 3];
-    const float4 e = Draws[inst * 5 + 4];
+    const float4 a = Draws[inst * 7 + 0];
+    const float4 b = Draws[inst * 7 + 1];
+    const float4 c = Draws[inst * 7 + 2];
+    const float4 d = Draws[inst * 7 + 3];
+    const float4 e = Draws[inst * 7 + 4];
+    const float4 f = Draws[inst * 7 + 5];  // T20: PBR albedo multiplier rgb, metallic
+    const float4 g = Draws[inst * 7 + 6];  // T20: emission coefficient rgb, roughness
     const uint flags = (uint)c.z;
     if ((flags & 8u) != 0u) {
         // T16: the terrain grid (its vertices are the terrain pass's layout, not MeshPack's): always
@@ -293,7 +297,7 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
         return;
     }
     if ((flags & (32u | 64u)) != 0u) {
-        // T19: the neighborhood's raster-only passes as opaque stand-in hits — the lot imposters' mesh
+        // T19: the neighborhood's raster-only passes as opaque stand-in hits â€” the lot imposters' mesh
         // (32) and the road quads (64). A hit that is the visible surface at its pixel takes this
         // frame's rendered colour through the screen-space copy in the ray generator, so only
         // off-screen or occluded hits reach this flat fallback: the row's colour (a wall tone for the
@@ -386,5 +390,10 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
     }
     const float facing = abs(dot(nWorld, normalize(sunDirection.xyz)));  // two-sided, as the fallback light is
     p.opaque = 1u;
-    p.colour = float4(e.rgb * texRgb * (ambient.rgb + sunColor.rgb * facing * sunSeen), 1.0);
+    // T20 (M7): per-hit material from the draw table's PBR rows. Faithful defaults are f = (1,1,1,0)
+    // and g = (material emissive, 0), so the lit term is the same albedo as before and g adds the
+    // material's own emission (an emissive surface seen off-screen now glows in a reflection too).
+    const float3 albedo = e.rgb * texRgb * f.rgb * (1.0 - saturate(f.w));
+    const float3 emitted = max(g.rgb, 0.0) * texRgb;
+    p.colour = float4(albedo * (ambient.rgb + sunColor.rgb * facing * sunSeen) + emitted, 1.0);
 }

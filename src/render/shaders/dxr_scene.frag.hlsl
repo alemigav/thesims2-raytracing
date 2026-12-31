@@ -1,4 +1,4 @@
-﻿// M5.7/M5.8 native D3D12 raster: scene pixel shader (ps_6_0, entry main).
+// M5.7/M5.8 native D3D12 raster: scene pixel shader (ps_6_0, entry main).
 // A port of the parts of scene.frag.hlsl the opaque/layered pass needs: the base texture through
 // shownUv, the material colour, vertex colour and alpha, alpha cutoff (alpha-tested cutouts),
 // alpha replicate, texture use, the light-map path for floors and walls, unlit, the vertex-lit
@@ -48,6 +48,7 @@ cbuffer Material : register(b1) {
     // material: albedo (1,1,1), metallic 0, emission scale 1 â€” the faithful default look.
     float4 pbr0;           // rgb: albedo multiplier on the diffuse colour and texture; w: roughness (reflection path only)
     float4 pbr1;           // x: metallic 0..1 (diffuse fades out); y: dielectric IOR (reflection path only); z: emission scale
+    float4 pbr2;           // x: opacity multiplier on the alpha (cut-out test); y: cutoff override (applied by the renderer to extra.w); z: unused
 };
 
 struct PSInput {
@@ -131,7 +132,7 @@ float4 main(PSInput input) : SV_Target {
     // material keeps (1 - metallic; 1 by default), applied to the lit paths below.
     albedo.rgb *= pbr0.rgb;
     const float pbrDiffuse = 1.0 - saturate(pbr1.x);
-    albedo.a *= input.alpha;
+    albedo.a *= input.alpha * pbr2.x;  // T20: opacity multiplier (1 by default)
     if (albedo.a < extra.w) {
         discard;
     }
