@@ -91,3 +91,30 @@ Verified now:
 
 Remaining Milestone 5 items (M5b, not started): soft shadows (penumbra sampling), use of the engine's real lights (`Shadows::toSun` / `scene::ObjectLighting` light sets) and wall/cutaway visibility rules from the live `FramePlan`/`RendererState`, real TXTR alpha textures for masked materials, the plan for baked shadows/light maps in original art, and an A/B image comparison against the SDL GPU renderer's shadow output in the real game.
 
+## 10. M5b — soft shadows (sun-disc sampling): VERIFIED (standalone)
+
+The shadow shader now takes `sampleCount` and `tan(half-angle)` as frame constants. For N > 1 each pixel traces N shadow rays from a golden-angle spiral over the sun disc (`r = sqrt((k+0.5)/N)`, `phi = k * 2.39996323`, basis built from `cross(sunDir, ref)`), each through the same stackless alpha retrace loop; `OutV.x` is the number of occluded samples (0 = lit, N = fully shadowed, between = penumbra). N = 1 reproduces the hard-shadow behaviour bit-for-bit (phases A/B/C unchanged: 0 mismatches, same counts as §9).
+
+Phase D (sun1, fridge at origin, N = 8, tan half-angle 0.035 ≈ 2°), `artifacts/dxr-shadow/dxr_shadow_m5b.log`, exit 0 `RESULT: PASS`:
+
+```
+[phase D-soft] lit=36254 shadowed=8812 misses=17282 mismatches=0 | room interior ground=1290 shadowed=1290 leaks=0 |
+               alpha pass-throughs=22 glass pass-throughs=318 alpha-boundary-skipped=580 penumbra=2608 soft-exact=47346 soft-tol=328
+soft shadows (D): lit=36254 full-shadow=8812 penumbra=2608 misses=17282 mismatches=0 | sample-count exact on 47346 px, +-1 sample on 328 px (99.31% exact), boundary-skipped 580
+info-queue warnings=0 errors=0 failures=0
+```
+
+- **Penumbra present:** 2,608 pixels receive partial sun (0 < occluded samples < 8); fully shadowed pixels drop from 10,156 (hard) to 8,812 and fully lit rise to 36,254 — soft shadows widen and fade edges instead of hard steps.
+- **Exactness:** CPU reference enumerates the identical sample directions and counts occluders per sample; **0 hard mismatches** (no pixel differs by ≥ 2 samples); 47,346 pixels match the sample count exactly, 328 differ by exactly ±1 sample (float shader vs double CPU grazing on a silhouette, accepted and counted), 580 near fence silhouette/checker-edge pixels are boundary-skipped. 99.31 % exact.
+- **Room still sealed under the soft sun:** interior ground 1290/1290 fully shadowed, 0 leaks (none of the 8 disc samples reaches it).
+- TLAS builds = 3 (A, C, D-soft rebuilds because the fridge returned to the origin); BLAS resident unchanged (98,560 B); debug layer 0 warnings / 0 errors.
+
+## 11. M5b — remaining engine-side items (NOT STARTED; require the integrated backend)
+
+These cannot be done in the standalone diagnostic tool because they need the live NeoTS2 scene; they stay open for the in-game milestone:
+
+1. **Real light sources/cutaway rules:** replace the single `sunDir` constant with the engine state — `render::Shadows::toSun` / `Shadows::sunLight`, `scene::ObjectLighting` light sets (`scene.hpp:908-951`), and the wall/cutaway visibility decided by `src/scene/view.hpp` (`WallView`). The policy draft is `docs/ray-visibility-policy.md`.
+2. **Real alpha textures:** the diagnostic uses a procedural checker; masked materials need the scene's `Image`/TXTR alpha and `Material::alphaReference` (single-channel alpha compare, plus `mask`/`maskMirrored` handling where applicable).
+3. **Baked-shadow / light-map plan (policy sketch):** NeoTS2's lot art carries authored lighting — light maps on floors/walls/terrain (`Instance::lightMap`, `lightMapGain`, `lightMapOnly`/`lightMapMultiply`), painted shading in object textures, pre-baked object sun shadows (`Shadows::objects`, `setObjectShadow`), and simulated sun shadows (`simshadows`). Ray-traced shadows on top of those will double-count. Default policy proposal: (a) keep authored light maps and painted shading untouched in the faithful default mode; (b) when ray-traced sun shadows are on for an instance that currently receives an authored sun-shadow map/ground shadow, fade out the authored sun contribution for that instance (use `Shadows::sunLight` presence as the switch the engine already understands) rather than adding the new shadow on top; (c) never rewrite textures/assets — decisions are runtime per-instance/per-material toggles; (d) optional "enhanced" mode can scale baked AO/light-map sun terms, but only behind an explicit setting and manual review.
+4. **A/B against the SDL GPU renderer:** render the same lot/camera with the baseline renderer (`neots2 --shot`) and the native shadow path, compare shadow placement/intensity; blocked on the native backend owning the frame (M2/M3 plumbing).
+

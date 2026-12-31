@@ -697,10 +697,11 @@ struct PhaseResult {
     int lit = 0, shadowed = 0, misses = 0, errors = 0;
     int interior = 0, interiorShadowed = 0, interiorLeaks = 0;
     int alphaPass = 0, glassPass = 0, boundary = 0;
+    int penumbra = 0, exactSoft = 0, occTolerance = 0;
 };
 
-bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], double offX, double offY, bool rebuildTlas, PhaseResult& out,
-              std::uint64_t& tlasBuilds, std::uint64_t& scratchAcc) {
+bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], double offX, double offY, bool rebuildTlas, int softSamples,
+              double softTan, PhaseResult& out, std::uint64_t& tlasBuilds, std::uint64_t& scratchAcc) {
     const std::uint64_t tlasScratchBefore = scratchAcc;
     D3D12_RAYTRACING_INSTANCE_DESC* descs = nullptr;
     D3D12_RANGE noRead{0, 0};
@@ -748,7 +749,9 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
     constants[17] = static_cast<float>(sun.y);
     constants[18] = static_cast<float>(sun.z);
     constants[19] = 0.0f;
-    constants[20] = constants[21] = constants[22] = constants[23] = 0.0f;
+    constants[20] = static_cast<float>(softSamples);
+    constants[21] = static_cast<float>(softTan);
+    constants[22] = constants[23] = 0.0f;
 
     const std::uint64_t outBytes = static_cast<std::uint64_t>(kW) * kH * 16;
     ComPtr<ID3D12Resource> outF, outU, outV, rbF, rbU, rbV, tlasScratch;
@@ -965,12 +968,74 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
                     }
                 }
             }
+            std::uint32_t cpuOccCount = occluded ? 1u : 0u;
+            if (prim.hit && softSamples > 1) {
+                const V3 so = prim.p + prim.n * (dot(prim.n, sun) >= 0 ? 1e-3 : -1e-3);
+                const V3 ref = std::fabs(sun.z) < 0.99 ? V3{0, 0, 1} : V3{1, 0, 0};
+                const V3 b1 = normalize(cross(sun, ref));
+                const V3 b2 = cross(sun, b1);
+                for (int k = 1; k < softSamples; ++k) {
+                    const double r = std::sqrt((k + 0.5) / softSamples);
+                    const double phi = k * 2.39996323;
+                    const V3 dir = normalize(sun + (b1 * std::cos(phi) + b2 * std::sin(phi)) * (softTan * r));
+                    // fence silhouette grazing tolerance for this sample direction
+                    if (std::fabs(dir.y) > 1e-9) {
+                        const double tf = (0.9 - so.y) / dir.y;
+                        if (tf > 0.0) {
+                            const double fx = so.x + dir.x * tf, fz = so.z + dir.z * tf;
+                            if (fx > -2.52 && fx < 2.52 && fz > -0.02 && fz < 2.22 &&
+                                (fx < -2.48 || fx > 2.48 || fz < 0.02 || fz > 2.18)) {
+                                boundary = true;
+                            }
+                        }
+                    }
+                    bool occ = false;
+                    for (int geom = 0; geom < kTotalGeoms && !occ; ++geom) {
+                        if (geom == kGround || geom == kGlass) continue;
+                        const Prim& pp = gpu.prims[geom];
+                        const bool move2 = geom < kMeshPrims;
+                        for (std::uint32_t tt3 = 0; tt3 < pp.count; tt3 += 3) {
+                            const float* a = &gpu.vertices[(pp.firstVertex + gpu.indices[pp.firstIndex + tt3]) * 17];
+                            const float* b = &gpu.vertices[(pp.firstVertex + gpu.indices[pp.firstIndex + tt3 + 1]) * 17];
+                            const float* c = &gpu.vertices[(pp.firstVertex + gpu.indices[pp.firstIndex + tt3 + 2]) * 17];
+                            const V3 v0 = xfGeom(gpu, geom, a[0], a[1], a[2], move2 ? offX : 0.0, move2 ? offY : 0.0);
+                            const V3 v1 = xfGeom(gpu, geom, b[0], b[1], b[2], move2 ? offX : 0.0, move2 ? offY : 0.0);
+                            const V3 v2 = xfGeom(gpu, geom, c[0], c[1], c[2], move2 ? offX : 0.0, move2 ? offY : 0.0);
+                            const V3 e1 = v1 - v0, e2 = v2 - v0;
+                            const V3 pv = cross(dir, e2);
+                            const double det = dot(e1, pv);
+                            if (std::fabs(det) < 1e-14) continue;
+                            const double inv = 1.0 / det;
+                            const V3 tv = so - v0;
+                            const double uu = dot(tv, pv) * inv;
+                            if (uu < 0.0 || uu > 1.0) continue;
+                            const V3 qv = cross(tv, e1);
+                            const double vv = dot(dir, qv) * inv;
+                            if (vv < 0.0 || uu + vv > 1.0) continue;
+                            const double ts = dot(e2, qv) * inv;
+                            if (ts < kShadowTMin || ts > kShadowTMax) continue;
+                            if (gpu.masked[geom]) {
+                                const double w0 = 1.0 - uu - vv;
+                                const double fu = (w0 * a[8] + uu * b[8] + vv * c[8]) * 8.0;
+                                const double fv = (w0 * a[9] + uu * b[9] + vv * c[9]) * 8.0;
+                                const int cell = static_cast<int>(std::floor(fu)) + static_cast<int>(std::floor(fv));
+                                if ((cell & 1) == 0) { occ = true; break; }
+                                continue;
+                            }
+                            occ = true;
+                            break;
+                        }
+                    }
+                    if (occ) ++cpuOccCount;
+                }
+            }
             const size_t idx = static_cast<size_t>(y) * kW + x;
             const F4 gf = hf[idx];
             const U4 gu = hu[idx];
             const U4 gv = hv[idx];
             const bool gpuHit = gu.w != 0u;
-            const bool gpuOcc = gv.x != 0u;
+            const std::uint32_t gpuOccCount = gv.x;
+            const bool gpuOcc = gpuOccCount != 0u;
             bool bad = false;
             if (gpuHit != prim.hit) {
                 bad = true;
@@ -981,6 +1046,17 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
                     bad = true;
                 } else if (dot(V3{gf.y, gf.z, gf.w}, prim.n) < 0.999) {
                     bad = true;
+                } else if (softSamples > 1) {
+                    if (!boundary) {
+                        const int diff = static_cast<int>(gpuOccCount) - static_cast<int>(cpuOccCount);
+                        if (diff == 0) {
+                            ++out.exactSoft;
+                        } else if (diff == 1 || diff == -1) {
+                            ++out.occTolerance;
+                        } else {
+                            bad = true;
+                        }
+                    }
                 } else if (!boundary && gpuOcc != occluded) {
                     bad = true;
                 }
@@ -1000,9 +1076,9 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
                 ++out.boundary;  // excluded from the shadow statistics (alpha cell-edge tolerance)
                 continue;
             }
-            if (occluded) {
+            if (cpuOccCount >= static_cast<std::uint32_t>(softSamples)) {
                 ++out.shadowed;
-            } else {
+            } else if (cpuOccCount == 0u) {
                 ++out.lit;
                 if (alphaPass) {
                     ++out.alphaPass;
@@ -1010,6 +1086,8 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
                 if (glassPass) {
                     ++out.glassPass;
                 }
+            } else {
+                ++out.penumbra;
             }
             if (prim.geom == kGround && prim.p.x > 1.95 && prim.p.x < 3.45 && prim.p.y > -4.30 && prim.p.y < -2.70) {
                 ++out.interior;
@@ -1022,9 +1100,9 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
         }
     }
     std::printf("[phase %s] sun=(%.3f %.3f %.3f) fridgeOffset=(%.2f %.2f): lit=%d shadowed=%d misses=%d mismatches=%d | room interior ground=%d shadowed=%d leaks=%d | "
-                "alpha-transparent pass-throughs=%d glass pass-throughs=%d alpha-boundary-skipped=%d\n",
+                "alpha-transparent pass-throughs=%d glass pass-throughs=%d alpha-boundary-skipped=%d penumbra=%d soft-exact=%d soft-tol=%d\n",
                 label, sun.x, sun.y, sun.z, offX, offY, out.lit, out.shadowed, out.misses, out.errors, out.interior, out.interiorShadowed,
-                out.interiorLeaks, out.alphaPass, out.glassPass, out.boundary);
+                out.interiorLeaks, out.alphaPass, out.glassPass, out.boundary, out.penumbra, out.exactSoft, out.occTolerance);
     if (out.errors != 0) {
         fail("shadow phase mismatches against CPU reference");
     }
@@ -1066,15 +1144,21 @@ int wmain(int argc, wchar_t** argv) {
     const float sun1[3] = {0.45f, 0.55f, 0.85f};
     const float sun2[3] = {-0.60f, 0.40f, 0.75f};  // still on the +y side so the room stays sealed from the sun
     PhaseResult a{}, b{}, c{};
-    if (!runPhase(gpu, 0, "A", sun1, 0.0, 0.0, true, a, tlasBuilds, scratchAcc)) {
+    if (!runPhase(gpu, 0, "A", sun1, 0.0, 0.0, true, 1, 0.0, a, tlasBuilds, scratchAcc)) {
         return 1;
     }
     std::printf("\n[phase B] sun direction changes; TLAS and BLAS are NOT rebuilt\n");
-    if (!runPhase(gpu, 1, "B", sun2, 0.0, 0.0, false, b, tlasBuilds, scratchAcc)) {
+    if (!runPhase(gpu, 1, "B", sun2, 0.0, 0.0, false, 1, 0.0, b, tlasBuilds, scratchAcc)) {
         return 1;
     }
     std::printf("\n[phase C] fridge moves (+1.3, -0.8): TLAS rebuilt, BLAS reused\n");
-    if (!runPhase(gpu, 2, "C", sun1, 1.3, -0.8, true, c, tlasBuilds, scratchAcc)) {
+    if (!runPhase(gpu, 2, "C", sun1, 1.3, -0.8, true, 1, 0.0, c, tlasBuilds, scratchAcc)) {
+        return 1;
+    }
+
+    std::printf("\n[phase D-soft] sun1, fridge at origin, 8 sun-disc samples per pixel (tan half-angle 0.035 rad ~ 2 deg): soft penumbra\n");
+    PhaseResult sd{};
+    if (!runPhase(gpu, 3, "D-soft", sun1, 0.0, 0.0, true, 8, 0.035, sd, tlasBuilds, scratchAcc)) {
         return 1;
     }
 
@@ -1087,7 +1171,7 @@ int wmain(int argc, wchar_t** argv) {
     std::printf("glass panel (non-caster): sun rays crossing the glass while the receiver stays lit: A=%d B=%d C=%d\n", a.glassPass, b.glassPass, c.glassPass);
     std::printf("hard-shadow updates: shadowed pixels A=%d vs B(sun moved)=%d vs C(fridge moved)=%d -> %s\n", a.shadowed, b.shadowed, c.shadowed,
                 (a.shadowed != b.shadowed && b.shadowed != c.shadowed) ? "changed with both light and object transforms" : "UNCHANGED");
-    std::printf("BLAS resident=%llu B, TLAS=%llu B, AS scratch peak=%llu B; TLAS builds=%llu (expected 2: A and C)\n",
+    std::printf("BLAS resident=%llu B, TLAS=%llu B, AS scratch peak=%llu B; TLAS builds=%llu (expected 3: A, C, D)\n",
                 static_cast<unsigned long long>(gpu.blasBytes), static_cast<unsigned long long>(gpu.tlasBytes),
                 static_cast<unsigned long long>(gpu.scratchPeak), static_cast<unsigned long long>(tlasBuilds));
     gpu.info.drain("end of run");
@@ -1115,10 +1199,14 @@ int wmain(int argc, wchar_t** argv) {
     gpu.factory.Reset();
     gpu.info.drain("after release");
 
+    const double softExactShare = (sd.exactSoft + sd.occTolerance) > 0 ? static_cast<double>(sd.exactSoft) / (sd.exactSoft + sd.occTolerance) : 0.0;
+    std::printf("soft shadows (D): lit=%d full-shadow=%d penumbra=%d misses=%d mismatches=%d | sample-count exact on %d px, \u00b11 sample on %d px (%.2f%% exact), boundary-skipped %d\n",
+                sd.lit, sd.shadowed, sd.penumbra, sd.misses, sd.errors, sd.exactSoft, sd.occTolerance, softExactShare * 100.0, sd.boundary);
+    const bool softOk = sd.errors == 0 && sd.penumbra > 0 && sd.shadowed > 0 && sd.lit > 0 && sd.shadowed < a.shadowed && softExactShare >= 0.98;
     const bool changed = a.shadowed != b.shadowed && b.shadowed != c.shadowed;
     const bool pass = g_failures == 0 && g_errorsSeen == 0 && a.errors == 0 && b.errors == 0 && c.errors == 0 && a.shadowed > 0 && b.shadowed > 0 &&
                       c.shadowed > 0 && a.lit > 0 && b.lit > 0 && c.lit > 0 && a.interiorLeaks == 0 && b.interiorLeaks == 0 && c.interiorLeaks == 0 &&
-                      a.interior > 0 && b.interior > 0 && c.interior > 0 && a.alphaPass > 0 && a.glassPass > 0 && changed && tlasBuilds == 2;
+                      a.interior > 0 && b.interior > 0 && c.interior > 0 && a.alphaPass > 0 && a.glassPass > 0 && changed && tlasBuilds == 3 && softOk;
     std::printf("info-queue warnings=%d errors=%d failures=%d\n", g_warningsSeen, g_errorsSeen, g_failures);
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;

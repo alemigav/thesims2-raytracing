@@ -60,42 +60,58 @@ void RayGen() {
     OutF[idx] = p.a;
     OutU[idx] = uint4(asuint(p.b.x), asuint(p.b.y), asuint(p.b.z), asuint(p.b.w));
 
-    uint occluded = 0, shadowInst = 0, shadowPrim = 0, shadowCell = 0;
+    // Sun-disc sampling for soft shadows: params.x = sample count (>=1), params.y = tan(half angle).
+    // Each sample traces the shadow ray with the stackless alpha retrace loop; the output is the
+    // number of occluded samples (0 = fully lit, N = fully shadowed, in between = penumbra).
+    const uint sampleCount = max(1u, (uint)params.x);
+    const float tanAngle = params.y;
+    uint occCount = 0, shadowInst = 0, shadowPrim = 0, shadowCell = 0;
     if (asuint(p.b.w) != 0u) {
         const float3 hitPos = ray.Origin + dir * p.a.x;
         const float3 n = p.a.yzw;
         const float3 toSun = normalize(sunDir.xyz);
         const float side = dot(n, toSun) >= 0.0 ? 1.0 : -1.0;
         const float3 shadowOrigin = hitPos + n * (1e-3 * side);
-        // Stackless alpha traversal: the shadow hit group returns the nearest caster hit; if it is an
-        // alpha-masked caster in a transparent checker cell, retrace from just past that hit.
-        float tMin = 1e-4;
-        for (int iter = 0; iter < 8 && occluded == 0; ++iter) {
-            RayDesc shadow;
-            shadow.Origin = shadowOrigin;
-            shadow.Direction = toSun;
-            shadow.TMin = tMin;
-            shadow.TMax = 1000.0;
-            Payload s;
-            s.a = float4(0.0, 0.0, 0.0, 0.0);
-            s.b = float4(0.0, 0.0, 0.0, 0.0);
-            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 1, 0, 1, shadow, s);
-            if (asuint(s.b.w) == 0u) {
-                break;  // no more casters along the ray: the sun is visible
+        const float3 ref = abs(toSun.z) < 0.99 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+        const float3 t1 = normalize(cross(toSun, ref));
+        const float3 t2 = cross(toSun, t1);
+        for (uint k = 0u; k < sampleCount; ++k) {
+            float3 sampleDir = toSun;
+            if (sampleCount > 1u) {
+                const float r = sqrt(((float)k + 0.5) / (float)sampleCount);
+                const float phi = (float)k * 2.39996323;
+                sampleDir = normalize(toSun + (t1 * cos(phi) + t2 * sin(phi)) * (tanAngle * r));
             }
-            const uint inst = asuint(s.b.x);
-            shadowInst = inst;
-            shadowPrim = asuint(s.a.x);
-            shadowCell = asuint(s.b.z);
-            const uint masked = (uint)InstanceRows[inst * 4 + 3].y;
-            if (masked == 1u && (shadowCell & 1u) != 0u) {
-                tMin = s.a.x + 1e-3;  // transparent checker cell: continue past it
-                continue;
+            float tMin = 1e-4;
+            for (int iter = 0; iter < 8; ++iter) {
+                RayDesc shadow;
+                shadow.Origin = shadowOrigin;
+                shadow.Direction = sampleDir;
+                shadow.TMin = tMin;
+                shadow.TMax = 1000.0;
+                Payload s;
+                s.a = float4(0.0, 0.0, 0.0, 0.0);
+                s.b = float4(0.0, 0.0, 0.0, 0.0);
+                TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 1, 0, 1, shadow, s);
+                if (asuint(s.b.w) == 0u) {
+                    break;  // this sample sees the sun
+                }
+                const uint inst = asuint(s.b.x);
+                shadowInst = inst;
+                shadowPrim = asuint(s.a.x);
+                shadowCell = asuint(s.b.z);
+                const uint masked = (uint)InstanceRows[inst * 4 + 3].y;
+                if (masked == 1u && (shadowCell & 1u) != 0u) {
+                    tMin = s.a.x + 1e-3;  // transparent checker cell: continue past it
+                    continue;
+                }
+                ++occCount;  // opaque caster or opaque alpha cell blocks this sample
+                break;
             }
-            occluded = 1u;  // opaque caster or opaque alpha cell blocks the sun
         }
     }
-    OutV[idx] = uint4(occluded, shadowInst, shadowPrim, shadowCell);
+    const uint occluded = occCount;
+    OutV[idx] = uint4(occluded, shadowInst, shadowPrim, shadowCell);  // x = occluded sample count
 }
 
 [shader("miss")]
