@@ -115,5 +115,35 @@ PSOut main(PSInput input) {
         return o;
     }
 
+    if (mode == 4) {
+        // Pool-style sea (T19, sea.vert / sea.frag): the wave-tilted normal plus half the bump
+        // ripple for the reflection, and the reflection's weight = mirror scale * the water's alpha
+        // (tangent-frame facing against the ripple, the mesh's uv.x depth see-through plus the
+        // scale's opacity, times the vertex fade).
+        const float kRx = 5.0, kRy = 6.0, kH = 0.001, kSp = 3.0;
+        const float4 at = float4(mul(transpose(m3), input.world - translation), time);
+        const float lift = sin(dot(at, float4(kRx, 0.0, kH, kSp))) * kH;
+        const float phaseY = dot(at, float4(0.0, kRy, kH, kSp));
+        const float3 local = float3(at.xy, at.z + lift + sin(phaseY) * kH);
+        const float3 localNormal = normalize(mul(transpose(m3), normalize(input.normal)));
+        const float3 nWave = normalize(localNormal + float3(cos(phaseY) * -float2(kRx * kH, kRy * kH), 0.0));
+        const float3 toEyeLocal = normalize(mul(transpose(m3), normalize(waterView.xyz - input.world)));
+        const float2 slide = fmod(time, 100.0) * 0.005;
+        const float2 base = local.xy * 0.05;
+        const float3 sum = ripple1.Sample(normalSampler, base * 0.01 + slide * 2.0).xyz + ripple1.Sample(normalSampler, base + slide * 2.5).xyz +
+                           ripple1.Sample(normalSampler, base - slide * 2.3).xyz + ripple1.Sample(normalSampler, base * 0.1 + slide * 1.5).xyz;
+        const float3 ripple = normalize(2.0 * sum - 4.0);
+        const float3 binormal = normalize(cross(nWave, float3(1.0, 0.0, 0.0)));
+        const float3 tangent = normalize(cross(binormal, nWave));
+        const float3 eyeTS = float3(dot(tangent, toEyeLocal), dot(binormal, toEyeLocal), dot(nWave, toEyeLocal));
+        const float facing = 1.0 - max(dot(normalize(eyeTS), ripple), 0.0);
+        const float reflAlpha = max(0.1 + 0.9 * pow(facing, 0.5), 0.0) * 0.5;
+        const float alpha = saturate(reflAlpha + input.uv.x + waterMoon.w) * saturate(input.alpha);
+        const float3 nLocal = normalize(nWave + float3(ripple.xy, 0.0) * 0.5);
+        o.normal = float4(normalize(mul(m3, nLocal)), 1.0);
+        o.reflect = float4(waterMoon.rgb * alpha, 0.0);
+        return o;
+    }
+
     return o;
 }

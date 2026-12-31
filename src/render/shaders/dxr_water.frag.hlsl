@@ -128,5 +128,35 @@ float4 main(PSInput input) : SV_Target {
         return float4(0.0, 0.0, 0.0, saturate(waterLight.w));
     }
 
+    if (mode == 4) {
+        // Pool-style sea (T19: lotSkirtSea / neighborhood sea, sea.vert + sea.frag): the sea's own
+        // small waves and four scrolling bump samples, the tint added, and see-through by how
+        // straight the view looks down on it (from the bump ripple in the tangent frame), the mesh's
+        // uv.x (see-through by water depth, as the game's sea vertex data has it) plus the scale's
+        // opacity, scaled by the vertex alpha. Straight alpha for the pool base pipeline; the
+        // ray-traced reflection replaces the mirror image at weight scale.rgb * alpha (see
+        // dxr_water_gbuffer). waterLight.rgb: tint; waterMoon.rgb: mirror scale, its w: opacity add.
+        const float kRx = 5.0, kRy = 6.0, kH = 0.001, kSp = 3.0;
+        const float4 at = float4(mul(transpose(m3), input.world - translation), time);
+        const float lift = sin(dot(at, float4(kRx, 0.0, kH, kSp))) * kH;
+        const float phaseY = dot(at, float4(0.0, kRy, kH, kSp));
+        const float3 local = float3(at.xy, at.z + lift + sin(phaseY) * kH);
+        const float3 localNormal = normalize(mul(transpose(m3), normalize(input.normal)));
+        const float3 nLocal = normalize(localNormal + float3(cos(phaseY) * -float2(kRx * kH, kRy * kH), 0.0));
+        const float3 toEyeLocal = normalize(mul(transpose(m3), normalize(waterView.xyz - input.world)));
+        const float3 binormal = normalize(cross(nLocal, float3(1.0, 0.0, 0.0)));
+        const float3 tangent = normalize(cross(binormal, nLocal));
+        const float3 eyeTS = float3(dot(tangent, toEyeLocal), dot(binormal, toEyeLocal), dot(nLocal, toEyeLocal));
+        const float2 slide = fmod(time, 100.0) * 0.005;
+        const float2 base = local.xy * 0.05;
+        const float3 sum = ripple1.Sample(normalSampler, base * 0.01 + slide * 2.0).xyz + ripple1.Sample(normalSampler, base + slide * 2.5).xyz +
+                           ripple1.Sample(normalSampler, base - slide * 2.3).xyz + ripple1.Sample(normalSampler, base * 0.1 + slide * 1.5).xyz;
+        const float3 ripple = normalize(2.0 * sum - 4.0);
+        const float facing = 1.0 - max(dot(normalize(eyeTS), ripple), 0.0);
+        const float reflAlpha = max(0.1 + 0.9 * pow(facing, 0.5), 0.0) * 0.5;
+        const float alpha = saturate(reflAlpha + input.uv.x + waterMoon.w) * saturate(input.alpha);
+        return float4(saturate(waterLight.rgb), alpha);
+    }
+
     return float4(0, 0, 0, 1);
 }

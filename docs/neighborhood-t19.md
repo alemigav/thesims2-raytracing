@@ -1,8 +1,8 @@
 # Neighborhood view: roads and lot imposters (T19, first slice)
 
-Status: **VERIFIED** for roads + lot imposters in the native Direct3D 12 / DXR backend
-(`--renderer dxr`). The neighborhood's sea/water sheet and the cars (effect playback) are still
-open; see Limits.
+Status: **VERIFIED** for roads + lot imposters, the water sheet and the pool-style sea
+(`skirtSea`) in the native Direct3D 12 / DXR backend (`--renderer dxr`). The cars and street
+effects (effect playback) are still open; see Limits.
 
 ## What was missing
 
@@ -104,11 +104,62 @@ and the shared ray path, in place of SDL's mirrored-render-target water pass:
   textured/off-screen hit shading; hills and lot imposters are not in the TLAS yet (T16), so only
   sky, plants and opaque draws appear in the sheet's reflections.
 
+## Pool-style sea (T19, third slice): `skirtSea` as water mode 4
+
+`skirtSea` materials (`lotSkirtSea` / `neighborhoodPoolWater`: the neighborhood's pool-style sea and
+ponds under `--pool-style-sea`, a lot's pool-style sea, and a beach lot's skirt sea) are no longer
+skipped in the blended list. They go through the T14 water shaders' new **sea mode** (mode 4) and
+the shared ray path — no new pass, pipeline or target: the existing pool base pipeline
+(`SRC_ALPHA / 1-SRC_ALPHA`, depth write) and the same water G-buffer target — where SDL blends
+over a mirrored render target (`sea.vert/frag`).
+
+- **Classification.** `waterKind` returns 4 for a `skirtSea` material whose bump image
+  (`normalMap`) exists (the same condition as `skirtSeaMaterial`). The frame log now reads
+  `N water draws: P pond, Q pool, S sea`; `surface classes` already counted `sea N`.
+- **Uniforms.** The sea draw takes `FramePlan::seaUniformsFor` (tint by day/night, mirror scale,
+  time, model) and then the same pool-style adjustments as `SdlGpuRenderer::drawSkirtSea`:
+  - neighborhood `poolStyleSea` (`SceneState::terrainPoolStyleSea`): scale `kHoodPool {0.8, 1, 1, 0}`
+    for `seaPoolWater` (a lot's pool), `kHoodPond {0.48, 0.66, 0.9, 0.2}` for the instance named
+    `scene::kNeighborhoodPondsName`, else `kHoodSea {0.56, 0.63, 0.6, -0.06}`; tint zeroed;
+  - otherwise a draw on an instance with `poolWater` (a lot's pool in a pool-style hood): `kHoodSea`
+    scale, tint zeroed;
+  - otherwise the plain sea uniform (tint `{-0.3, 0.1, 0.1}` day / `{-0.3, -0.2, -0.1}` night,
+    scale 1, opacity add 0).
+  They travel in the existing `DxrMaterial` water fields: `waterLight.rgb` = tint,
+  `waterMoon.rgb` = mirror scale, `waterMoon.w` = opacity add, `waterView.w` = time,
+  `waterModel` = placement. t0 is white, t2 is the bump map (`poolShape-body-bump`), repeat pair.
+- **Shaders.** `dxr_water.frag` mode 4 evaluates `sea.vert/frag`'s two small sine waves and four
+  scrolling bump samples in the surface's own frame, the tangent-frame facing against the ripple,
+  `alpha = saturate(0.1 + 0.9·facing^0.5)·0.5`, plus the mesh's `uv.x` (the sea's depth
+  see-through, as the game's vertex data has it), the scale's opacity add and the vertex alpha:
+  `A = saturate(reflAlpha + uv.x + scale.a) · saturate(vertexAlpha)`; it returns the straight-alpha
+  `(saturate(tint), A)`. `dxr_water_gbuffer.frag` mode 4 writes the wave-tilted normal plus half
+  the bump ripple and the reflection weight `scale.rgb · A`, so the shared reflection dispatch
+  traces the mirror ray and the composite adds `R · scale · A` in place of SDL's mirrored image,
+  giving `dst·(1−A) + tint·A + R·scale·A`.
+- **Verification** (`artifacts/dxr-t19/`): neighborhood F001 with `--pool-style-sea --gpu-debug`
+  (`hood_sea_dbg.png`, `D329C5F8AFF01BEA…`): `2330 scene draws (0 blended skipped, 1 water draws:
+  0 pond, 0 pool, 1 sea), 124878 triangles, 61 sprites, …, ray-traced reflections, ray-traced AO`;
+  `surface classes … special: … sea 1`; no D3D12 messages beyond the start-up debug-layer note, no
+  GPU-validation errors. SDL reference `hood_sea_sdl.png` (`72F3CF80DA733D26…`). DXR sea vs SDL:
+  mean 2.45/255, >24: 1.44 % (mostly foliage run variance); vs the DXR shot without the sea
+  (`hood_t18_dbg.png`): mean 0.14/255, 0.30 % of pixels > 8 — the change is confined to the ponds,
+  whose mean colour moved from (95.3, 102.4, 72.7) to (90.4, 97.0, 65.8), SDL (91.3, 97.8, 66.9)
+  (`sea_cmp_pond_mid.png` / `sea_cmp_pond_tl.png`: DXR sea | SDL | DXR without sea, 3× zoom).
+  - Lot default shot `--gpu-debug`: `312727BF7D129032…` unchanged, `2 water draws: 1 pond, 1 pool,
+    0 sea`, 0 debug errors / 0 stderr.
+  - Non-pool-style neighborhood (`--gpu-debug`) still takes the sheet path: `water sheet 3371
+    quads`, `0 water draws`, `ray-traced reflections, ray-traced AO`, clean (`hood_t19_regress.png`).
+
 ## Limits (still open)
 
-- **Pool-style sea** (`skirtSea` material: `--pool-style-sea`, beach-lot skirts) is still skipped in
-  the blended list; its `sea.vert/frag` look (bump ripples, murk, shoreline opacity) has not been
-  added as a water mode yet.
+- **Sea limits.** The ray-traced reflection replaces SDL's mirrored image, so the screen-space
+  ripple shift/blur of that image (`time.y`, the hood's murky-pond look), its 12-tap blur and the
+  tone of the mirrored render are not reproduced; the sea uses half the bump ripple in its
+  reflection normal (to keep the ray-traced mirror calm). Pool-style sea caustics on the ground
+  under it (`addPoolStyleSea`) come from the generic blended layer draws, unchanged. Sea draws are
+  raster only: not in the TLAS, not an AO/reflection occluder. A non-pool-style beach lot's sea
+  (the plain sea uniform, tint and `uv.x` depth see-through) was not exercised by the test scenes.
 - **Water-sheet ripples**: the sheet's reflection normal is flat up; SDL's ripple-driven double
   sample (shimmer) is not reproduced (the ray-traced reflection replaces it). The sheet is raster
   only: not in the TLAS, not an AO/reflection occluder.

@@ -15,6 +15,7 @@
 #include "render/image_levels.hpp"
 #include "render/make_renderer.hpp"
 #include "render/terrain_mesh.hpp"
+#include "scene/lot_skirt.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -113,9 +114,9 @@ struct alignas(16) DxrMaterial {
     float aoInfo[4];            // xy: 1 / AO buffer size, z: 1 when the AO buffer is half size (bilinear upsample)
     // Water surfaces (T14; see dxr_water.frag / dxr_water_gbuffer.frag): what the water needs beyond
     // the scene's material constants.
-    float waterMode[4];         // x: 1 pond, 2 pool; y: 1 frozen pond; w: 1 when water
-    float waterLight[4];        // pond: the outdoors' texture light rgb; pool: the sun's colour rgb, w: night scale
-    float waterMoon[4];         // pond: the night colour rgb, w: moonlit factor; pool: xyz toward the sun
+    float waterMode[4];         // x: 1 pond, 2 pool, 3 water sheet, 4 sea (T19); y: 1 frozen pond; w: 1 when water
+    float waterLight[4];        // pond: the outdoors' texture light rgb; pool: the sun's colour rgb, w: night scale; sea: tint rgb
+    float waterMoon[4];         // pond: the night colour rgb, w: moonlit factor; pool: xyz toward the sun; sea: mirror scale rgb, w opacity add
     float waterView[4];         // xyz: the camera's position, w: the lot's time in seconds
     float waterModel[4][4];     // the instance's placement (rows; the last row is 0,0,0,1)
 };
@@ -339,6 +340,9 @@ struct NativeDxrRenderer::SceneState {
     unsigned waterSheetIndexCount = 0;
     float waterTint[3] = {0.55f, 0.6f, 0.65f};
     float waterStrength = 0.75f;
+    // T19: the terrain is a neighborhood's pool-style sea (PaintedTerrain::poolStyleSea): its sea and
+    // pond surfaces use the pool-style adjustments the SDL renderer applies in drawSkirtSea.
+    bool terrainPoolStyleSea = false;
 
     // M5.8: BLASes of the primitives used as sun-shadow casters, built the first time a shadow frame
     // needs them. Keyed by primitive (they point into this state's vertex and index buffers, so
@@ -516,7 +520,7 @@ struct NativeDxrRenderer::Impl {
         const D3D12_VERTEX_BUFFER_VIEW* vb = nullptr;
         const D3D12_INDEX_BUFFER_VIEW* ib = nullptr;
     };
-    std::size_t lastWaterPond = 0, lastWaterPool = 0;
+    std::size_t lastWaterPond = 0, lastWaterPool = 0, lastWaterSea = 0;
     // T18 lean: per dynamic descriptor slot, the texture last written there, so unchanged per-draw
     // descriptors are not rewritten every frame (cleared when the heap is replaced or a scene loads).
     std::vector<const ID3D12Resource*> srvCache;
@@ -2850,13 +2854,16 @@ struct NativeDxrRenderer::Impl {
         return true;
     }
 
-    // T14: the native water shader a draw needs: 1 pond, 2 pool, 0 for no water, the sea (its own
-    // pass comes later) or a pond/pool whose ripple or bump image is missing (the SDL renderer skips
-    // those as well). Water draws live in the blended list.
+    // T14: the native water shader a draw needs: 1 pond, 2 pool, 4 lot skirt sea / pool-style sea
+    // (T19), 0 for no water or a water draw whose ripple or bump image is missing (the SDL renderer
+    // skips those as well). Water draws live in the blended list.
     static int waterKind(const NativeDxrRenderer& r, const Draw& d) {
         const scene::Material* m = d.material;
-        if (m == nullptr || m->skirtSea) {
+        if (m == nullptr) {
             return 0;
+        }
+        if (m->skirtSea) {
+            return m->normalMap >= 0 && r.hasImage(m->normalMap) ? 4 : 0;
         }
         if (m->pondWater) {
             return m->ripples[0] >= 0 && m->ripples[1] >= 0 && r.hasImage(m->ripples[0]) && r.hasImage(m->ripples[1]) ? 1 : 0;
@@ -3555,6 +3562,7 @@ struct NativeDxrRenderer::Impl {
             const IndexedMesh grid = terrainGrid(t);
             if (!grid.indices.empty()) {
                 state->hasTerrain = true;
+                state->terrainPoolStyleSea = t.poolStyleSea;
                 state->terrainVertices = grid.vertices;
                 state->terrainIndices = grid.indices;
                 state->terrainVertexCount = static_cast<std::uint32_t>(grid.vertices.size() / kTerrainFloats);
@@ -4225,7 +4233,7 @@ struct NativeDxrRenderer::Impl {
         cmd->SetDescriptorHeaps(2, heaps);
 
         std::size_t draws = 0, skippedBlended = 0;
-        std::size_t waterPond = 0, waterPool = 0;
+        std::size_t waterPond = 0, waterPool = 0, waterSea = 0;
         std::uint64_t triangles = 0;
         bool drewSky = false, drewTerrain = false, drewSun = false, drewGi = false, drewAo = false;
         if (drawScene3D) {
@@ -4392,6 +4400,37 @@ struct NativeDxrRenderer::Impl {
                             std::memcpy(mat.waterMoon, wu.moonlight, sizeof mat.waterMoon);
                             mat.waterView[3] = wu.ripple[0];
                             std::memcpy(mat.waterModel, wu.model, sizeof mat.waterModel);
+                        } else if (water == 4) {
+                            // T19: the lot skirt sea / pool-style sea takes the sea uniforms the SDL
+                            // renderer's drawSkirtSea uses (its tint, mirror scale, opacity add and
+                            // time), with the pool-style adjustments: a neighborhood's pool-style sea
+                            // takes the hood scales (a lot's pool and pond their own), tint zeroed;
+                            // a lot's pool in a pool-style sea takes the hood sea's scale.
+                            const SeaUniforms wu = FramePlan::seaUniformsFor(r, view, d);
+                            float tint[3] = {wu.tint[0], wu.tint[1], wu.tint[2]};
+                            float scale[4] = {wu.scale[0], wu.scale[1], wu.scale[2], wu.scale[3]};
+                            constexpr float kHoodSea[4] = {0.56f, 0.63f, 0.6f, -0.06f};
+                            if (r.scene_->terrainPoolStyleSea) {
+                                constexpr float kHoodPool[4] = {0.8f, 1.0f, 1.0f, 0.0f};
+                                constexpr float kHoodPond[4] = {0.48f, 0.66f, 0.9f, 0.2f};
+                                const bool pool = d.material && d.material->seaPoolWater;
+                                const bool pond = !pool && d.instance && d.instance->name == scene::kNeighborhoodPondsName;
+                                const float* chosen = pool ? kHoodPool : pond ? kHoodPond : kHoodSea;
+                                std::copy(chosen, chosen + 4, scale);
+                                tint[0] = tint[1] = tint[2] = 0.0f;
+                            } else if (d.instance && d.instance->poolWater) {
+                                std::copy(kHoodSea, kHoodSea + 4, scale);
+                                tint[0] = tint[1] = tint[2] = 0.0f;
+                            }
+                            mat.waterLight[0] = tint[0];
+                            mat.waterLight[1] = tint[1];
+                            mat.waterLight[2] = tint[2];
+                            mat.waterMoon[0] = scale[0];
+                            mat.waterMoon[1] = scale[1];
+                            mat.waterMoon[2] = scale[2];
+                            mat.waterMoon[3] = scale[3];
+                            mat.waterView[3] = wu.time[0];
+                            std::memcpy(mat.waterModel, wu.model, sizeof mat.waterModel);
                         } else {
                             const PoolUniforms wu = FramePlan::poolUniformsFor(r, view, d);
                             mat.waterLight[0] = wu.lightColor[0];
@@ -4425,6 +4464,8 @@ struct NativeDxrRenderer::Impl {
                                               nullptr});
                         if (water == 1) {
                             ++waterPond;
+                        } else if (water == 4) {
+                            ++waterSea;
                         } else {
                             ++waterPool;
                         }
@@ -4471,7 +4512,8 @@ struct NativeDxrRenderer::Impl {
                     const int water = Impl::waterKind(r, d);
                     if (water == 1) {
                         cmd->SetPipelineState(waterPondPipeline.Get());
-                    } else if (water == 2) {
+                    } else if (water == 2 || water == 4) {
+                        // Pool and sea (T19) both blend straight alpha.
                         cmd->SetPipelineState(waterPoolPipeline.Get());
                     } else {
                         const int kind = blend >= 0 ? blend : blendKind(d);
@@ -4649,7 +4691,7 @@ struct NativeDxrRenderer::Impl {
         }
         if (lastFrameDraws != draws || lastFrameTriangles != triangles || lastSpriteCount != r.sprites_.size() ||
             lastHadSky != drewSky || lastHadTerrain != drewTerrain || lastHadSun != drewSun || lastHadGi != drewGi || lastHadAo != drewAo ||
-            lastWaterPond != waterPond || lastWaterPool != waterPool) {
+            lastWaterPond != waterPond || lastWaterPool != waterPool || lastWaterSea != waterSea) {
             lastFrameDraws = draws;
             lastFrameTriangles = static_cast<std::size_t>(triangles);
             lastSpriteCount = r.sprites_.size();
@@ -4660,6 +4702,7 @@ struct NativeDxrRenderer::Impl {
             lastHadAo = drewAo;
             lastWaterPond = waterPond;
             lastWaterPool = waterPool;
+            lastWaterSea = waterSea;
             std::string rays;
             if (drewSun) {
                 rays += ", ray-traced sun shadows";
@@ -4670,10 +4713,10 @@ struct NativeDxrRenderer::Impl {
             if (drewAo) {
                 rays += ", ray-traced AO";
             }
-            diag::info(std::format("dxr: native frame {}x{}: {} scene draws ({} blended skipped, {} water draws: {} pond, {} pool), {} triangles, {} "
+            diag::info(std::format("dxr: native frame {}x{}: {} scene draws ({} blended skipped, {} water draws: {} pond, {} pool, {} sea), {} triangles, {} "
                                    "sprites, sky {}, terrain {}{}",
-                                   w, h, draws, skippedBlended, waterPond + waterPool, waterPond, waterPool, triangles, r.sprites_.size(),
-                                   drewSky ? "yes" : "no", drewTerrain ? "yes" : "no", rays));
+                                   w, h, draws, skippedBlended, waterPond + waterPool + waterSea, waterPond, waterPool, waterSea, triangles,
+                                   r.sprites_.size(), drewSky ? "yes" : "no", drewTerrain ? "yes" : "no", rays));
         }
     }
 
