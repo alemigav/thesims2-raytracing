@@ -50,6 +50,7 @@ public:
     void setLightMapFadeFrom(const std::map<int, scene::Image>& images) override;
     void setSkybox(const std::vector<scene::Image>& faces) override;
     void setSunCasters(std::vector<std::uint8_t> casters) override;
+    void setAmbientOcclusion(float strength) override;
     void setTerrainLightMap(const scene::Image& lightMap) override;
     void setNeighborhoodSky(const std::vector<scene::Image>& faces) override;
     void setSurroundings(const scene::Scene& scene) override;
@@ -57,7 +58,8 @@ public:
 
 private:
     // What the frame plan asks about the uploaded scene (see ResourceQuery). The mesh list and the
-    // scene's images are real; no environment cube or skinned mesh is uploaded yet.
+    // scene's images are real; no environment cube image is uploaded (M6 reflects the scene by
+    // ray tracing in place of the cube sample) and no skinned mesh is uploaded yet.
     [[nodiscard]] const std::vector<GpuMesh>& meshes() const override;
     [[nodiscard]] bool hasImage(int index) const override;
     [[nodiscard]] bool hasEnvCube(int index) const override;

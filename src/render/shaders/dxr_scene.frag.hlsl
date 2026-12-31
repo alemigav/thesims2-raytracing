@@ -4,11 +4,14 @@
 // alpha replicate, texture use, the light-map path for floors and walls, unlit, the vertex-lit
 // (object) path with the per-pixel normal-mapped lights, the sky-and-sun fallback, per-vertex
 // specular and emissive — the ray-traced sun visibility from the frame's sun mask (M5.8), applied
-// as scene.frag.hlsl applies the sun map's: removing the sun's share where it is blocked — and a
-// wall's door and window mask: a hole where the mask's alpha is below half (M5.8 follow-up).
-// Not ported yet: lamp and Sim projected shadows, environment cubes, ground bounce, caustics,
-// skirt lamps, cel shading, snow, underwater haze, highlight, skin light, the light-map fade-from
-// texture and the simLighting branch (see docs/native-raster-m57.md).
+// as scene.frag.hlsl applies the sun map's: removing the sun's share where it is blocked — a wall's
+// door and window mask: a hole where the mask's alpha is below half (M5.8 follow-up) — and (M6) the
+// ray-traced ambient occlusion (multiplying the diffuse light) and ray-traced reflections for
+// environment-cube materials (added scaled by the material's env-cube colour in place of the cube
+// sample scene.frag.hlsl adds).
+// Not ported yet: lamp and Sim projected shadows, environment cube *textures*, ground bounce,
+// caustics, skirt lamps, cel shading, snow, underwater haze, highlight, skin light, the light-map
+// fade-from texture and the simLighting branch (see docs/native-raster-m57.md).
 Texture2D<float4> baseTexture : register(t0, space0);
 SamplerState baseSampler : register(s0, space0);
 Texture2D<float4> lightMapTexture : register(t1, space0);
@@ -17,6 +20,8 @@ Texture2D<float4> normalTexture : register(t2, space0);
 SamplerState normalSampler : register(s2, space0);
 Texture2D<float> sunMaskTexture : register(t3, space0);  // M5.8: sun visibility per pixel (1 lit, 0 shadowed)
 Texture2D<float4> maskTexture : register(t4, space0);    // a wall's door or window mask (white when none)
+Texture2D<float> aoTexture : register(t5, space0);       // M6: ray-traced ambient visibility (1 = open)
+Texture2D<float4> reflectionTexture : register(t6, space0);  // M6: ray-traced reflection colour
 
 cbuffer Material : register(b1) {
     float4 color;          // the material's diffuse, alpha in w
@@ -30,6 +35,8 @@ cbuffer Material : register(b1) {
     float4 sunSplit;       // rgb: the sun's light in the light map, w: 1 here, 2 a neighbor's ground, 3 a thing in a room
     float4 sunWorld;       // xyz: toward the sun (Shadows::toSun), w: 1 when ray-traced sun shadows are drawn this frame
     float4 wallMask;       // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
+    float4 envCube;        // rgb: the environment cube's colour scale, w: 1 when the material reflects it
+    float4 gi;             // x: AO strength (0: off), y: 1 when the reflection texture is valid this frame
 };
 
 struct PSInput {
@@ -87,6 +94,12 @@ float4 main(PSInput input) : SV_Target {
     // M5.8: how much of the sun reaches the surface this pixel shows (from the ray-traced sun mask).
     const bool sunOn = sunWorld.w > 0.5;
     const float sunSeen = sunOn ? sunMaskTexture.Load(int3(int2(input.position.xy), 0)) : 1.0;
+    // M6: the ray-traced ambient visibility (darkening the diffuse light by visibility^strength, as the
+    // game's Ambient Occlusion option darkens corners) and the ray-traced reflection (added over the
+    // lit colour scaled by the material's env-cube colour, where scene.frag.hlsl adds the cube sample).
+    const int2 pixel = int2(input.position.xy);
+    const float ao = gi.x > 0.0 ? max(pow(aoTexture.Load(int3(pixel, 0)), gi.x), 0.05) : 1.0;
+    const float3 reflection = envCube.w > 0.5 && gi.y > 0.5 ? reflectionTexture.Load(int3(pixel, 0)).rgb * envCube.rgb : float3(0, 0, 0);
     float4 texel = extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv) : float4(1, 1, 1, 1);
     if (extra2.y > 0.5) {
         texel.rgb = texel.aaa;  // alphaReplicate
@@ -123,10 +136,10 @@ float4 main(PSInput input) : SV_Target {
         } else {
             rgb = saturate(base * lit * lightMap.x);
         }
-        return float4(rgb, albedo.a);
+        return float4(rgb * ao + reflection, albedo.a);
     }
     if (extra2.x > 0.5) {
-        return albedo;
+        return float4(albedo.rgb + reflection, albedo.a);
     }
     float3 rgb;
     if (input.light.w > 1.5) {
@@ -157,9 +170,11 @@ float4 main(PSInput input) : SV_Target {
         const float sun = saturate(dot(n, sunDirection.xyz)) * 0.75;
         rgb = albedo.rgb * (sky + sun);
     }
+    rgb *= ao;
     rgb += input.specular * (sunOn ? lerp(sunSeen, 1, input.sunShare.w) : 1.0);
     if (emissive.w > 0.5) {
         rgb += emissive.rgb * (extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv).rgb : float3(1, 1, 1)) * input.vcolor;
     }
+    rgb += reflection;
     return float4(rgb, albedo.a);
 }
