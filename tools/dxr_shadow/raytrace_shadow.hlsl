@@ -60,7 +60,7 @@ void RayGen() {
     OutF[idx] = p.a;
     OutU[idx] = uint4(asuint(p.b.x), asuint(p.b.y), asuint(p.b.z), asuint(p.b.w));
 
-    uint occluded = 0;
+    uint occluded = 0, shadowInst = 0, shadowPrim = 0;
     if (asuint(p.b.w) != 0u) {
         const float3 hitPos = ray.Origin + dir * p.a.x;
         const float3 n = p.a.yzw;
@@ -78,8 +78,10 @@ void RayGen() {
         // Mask 0x01 = shadow casters only; hit group record 1 = shadow any-hit group.
         TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 1, 0, 1, shadow, s);
         occluded = asuint(s.b.w) != 0u ? 1u : 0u;
+        shadowInst = asuint(s.b.x);  // debug: which instance / primitive the shadow ray hit
+        shadowPrim = asuint(s.b.y);
     }
-    OutV[idx] = uint4(occluded, 0u, 0u, 0u);
+    OutV[idx] = uint4(occluded, shadowInst, shadowPrim, 0u);
 }
 
 [shader("miss")]
@@ -148,5 +150,7 @@ void ShadowAnyHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr
 [shader("closesthit")]
 void ShadowClosestHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) {
     // Nearest accepted (opaque / alpha-passing) caster hit: the sun is blocked.
+    p.b.x = asfloat(InstanceIndex());
+    p.b.y = asfloat(PrimitiveIndex());
     p.b.w = asfloat(1u);
 }

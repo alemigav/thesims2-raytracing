@@ -33,7 +33,7 @@ Hypotheses still open (in order of likelihood):
 2. a bug in the CPU inline caster loop's glass/fence handling (transparent-through-fence count reads 0 while `glass pass-throughs` counts 344–637),
 3. checker UV/parity mismatch at non-edge cells (the barycentric mapping was tried both ways; counts barely changed, so this is less likely).
 
-**Next experiment (smallest):** add a debug output buffer per pixel holding the shadow ray's nearest hit geometry/instance (`ShadowClosestHit` writes `InstanceIndex()`+`PrimaryIndex`), run phase A, and print for one mismatching pixel which instance the GPU shadow ray hit. That identifies immediately whether it is the glass itself (mask/record issue) or the fence (alpha/UV issue). Then fix the corresponding side, re-verify, and only then the milestone can move to `VERIFIED`.
+Diagnostic executed — see §6.
 
 ## 4. Limitations / not done
 
