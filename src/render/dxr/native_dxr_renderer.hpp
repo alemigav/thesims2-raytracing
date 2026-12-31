@@ -4,6 +4,7 @@
 // launcher's Renderer choice; never the default.
 #pragma once
 
+#include "render/frame_plan.hpp"
 #include "render/irenderer.hpp"
 #include "render/shared_state.hpp"
 
@@ -17,7 +18,7 @@ class Window;
 
 namespace ts2::render {
 
-class NativeDxrRenderer final : public RendererState {
+class NativeDxrRenderer final : public RendererState, private ResourceQuery {
 public:
     // Throws std::runtime_error saying why when the machine, driver or shaders can't give the
     // native renderer (no DXR tier 1.0, no adapter driving the window's monitor, missing shaders).
@@ -54,8 +55,22 @@ public:
     void setWaitForScreen(bool on) override;
 
 private:
+    // What the frame plan asks about the uploaded scene (see ResourceQuery). No textures, cubes or
+    // skinned meshes are uploaded yet, so only the mesh list is real.
+    [[nodiscard]] const std::vector<GpuMesh>& meshes() const override;
+    [[nodiscard]] bool hasImage(int index) const override;
+    [[nodiscard]] bool hasEnvCube(int index) const override;
+    [[nodiscard]] bool hasFadeFrom(int index) const override;
+    [[nodiscard]] float lightMapFade() const override { return 0.0f; }
+    [[nodiscard]] bool skinReady(std::uint32_t buffers) const override;
+
+    // Re-packs the scene's meshes and uploads them again (scene growth and mesh replacement).
+    void rebuildScene(const scene::Scene& scene);
+
     struct Impl;
+    struct SceneState;
     std::unique_ptr<Impl> impl_;
+    std::shared_ptr<SceneState> scene_;
     bool deviceLost_ = false;
     int failedFrames_ = 0;
     void noteFrame(bool worked);

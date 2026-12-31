@@ -23,6 +23,10 @@ Regenerate with: parse every `virtual` declaration in that header; re-run whenev
 - **Inherited from `RendererState`** (46): `changeMaterials`, `posedInView`, `replaceLightSets`, `setBumpMapping`, `setCensorBoxes`, `setClearColor`, `setDetailedTrees`, `setEyes`, `setFloorAndWallNormalMapping`, `setHighlight`, `setImposterAlpha`, `setImposterLight`, `setImpostersLeftOut`, `setImpostersShown`, `setInstance`, `setJoints`, `setLights`, `setLotTime`, `setMaterialDetailBumps`, `setMaterials`, `setMorphWeights`, `setNeighborGrounds`, `setNoReflection`, `setObjectLighting`, `setObjectShadow`, `setPlace`, `setReflections`, `setRefusedLook`, `setSeaReflections`, `setShadowOptions`, `setShadows`, `setShapeColor`, `setSnowCursor`, `setSnowShimmer`, `setSoftSkinLight`, `setSpecularHighlights`, `setSpriteScale`, `setStreetShadow`, `setSunCasters`, `setTerrainTiles`, `setTileHighlight`, `setTime`, `setWaterReflections`, `show`, `showParticles`, `showSprites`.
 - **Default bodies relied on** (28): `addImposters`, `addPrepared`, `drawInset`, `drawKept`, `dropHeldView`, `dropInset`, `holdView`, `imagesUploaded`, `leaveOutPrepared`, `makePreparedLevels`, `prepareAddition`, `prepareImposterTextures`, `refillPrepared`, `releasePictureTargets`, `releaseUploaded`, `screenRefreshRate`, `setAmbientOcclusion`, `setAmbientOcclusionHalfSize`, `setFilmEffects`, `setHeldView`, `setKeepFrames`, `setSeaLight`, `setSmoothEdges`, `setTerrainGround`, `showAgain`, `startPreparedImages`, `takePreparedImages`, `updateMeshVertices`.
 
+## M5.6 native raster status
+
+`NativeDxrRenderer` now implements the scene bridge for real (`docs/native-raster-m56.md`): `packMesh` of every `scene.meshes` entry into one native vertex/index buffer pair, `RendererState::copyScene`/`swapScene` for the CPU mirror, `ResourceQuery` (real `meshes()`, everything else false), `FrameView::make` + `FramePlan::collectDraws` + `uniformsFor` driving native draws of the `opaque` and `layers` lists with a reversed-Z depth buffer and a texture-less flat shader. Still open: `hasImage` stays false (no textures), no sky/terrain/water pass, `blended` list skipped, `skinReady` false (skinned parts skipped), `drawInstancesToImage` nullopt, sprites/particles/effects/AO/censor not drawn. `addMeshes`/`replaceMeshes` re-pack the whole mesh set (they do not append incrementally).
+
 ## Threading / ownership requirements (from the contract comments)
 
 - `prepare(scene)` may run on a worker thread when `capabilities().threadedPrepare` is true and must then upload on that thread (`irenderer.hpp:120-122`; the SDL renderer shares its single device under `geometryLock_`, `renderer.hpp:799-803`; app uses `std::async`).
@@ -40,23 +44,23 @@ Columns: header line | declaration | pure/default | renderer-typed call sites fo
 | 78 | `~IRenderer() = default` | default-decl | 0 in 0 files; — | — | — (default dtor) | — |
 | 87 | `~PreparedBase() = default` | default-decl | 0 in 0 files; — | — | — (default dtor) | — |
 | 90 | `void releaseSome(std::size_t textures) = 0` | pure | 0 in 0 files; — | — | Implemented (M5.5): empty shell | — |
-| 116 | `Capabilities capabilities() const = 0` | pure | 12 in 7 files; `app/game_graphics.cpp`:3, `app/game_surroundings.cpp`:3 | read by app (see above) | Implemented (M5.5): honest shell caps | — |
-| 122 | `Prepared prepare(const scene::Scene& scene) const = 0` | pure | 4 in 4 files; `app/game_lot_dialogs.cpp`:1, `app/game_lot_load.cpp`:1 | `threadedPrepare` | Implemented (M5.5): empty Prepared shell | — |
-| 124 | `void upload(Prepared prepared) = 0` | pure | 3 in 2 files; `app/game_neighborhood.cpp`:2, `app/main.cpp`:1 | — | Implemented (M5.5): empty Prepared shell | — |
-| 126 | `Prepared swap(Prepared prepared) = 0` | pure | 2 in 1 files; `app/game_lot_load.cpp`:2 | — | Implemented (M5.5): empty Prepared shell | — |
+| 116 | `Capabilities capabilities() const = 0` | pure | 12 in 7 files; `app/game_graphics.cpp`:3, `app/game_surroundings.cpp`:3 | read by app (see above) | Implemented (M5.6): honest caps (no textures/UI/sky/shadows yet) | — |
+| 122 | `Prepared prepare(const scene::Scene& scene) const = 0` | pure | 4 in 4 files; `app/game_lot_dialogs.cpp`:1, `app/game_lot_load.cpp`:1 | `threadedPrepare` | Implemented (M5.6): packs scene meshes, mirrors state | — |
+| 124 | `void upload(Prepared prepared) = 0` | pure | 3 in 2 files; `app/game_neighborhood.cpp`:2, `app/main.cpp`:1 | — | Implemented (M5.6): swaps scene, uploads native buffers | — |
+| 126 | `Prepared swap(Prepared prepared) = 0` | pure | 2 in 1 files; `app/game_lot_load.cpp`:2 | — | Implemented (M5.6): swaps scene and native buffers both ways | — |
 | 129 | `bool uploaded() = 0` | pure | 4 in 2 files; `app/menu.cpp`:3, `app/game_create_sim.cpp`:1 | — | Implemented (M5.5): true | — |
 | 132 | `void show(std::vector<std::uint8_t> visible) = 0` | pure | 54 in 26 files; `app/game_sim_pictures.cpp`:11, `app/portraits.cpp`:5 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 133 | `bool posedInView(std::size_t instance, const Camera& camera, unsigned width, unsigned height) const = 0` | pure | 1 in 1 files; `app/sims_in_view.cpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
-| 136 | `void setSprites(const std::vector<std::pair<int, const scene::Image*>>& images) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | No-op until raster (M5.6) | — |
+| 136 | `void setSprites(const std::vector<std::pair<int, const scene::Image*>>& images) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | No-op until M5.7 (textures) | — |
 | 138 | `void setClearColor(float r, float g, float b) = 0` | pure | 2 in 2 files; `app/game_neighborhood.cpp`:1, `app/menu.cpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 141 | `void showSprites(std::vector<Sprite>& sprites, bool scene = true) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 144 | `void showParticles(std::vector<scene::ParticleVertex>& vertices, std::vector<ParticleBatch>& batches) = 0` | pure | 3 in 1 files; `app/game_effects.cpp`:3 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 147 | `void setSpriteScale(float scale) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
-| 151 | `bool draw(const Camera& camera) = 0` | pure | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | Implemented (M5.5): diagnostic pattern to swapchain | — |
+| 151 | `bool draw(const Camera& camera) = 0` | pure | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | Implemented (M5.6): scene raster or pattern to swapchain | — |
 | 154 | `bool deviceLost() const` | default-body | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | Implemented (M5.5): 30-failed-frame latch | — |
-| 157 | `bool drawToFile(const Camera& camera, unsigned width, unsigned height, const std::filesystem::path& path) = 0` | pure | 3 in 2 files; `app/menu.cpp`:2, `app/main.cpp`:1 | `offscreen` | Implemented (M5.5): pattern offscreen + PNG | — |
-| 159 | `std::optional<scene::Image> drawViewToImage(const Camera& camera, unsigned width, unsigned height) = 0` | pure | 3 in 1 files; `app/game_snapshot.cpp`:3 | `offscreen` | Implemented (M5.5): pattern offscreen image | — |
-| 166 | `std::optional<scene::Image> drawInstancesToImage(const Camera& camera, unsigned width, unsigned height, std…` | pure | 8 in 4 files; `app/portraits.cpp`:5, `app/game_decorations.cpp`:1 | `offscreen` | No-op: returns nullopt (raster M5.6) | — |
+| 157 | `bool drawToFile(const Camera& camera, unsigned width, unsigned height, const std::filesystem::path& path) = 0` | pure | 3 in 2 files; `app/menu.cpp`:2, `app/main.cpp`:1 | `offscreen` | Implemented (M5.6): scene raster/pattern offscreen + PNG | — |
+| 159 | `std::optional<scene::Image> drawViewToImage(const Camera& camera, unsigned width, unsigned height) = 0` | pure | 3 in 1 files; `app/game_snapshot.cpp`:3 | `offscreen` | Implemented (M5.6): scene raster/pattern offscreen image | — |
+| 166 | `std::optional<scene::Image> drawInstancesToImage(const Camera& camera, unsigned width, unsigned height, std…` | pure | 8 in 4 files; `app/portraits.cpp`:5, `app/game_decorations.cpp`:1 | `offscreen` | No-op: returns nullopt (M5.7+) | — |
 | 182 | `bool makePreparedLevels(Prepared& scene, std::size_t textures)` | default-body | 1 in 1 files; `app/imposter_baker.cpp`:1 | — | Default body relied on (see native-backend-m55.md §3) | — |
 | 189 | `void releasePictureTargets()` | default-body | 1 in 1 files; `app/game_surroundings.cpp`:1 | — | Default body relied on (see native-backend-m55.md §3) | — |
 | 193 | `~PicturesBase() = default` | default-decl | 0 in 0 files; — | — | — (default dtor) | — |
@@ -64,17 +68,17 @@ Columns: header line | declaration | pure/default | renderer-typed call sites fo
 | 206 | `std::optional<std::vector<scene::Image>> takePreparedImages(PicturesBase& pictures)` | default-body | 1 in 1 files; `app/imposter_baker.cpp`:1 | `offscreen`? | Default body relied on (see native-backend-m55.md §3) | — |
 | 212 | `std::string backend() const = 0` | pure | 0 in 0 files; — | — | Implemented (M5.5): "direct3d12" | — |
 | 214 | `std::string device() const = 0` | pure | 2 in 2 files; `app/main.cpp`:1, `app/menu.cpp`:1 | — | Implemented (M5.5): adapter/driver + native marker | — |
-| 217 | `void benchmark(const Camera& camera, unsigned width, unsigned height, int frames) = 0` | pure | 1 in 1 files; `app/main.cpp`:1 | — | Implemented (M5.5): offscreen pattern timing | — |
+| 217 | `void benchmark(const Camera& camera, unsigned width, unsigned height, int frames) = 0` | pure | 1 in 1 files; `app/main.cpp`:1 | — | Implemented (M5.6): offscreen scene raster timing | — |
 | 221 | `void setJoints(std::size_t instance, const std::vector<scene::Transform>& joints) = 0` | pure | 7 in 3 files; `app/portraits.cpp`:5, `app/game_sim_pictures.cpp`:1 | `gpuSkinning` (contract-level) | Inherited `RendererState` (CPU mirror only) | — |
 | 224 | `void setMorphWeights(std::size_t instance, const std::vector<float>& weights) = 0` | pure | 7 in 3 files; `app/portraits.cpp`:5, `app/game_sim_pictures.cpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 227 | `void setEyes(std::size_t instance, const std::array<float, 4>& eyes) = 0` | pure | 6 in 2 files; `app/portraits.cpp`:5, `app/lot_view.hpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 229 | `void setPlace(std::size_t instance, const scene::Transform& transform) = 0` | pure | 13 in 8 files; `app/game_decorations.cpp`:3, `app/game_effects.cpp`:2 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 232 | `void setMaterials(std::size_t instance, std::vector<int> materials) = 0` | pure | 3 in 3 files; `app/game_recolour_window.cpp`:1, `app/main.cpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
-| 235 | `void addMaterials(const scene::Scene& scene) = 0` | pure | 38 in 17 files; `app/game_effects.cpp`:6, `app/game_recolour_window.cpp`:4 | — | No-op until raster (M5.6) | — |
+| 235 | `void addMaterials(const scene::Scene& scene) = 0` | pure | 38 in 17 files; `app/game_effects.cpp`:6, `app/game_recolour_window.cpp`:4 | — | Implemented (M5.6): mirrors materials and light sets | — |
 | 236 | `void changeMaterials(const scene::Scene& scene, const std::vector<int>& indexes) = 0` | pure | 2 in 1 files; `app/game_recolour_window.cpp`:2 | — | Inherited `RendererState` (CPU mirror only) | — |
-| 238 | `void addMeshes(const scene::Scene& scene) = 0` | pure | 24 in 16 files; `app/game_sim_pictures.cpp`:4, `app/family_picture_save.cpp`:3 | — | No-op until raster (M5.6) | — |
+| 238 | `void addMeshes(const scene::Scene& scene) = 0` | pure | 24 in 16 files; `app/game_sim_pictures.cpp`:4, `app/family_picture_save.cpp`:3 | — | Implemented (M5.6): re-packs and uploads grown mesh list | — |
 | 241 | `std::size_t imagesUploaded() const` | default-body | 1 in 1 files; `app/menu.cpp`:1 | — | Default body relied on (see native-backend-m55.md §3) | — |
-| 244 | `void replaceMeshes(const scene::Scene& scene, const std::vector<std::size_t>& indexes) = 0` | pure | 10 in 8 files; `app/game_move_lot.cpp`:2, `app/game_walls.cpp`:2 | — | No-op until raster (M5.6) | — |
+| 244 | `void replaceMeshes(const scene::Scene& scene, const std::vector<std::size_t>& indexes) = 0` | pure | 10 in 8 files; `app/game_move_lot.cpp`:2, `app/game_walls.cpp`:2 | — | Implemented (M5.6): re-packs and uploads mesh list | — |
 | 247 | `void updateMeshVertices(const scene::Scene& scene, std::size_t mesh, const std::vector<std::pair<std::uint3…` | default-body | 6 in 5 files; `app/game_walls.cpp`:2, `app/game_create_sim_face_sliders.cpp`:1 | — | Default body relied on (see native-backend-m55.md §3) | — |
 | 255 | `~AdditionBase() = default` | default-decl | 0 in 0 files; — | — | — (default dtor) | — |
 | 263 | `Addition prepareAddition(const scene::Scene& add, const std::vector<int>& shared, bool removable) const` | default-body | 0 in 0 files; — | `threadedPrepare` | Default body relied on (see native-backend-m55.md §3) | — |
@@ -85,16 +89,16 @@ Columns: header line | declaration | pure/default | renderer-typed call sites fo
 | 305 | `void setInstance(const scene::Scene& scene, std::size_t index) = 0` | pure | 43 in 15 files; `app/game_snow.cpp`:10, `app/game_sim_pictures.cpp`:9 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 307 | `void setLights(const scene::Scene& scene, std::size_t index) = 0` | pure | 4 in 3 files; `app/main.cpp`:2, `app/lot_daylight.cpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
 | 310 | `void replaceLightSets(const scene::Scene& scene) = 0` | pure | 1 in 1 files; `app/lot_daylight.cpp`:1 | — | Inherited `RendererState` (CPU mirror only) | — |
-| 314 | `void setImages(const scene::Scene& scene, const std::vector<int>& indexes, bool fade = false, bool levels =…` | pure | 9 in 6 files; `app/game_recolour_window.cpp`:3, `app/game_surroundings.cpp`:2 | `refill`/`keptFrames` no; fade path | No-op until raster (M5.6) | — |
-| 318 | `void setImagePixels(int index, const scene::Image& image) = 0` | pure | 1 in 1 files; `app/tv_stations.cpp`:1 | — | No-op until raster (M5.6) | — |
-| 320 | `void setLightMapFade(float fade) = 0` | pure | 3 in 1 files; `app/lot_daylight.cpp`:3 | — | No-op until raster (M5.6) | — |
-| 322 | `void setLightMapFadeFrom(const std::map<int, scene::Image>& images) = 0` | pure | 1 in 1 files; `app/lot_daylight.cpp`:1 | — | No-op until raster (M5.6) | — |
-| 325 | `void setSkybox(const std::vector<scene::Image>& faces) = 0` | pure | 1 in 1 files; `app/lot_daylight.cpp`:1 | — | No-op until raster (M5.6) | — |
-| 328 | `void setTerrainLightMap(const scene::Image& lightMap) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | No-op until raster (M5.6) | — |
+| 314 | `void setImages(const scene::Scene& scene, const std::vector<int>& indexes, bool fade = false, bool levels =…` | pure | 9 in 6 files; `app/game_recolour_window.cpp`:3, `app/game_surroundings.cpp`:2 | `refill`/`keptFrames` no; fade path | No-op until M5.7 (textures) | — |
+| 318 | `void setImagePixels(int index, const scene::Image& image) = 0` | pure | 1 in 1 files; `app/tv_stations.cpp`:1 | — | No-op until M5.7 (textures) | — |
+| 320 | `void setLightMapFade(float fade) = 0` | pure | 3 in 1 files; `app/lot_daylight.cpp`:3 | — | No-op until M5.7 (textures) | — |
+| 322 | `void setLightMapFadeFrom(const std::map<int, scene::Image>& images) = 0` | pure | 1 in 1 files; `app/lot_daylight.cpp`:1 | — | No-op until M5.7 (textures) | — |
+| 325 | `void setSkybox(const std::vector<scene::Image>& faces) = 0` | pure | 1 in 1 files; `app/lot_daylight.cpp`:1 | — | No-op until M5.7 (textures) | — |
+| 328 | `void setTerrainLightMap(const scene::Image& lightMap) = 0` | pure | 1 in 1 files; `app/menu.cpp`:1 | — | No-op until M5.7 (textures) | — |
 | 332 | `void setTerrainGround(const scene::PaintedTerrain&)` | default-body | 1 in 1 files; `app/game_move_lot.cpp`:1 | — | Default body relied on (see native-backend-m55.md §3) | — |
 | 335 | `void setSeaLight(float)` | default-body | 1 in 1 files; `app/menu.cpp`:1 | — | Default body relied on (see native-backend-m55.md §3) | — |
-| 339 | `void setNeighborhoodSky(const std::vector<scene::Image>& faces) = 0` | pure | 2 in 2 files; `app/game_lot_load.cpp`:1, `app/menu.cpp`:1 | — | No-op until raster (M5.6) | — |
-| 342 | `void setSurroundings(const scene::Scene& scene) = 0` | pure | 1 in 1 files; `app/game_surroundings.cpp`:1 | — | No-op until raster (M5.6) | — |
+| 339 | `void setNeighborhoodSky(const std::vector<scene::Image>& faces) = 0` | pure | 2 in 2 files; `app/game_lot_load.cpp`:1, `app/menu.cpp`:1 | — | No-op until M5.7 (textures) | — |
+| 342 | `void setSurroundings(const scene::Scene& scene) = 0` | pure | 1 in 1 files; `app/game_surroundings.cpp`:1 | — | No-op until M5.7 (textures) | — |
 | 346 | `~ImposterTexturesBase() = default` | default-decl | 0 in 0 files; — | — | — (default dtor) | — |
 | 351 | `ImposterTextures prepareImposterTextures(const scene::SharedImages& images) const` | default-body | 1 in 1 files; `app/imposter_baker.cpp`:1 | `threadedPrepare` | Default body relied on (see native-backend-m55.md §3) | — |
 | 359 | `void addImposters(const scene::Scene& scene, ImposterTextures ahead = {})` | default-body | 4 in 3 files; `app/game_place_lot.cpp`:2, `app/game_move_lot.cpp`:1 | — | Default body relied on (see native-backend-m55.md §3) | — |
