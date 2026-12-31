@@ -33,11 +33,13 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -119,8 +121,13 @@ struct alignas(16) DxrMaterial {
     float waterMoon[4];         // pond: the night colour rgb, w: moonlit factor; pool: xyz toward the sun; sea: mirror scale rgb, w opacity add
     float waterView[4];         // xyz: the camera's position, w: the lot's time in seconds
     float waterModel[4][4];     // the instance's placement (rows; the last row is 0,0,0,1)
+    // T20 (M7): optional PBR metadata (docs/materials-m7.md). Identity / off when no sidecar names
+    // the material, so the faithful default look is unchanged: albedo rgb (1,1,1), roughness 0 (no
+    // reflection-direction jitter), metallic 0, dielectric IOR 1.5, emission scale 1.
+    float pbr0[4];              // rgb: albedo multiplier on the material's diffuse; w: roughness 0..1 (0 = faithful)
+    float pbr1[4];              // x: metallic 0..1; y: dielectric IOR; z: emission scale; w: unused
 };
-static_assert(sizeof(DxrMaterial) == 400 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
+static_assert(sizeof(DxrMaterial) == 432 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
 
 constexpr unsigned kSpriteFloats = 8;  // position, texture coordinates, colour
 constexpr unsigned kSamplerCount = 24;
@@ -559,9 +566,155 @@ struct NativeDxrRenderer::Impl {
     bool debugActive = false;
     bool lost = false;
 
+    // T20 (M7): optional PBR material metadata (docs/materials-m7.md), keyed by material name
+    // (lower-case) or "*" for every material without its own entry. The sidecar is an external text
+    // file named by the NEOTS2_PBR_MATERIALS environment variable (never part of the repository);
+    // without it every material keeps the faithful defaults, which leave the look unchanged.
+    struct PbrMaterial {
+        float albedo[3] = {1.0f, 1.0f, 1.0f};  // multiplier on the material's diffuse colour / texture
+        float roughness = 0.0f;                 // 0: no reflection-direction jitter (faithful default)
+        float metallic = 0.0f;                  // 0..1: diffuse fades, reflections take the albedo
+        float ior = 1.5f;                       // dielectric index of refraction: F0 = ((ior-1)/(ior+1))^2
+        float emission = 1.0f;                  // scale on the material's emissive term
+    };
+    std::unordered_map<std::string, PbrMaterial> pbrRegistry;
+    std::unordered_map<const scene::Material*, PbrMaterial> pbrCache;  // resolved per material of the current scene
+    std::size_t pbrMatched = 0;                                        // scene materials with a sidecar entry
+
+    static std::string pbrLower(std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        return s;
+    }
+
+    // Reads the sidecar: one material per line, "<material name or *> key=value ...", '#' starts a
+    // comment; keys albedo=r,g,b roughness=0..1 metallic=0..1 ior=1..3 emission=scale. Malformed
+    // lines are reported and skipped; the defaults stay for everything not named.
+    void loadPbrMaterials() {
+#if defined(_MSC_VER)
+        char* raw = nullptr;
+        std::size_t rawSize = 0;
+        const errno_t got = _dupenv_s(&raw, &rawSize, "NEOTS2_PBR_MATERIALS");
+        const std::string fromEnv = got == 0 && raw != nullptr ? std::string(raw) : std::string();
+        std::free(raw);
+        const char* path = fromEnv.empty() ? nullptr : fromEnv.c_str();
+#else
+        const char* path = std::getenv("NEOTS2_PBR_MATERIALS");
+#endif
+        if (path == nullptr || path[0] == '\0') {
+            diag::info("dxr: PBR materials: faithful default mode (no NEOTS2_PBR_MATERIALS sidecar)");
+            return;
+        }
+        std::ifstream in(path);
+        if (!in) {
+            diag::warning(std::format("dxr: PBR materials: sidecar {} could not be opened; faithful default mode", path));
+            return;
+        }
+        std::size_t lineNo = 0, entries = 0, badLines = 0;
+        std::string line;
+        while (std::getline(in, line)) {
+            ++lineNo;
+            if (const auto hash = line.find('#'); hash != std::string::npos) {
+                line.erase(hash);
+            }
+            std::istringstream fields(line);
+            std::string key;
+            if (!(fields >> key)) {
+                continue;
+            }
+            PbrMaterial m;
+            bool bad = false;
+            std::string token;
+            while (!bad && (fields >> token)) {
+                const auto eq = token.find('=');
+                if (eq == std::string::npos || eq == 0 || eq + 1 >= token.size()) {
+                    bad = true;
+                    break;
+                }
+                const std::string name = pbrLower(token.substr(0, eq));
+                std::string rest = token.substr(eq + 1);
+                const auto numbers = [&rest](float* out, std::size_t n) {
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const auto comma = rest.find(',');
+                        const std::string part = comma == std::string::npos ? rest : rest.substr(0, comma);
+                        try {
+                            std::size_t used = 0;
+                            out[i] = std::stof(part, &used);
+                            if (used != part.size()) {
+                                return false;
+                            }
+                        } catch (const std::exception&) {
+                            return false;
+                        }
+                        rest = comma == std::string::npos ? std::string() : rest.substr(comma + 1);
+                    }
+                    return rest.empty();
+                };
+                float v[3] = {0, 0, 0};
+                if (name == "albedo") {
+                    bad = !numbers(v, 3);
+                    for (int k = 0; k < 3; ++k) {
+                        if (std::isfinite(v[k])) {
+                            m.albedo[k] = std::max(v[k], 0.0f);
+                        }
+                    }
+                } else if (name == "roughness") {
+                    bad = !numbers(v, 1) || !std::isfinite(v[0]);
+                    m.roughness = std::clamp(v[0], 0.0f, 1.0f);
+                } else if (name == "metallic") {
+                    bad = !numbers(v, 1) || !std::isfinite(v[0]);
+                    m.metallic = std::clamp(v[0], 0.0f, 1.0f);
+                } else if (name == "ior") {
+                    bad = !numbers(v, 1) || !std::isfinite(v[0]);
+                    m.ior = std::clamp(v[0], 1.0f, 3.0f);
+                } else if (name == "emission") {
+                    bad = !numbers(v, 1) || !std::isfinite(v[0]);
+                    m.emission = std::clamp(v[0], 0.0f, 16.0f);
+                } else {
+                    bad = true;
+                }
+            }
+            if (bad) {
+                ++badLines;
+                diag::warning(std::format("dxr: PBR materials: line {} not understood, skipped", lineNo));
+                continue;
+            }
+            pbrRegistry[pbrLower(key)] = m;
+            ++entries;
+        }
+        diag::info(std::format("dxr: PBR materials: {} entries from {} ({} lines skipped); faithful defaults for all other materials",
+                               entries, path, badLines));
+    }
+
+    // The metadata in force for a scene material: its own entry, else the "*" entry, else defaults.
+    const PbrMaterial& pbrFor(const scene::Material* material) {
+        static const PbrMaterial faithful;
+        if (material == nullptr || pbrRegistry.empty()) {
+            return faithful;
+        }
+        if (const auto cached = pbrCache.find(material); cached != pbrCache.end()) {
+            return cached->second;
+        }
+        PbrMaterial resolved;
+        if (const auto own = pbrRegistry.find(pbrLower(material->name)); own != pbrRegistry.end()) {
+            resolved = own->second;
+            ++pbrMatched;
+        } else if (const auto any = pbrRegistry.find("*"); any != pbrRegistry.end()) {
+            resolved = any->second;
+            ++pbrMatched;
+        }
+        return pbrCache.emplace(material, resolved).first->second;
+    }
+
     void init(platform::Window& w, const std::filesystem::path& shaders) {
         window = &w;
         shaderFolder = shaders;
+        pbrCache.clear();
+        pbrMatched = 0;
+        loadPbrMaterials();
         HWND hwnd = static_cast<HWND>(window->nativeHandle());
         if (hwnd == nullptr) {
             throw std::runtime_error("native dxr: the window has no Windows handle (SDL didn't give an HWND)");
@@ -3812,6 +3965,7 @@ struct NativeDxrRenderer::Impl {
             return;
         }
         srvCache.clear();  // new textures mean new descriptor resources
+        pbrCache.clear();  // and new material objects to resolve the PBR metadata for
         // The shadow cut-out array is rebuilt from the new scene's images on its first shadow frame.
         cutoutArray.Reset();
         cutoutSliceOf.clear();
@@ -4493,7 +4647,28 @@ struct NativeDxrRenderer::Impl {
                     // outdoors' texture light and moonlight, the pool the sun's colour and night scale,
                     // the camera's eye and the lot's time).
                     const int water = Impl::waterKind(r, d);
+                    if (water == 0) {
+                        // T20 (M7): the material's optional PBR metadata; faithful defaults (albedo 1,
+                        // roughness 0, metallic 0, IOR 1.5, emission 1) when no sidecar names it.
+                        const PbrMaterial& pbr = pbrFor(d.material);
+                        mat.pbr0[0] = pbr.albedo[0];
+                        mat.pbr0[1] = pbr.albedo[1];
+                        mat.pbr0[2] = pbr.albedo[2];
+                        mat.pbr0[3] = pbr.roughness;
+                        mat.pbr1[0] = pbr.metallic;
+                        mat.pbr1[1] = pbr.ior;
+                        mat.pbr1[2] = pbr.emission;
+                        mat.pbr1[3] = 0.0f;
+                    }
                     if (water != 0) {
+                        // The water shaders have their own model; identity metadata keeps the constants
+                        // well-formed (IOR 1.5, not the zero-initialised 0 that would divide oddly).
+                        mat.pbr0[0] = mat.pbr0[1] = mat.pbr0[2] = 1.0f;
+                        mat.pbr0[3] = 0.0f;
+                        mat.pbr1[0] = 0.0f;
+                        mat.pbr1[1] = 1.5f;
+                        mat.pbr1[2] = 1.0f;
+                        mat.pbr1[3] = 0.0f;
                         std::memcpy(mat.color, d.material->color.data(), sizeof mat.color);
                         mat.waterMode[0] = static_cast<float>(water);
                         mat.waterMode[3] = 1.0f;
@@ -4665,6 +4840,9 @@ struct NativeDxrRenderer::Impl {
                     mat.waterView[2] = camera.eye[2];
                     mat.waterView[3] = r.time_;
                     mat.waterModel[0][0] = mat.waterModel[1][1] = mat.waterModel[2][2] = mat.waterModel[3][3] = 1.0f;
+                    mat.pbr0[0] = mat.pbr0[1] = mat.pbr0[2] = 1.0f;
+                    mat.pbr1[1] = 1.5f;
+                    mat.pbr1[2] = 1.0f;
                     std::memcpy(drawConstantsMapped + offset, &frame, sizeof(VertexUniforms));
                     std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
                     waterDraws.push_back({sheetRow, r.scene_->waterSheetIndexCount, 0, 0, &r.scene_->waterSheetVertexView,

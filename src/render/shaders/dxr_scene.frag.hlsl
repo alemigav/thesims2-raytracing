@@ -1,11 +1,11 @@
-// M5.7/M5.8 native D3D12 raster: scene pixel shader (ps_6_0, entry main).
+﻿// M5.7/M5.8 native D3D12 raster: scene pixel shader (ps_6_0, entry main).
 // A port of the parts of scene.frag.hlsl the opaque/layered pass needs: the base texture through
 // shownUv, the material colour, vertex colour and alpha, alpha cutoff (alpha-tested cutouts),
 // alpha replicate, texture use, the light-map path for floors and walls, unlit, the vertex-lit
 // (object) path with the per-pixel normal-mapped lights, the sky-and-sun fallback, per-vertex
-// specular and emissive — the ray-traced sun visibility from the frame's sun mask (M5.8), applied
-// as scene.frag.hlsl applies the sun map's: removing the sun's share where it is blocked — a wall's
-// door and window mask: a hole where the mask's alpha is below half (M5.8 follow-up) — and (M6) the
+// specular and emissive â€” the ray-traced sun visibility from the frame's sun mask (M5.8), applied
+// as scene.frag.hlsl applies the sun map's: removing the sun's share where it is blocked â€” a wall's
+// door and window mask: a hole where the mask's alpha is below half (M5.8 follow-up) â€” and (M6) the
 // ray-traced ambient occlusion (multiplying the diffuse light). The ray-traced reflection is added
 // afterwards by dxr_composite.frag (scaled by the surface's reflection scale), so a mirror glass is
 // drawn black here and shows its reflection alone.
@@ -38,6 +38,16 @@ cbuffer Material : register(b1) {
     float4 gi;             // x: AO strength (0: off), y: reflections drawn, z: 1 for a mirror glass
     float4 specular;       // T17: rgb the material's specular coefficient, w its power (0 when none)
     float4 aoInfo;         // xy: 1 / (the full target's width and height), z: 1 when the AO buffer is half size (bilinear upsample)
+    // T14â€“T19 water constants (not read by the scene shader; declared so the fields below sit at their offset).
+    float4 waterMode;
+    float4 waterLight;
+    float4 waterMoon;
+    float4 waterView;
+    float4 waterModel[4];    // the instance's placement, four rows (only water shaders read it)
+    // T20 (M7): optional PBR metadata (docs/materials-m7.md). Identity when no sidecar names the
+    // material: albedo (1,1,1), metallic 0, emission scale 1 â€” the faithful default look.
+    float4 pbr0;           // rgb: albedo multiplier on the diffuse colour and texture; w: roughness (reflection path only)
+    float4 pbr1;           // x: metallic 0..1 (diffuse fades out); y: dielectric IOR (reflection path only); z: emission scale
 };
 
 struct PSInput {
@@ -117,6 +127,10 @@ float4 main(PSInput input) : SV_Target {
     }
     float4 albedo = color * texel;
     albedo.rgb *= input.vcolor;
+    // T20 (M7): optional PBR albedo multiplier (1,1,1 by default) and the diffuse share a metallic
+    // material keeps (1 - metallic; 1 by default), applied to the lit paths below.
+    albedo.rgb *= pbr0.rgb;
+    const float pbrDiffuse = 1.0 - saturate(pbr1.x);
     albedo.a *= input.alpha;
     if (albedo.a < extra.w) {
         discard;
@@ -145,7 +159,7 @@ float4 main(PSInput input) : SV_Target {
         } else {
             rgb = saturate(base * lit * lightMap.x);
         }
-        return float4(rgb * ao, albedo.a);
+        return float4(rgb * ao * pbrDiffuse, albedo.a);
     }
     if (extra2.x > 0.5) {
         return albedo;
@@ -179,10 +193,10 @@ float4 main(PSInput input) : SV_Target {
         const float sun = saturate(dot(n, sunDirection.xyz)) * 0.75;
         rgb = albedo.rgb * (sky + sun);
     }
-    rgb *= ao;
+    rgb *= ao * pbrDiffuse;
     rgb += input.specular * (sunOn ? lerp(sunSeen, 1, input.sunShare.w) : 1.0);
     if (emissive.w > 0.5) {
-        rgb += emissive.rgb * (extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv).rgb : float3(1, 1, 1)) * input.vcolor;
+        rgb += emissive.rgb * pbr1.z * (extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv).rgb : float3(1, 1, 1)) * input.vcolor;
     }
     return float4(rgb, albedo.a);
 }
