@@ -14,7 +14,9 @@ Status labels: `NOT STARTED` · `IN PROGRESS` · `BLOCKED` · `IMPLEMENTED — N
 | M0 — Runtime baseline (menu / neighborhood / lot / live mode) | `IN PROGRESS` — menu, neighborhood N001, lot N001_Lot82 renders VERIFIED on SDL GPU/D3D12; live mode + save round-trip + launcher GUI NOT VERIFIED | Unpacked install `…\The Sims 2 Legacy Collection` works (`16 products`, `230 UI packages`, `6 neighborhoods` added to isolated `baseline-save/`); screenshots/logs in project-level `artifacts/baseline/`; see `docs/baseline.md` |
 | M1 — Isolated native DXR dispatch smoke test | `VERIFIED` | `tools/dxr_smoke/` (standalone CMake, `lib_6_3`, triangle BLAS+TLAS, DispatchRays, readback verified 2888 hit / 13496 miss, 0 mismatches, 5/5 iterations, 0 debug errors, bit-identical output across processes) — `docs/dxr-smoke-test.md` |
 | M2 — Native renderer window/presentation prototype | `VERIFIED` (prototype; alt-tab partial) | `tools/dxr_proto/` — SDL 3.4.22 window + native D3D12 device/queue/DXGI flip swapchain on the documented HWND, adapter matched to window monitor, raster diagnostic pattern; resize/minimise/restore/fullscreen/windowed/shutdown all verified by readback (0 mismatches, 0 debug errors, 655 frames presented, 45 skipped while minimised); SDL GPU never created; SDL GPU fallback re-verified. No NeoTS2 integration yet — `docs/dxr-presentation-prototype.md` |
-| M3+ | `NOT STARTED` | See milestone table in the engineering prompt §9 |
+| M3 — Renderer-neutral geometry ingestion | `VERIFIED` | `tools/mesh_ingest` (real `Assets`→`SceneBuilder`→`packMesh` of `fridgeCheap`: 1464 v / 2892 i / 6 prims) + `tools/dxr_mesh` (native D3D12 raster, tint draw, 438/438 projected triangle centroids match `FrameView::make`, 0 mismatches, 0 geometry loss, winding measured: CW-front majority → D3D12 default OK, content hash `0x5D953A723B4ADD0D`, identity/invalidation rules proposed) — `docs/mesh-ingestion-m3.md` |
+| M4 — Static BLAS/TLAS and diagnostic ray queries | `NOT STARTED` | — |
+| M5+ | `NOT STARTED` | See milestone table in the engineering prompt §9 |
 
 ## What was actually done in this pass
 

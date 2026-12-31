@@ -821,6 +821,10 @@ else()
     add_executable(ts2index tools/ts2index/main.cpp)
     target_link_libraries(ts2index PRIVATE ts2content project_warnings)
 
+    # Native DXR work (Milestone 3): dumps one packed model from the game data for tools/dxr_mesh.
+    add_executable(mesh_ingest tools/mesh_ingest/main.cpp)
+    target_link_libraries(mesh_ingest PRIVATE ts2renderplan ts2sim ts2scene ts2paths ts2settings lua50 project_warnings)
+
     add_executable(simrun tools/simrun/main.cpp tools/simrun/lot_household_check.cpp tools/simrun/made_household_check.cpp tools/simrun/pet_shape_check.cpp tools/simrun/save_fields.cpp app/route_sources.cpp)
     target_link_libraries(simrun PRIVATE ts2sim ts2scene project_warnings)
 
