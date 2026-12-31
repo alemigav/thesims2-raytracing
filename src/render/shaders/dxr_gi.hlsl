@@ -108,15 +108,22 @@ void RayGen() {
     const float4 world = mul(inverseViewProjection, float4(nx, ny, depth, 1.0));
     const float3 pos = world.xyz / world.w;
     const float4 gb = GbufferTexture.Load(int3(full, 0));
-    // The drawn normal, turned toward the camera: the hemisphere and the mirror ray stay on the
-    // visible side of the surface whatever its winding or stored normal direction.
-    float3 n = normalize(gb.xyz);
-    if (dot(n, eye.xyz - pos) < 0.0) {
-        n = -n;
-    }
     const int maxRetrace = max(1, (int)params.w);
 
     if (params.z > 0.5) {
+        // T19: only pixels the G-buffer prepass wrote a normal for have ambient visibility. The
+        // raster-only passes (terrain, roads, lot imposters, water sheet) write depth but no normal,
+        // and nothing reads their AO value; leaving them out also stops normalize(0) from turning
+        // each of their rays into a NaN direction (8 undefined TraceRays per pixel at full AO size).
+        if (dot(gb.xyz, gb.xyz) < 1e-12) {
+            return;  // AoOut was set to 1.0 above
+        }
+        // The drawn normal, turned toward the camera, so the hemisphere stays on the visible side of
+        // the surface whatever its winding or stored normal direction.
+        float3 n = normalize(gb.xyz);
+        if (dot(n, eye.xyz - pos) < 0.0) {
+            n = -n;
+        }
         const uint sampleCount = max(1u, (uint)params.x);
         const float3 refAxis = abs(n.z) < 0.99 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
         const float3 t1 = normalize(cross(n, refAxis));
@@ -159,6 +166,11 @@ void RayGen() {
     }
 
     if (reflPass && gb.w > 0.5) {
+        // The drawn normal, turned toward the camera: the mirror ray stays on the visible side.
+        float3 n = normalize(gb.xyz);
+        if (dot(n, eye.xyz - pos) < 0.0) {
+            n = -n;
+        }
         const float3 v = normalize(eye.xyz - pos);
         float3 dir = normalize(reflect(-v, n));
         float3 origin = pos + n * sunDirection.w;

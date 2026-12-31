@@ -179,6 +179,11 @@ scene as opaque stand-in instances:
   are left out, as mirror glass is (T18); reflections in sun mode still lack them.
 - **Not changed.** The stand-ins are not receivers: the imposters/roads draw no ray-traced sun
   shadow or AO of their own; the water sheet remains outside the ray scene.
+- **Correction (see `docs/device-hang-t19.md`).** The TLAS build in `recordPreSceneRays` used
+  `ti.NumDescs = casterCount`, so the instances written after the casters (the terrain grid and
+  these stand-ins) were not actually built into the TLAS until that was fixed to `tlasInstances`.
+  The results below were captured before that fix and show the frame with the stand-ins absent;
+  after the fix the neighborhood frame changes as measured in `device-hang-t19.md` (`hood_tdr_dbg.png`).
 
 Verification (`artifacts/dxr-t19/`):
 

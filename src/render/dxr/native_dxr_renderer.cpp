@@ -1556,7 +1556,9 @@ struct NativeDxrRenderer::Impl {
         const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                            IID_PPV_ARGS(&out));
         if (FAILED(hr)) {
-            diag::error(std::format("dxr: making a {}x{} texture failed ({})", w, h, hrText(hr)));
+            if (!lost) {
+                diag::error(std::format("dxr: making a {}x{} texture failed ({})", w, h, hrText(hr)));
+            }
             return {};
         }
         return out;
@@ -1597,13 +1599,17 @@ struct NativeDxrRenderer::Impl {
         HRESULT hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &stagingDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                      nullptr, IID_PPV_ARGS(&staging));
         if (FAILED(hr)) {
-            diag::error(std::format("dxr: making a {} byte texture staging buffer failed ({})", total, hrText(hr)));
+            if (!lost) {
+                diag::error(std::format("dxr: making a {} byte texture staging buffer failed ({})", total, hrText(hr)));
+            }
             return false;
         }
         std::uint8_t* mapped = nullptr;
         hr = staging->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
         if (FAILED(hr)) {
-            diag::error(std::format("dxr: mapping the texture staging buffer failed ({})", hrText(hr)));
+            if (!lost) {
+                diag::error(std::format("dxr: mapping the texture staging buffer failed ({})", hrText(hr)));
+            }
             return false;
         }
         for (std::size_t i = 0; i < jobs.size(); ++i) {
@@ -1858,7 +1864,9 @@ struct NativeDxrRenderer::Impl {
         ComPtr<ID3D12DescriptorHeap> heap;
         const HRESULT hr = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
         if (FAILED(hr)) {
-            diag::error(std::format("dxr: growing the texture descriptor heap to {} descriptors failed ({})", capacity, hrText(hr)));
+            if (!lost) {
+                diag::error(std::format("dxr: growing the texture descriptor heap to {} descriptors failed ({})", capacity, hrText(hr)));
+            }
             return false;
         }
         srvHeap = heap;
@@ -3044,11 +3052,15 @@ struct NativeDxrRenderer::Impl {
             transition(cmd, gbufferTarget2.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             gbufferState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         }
-        // The TLAS, built only when this frame's ray instances changed.
+        // The TLAS, built only when this frame's ray instances changed. It holds every instance
+        // prepareRayScene wrote this frame — the casters' draws plus the terrain grid and, in the GI
+        // scene, the lot imposters and roads — not just the casters' draws: building with only
+        // `casterCount` descriptors silently left the extra instances out of the TLAS (T16/T19).
+        (void)casterCount;
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS ti{};
         ti.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         ti.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
-        ti.NumDescs = static_cast<UINT>(casterCount);
+        ti.NumDescs = tlasInstances;
         ti.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         ti.InstanceDescs = shadowInstances->GetGPUVirtualAddress();
         if (sunTlasDirty) {
@@ -3424,7 +3436,9 @@ struct NativeDxrRenderer::Impl {
         HRESULT hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                      IID_PPV_ARGS(&out));
         if (FAILED(hr)) {
-            diag::error(std::format("dxr: making the {} failed ({})", what, hrText(hr)));
+            if (!lost) {
+                diag::error(std::format("dxr: making the {} failed ({})", what, hrText(hr)));
+            }
             return {};
         }
         D3D12_HEAP_PROPERTIES uploadHeap{};
@@ -3433,27 +3447,35 @@ struct NativeDxrRenderer::Impl {
         hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                              IID_PPV_ARGS(&staging));
         if (FAILED(hr)) {
-            diag::error(std::format("dxr: making the staging buffer for the {} failed ({})", what, hrText(hr)));
+            if (!lost) {
+                diag::error(std::format("dxr: making the staging buffer for the {} failed ({})", what, hrText(hr)));
+            }
             return {};
         }
         void* mapped = nullptr;
         D3D12_RANGE noRead{0, 0};
         hr = staging->Map(0, &noRead, &mapped);
         if (FAILED(hr)) {
-            diag::error(std::format("dxr: mapping the staging buffer for the {} failed ({})", what, hrText(hr)));
+            if (!lost) {
+                diag::error(std::format("dxr: mapping the staging buffer for the {} failed ({})", what, hrText(hr)));
+            }
             return {};
         }
         std::memcpy(mapped, data, bytes);
         staging->Unmap(0, nullptr);
         if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) {
-            diag::error("dxr: resetting the command list for an upload failed");
+            if (!lost) {
+                diag::error("dxr: resetting the command list for an upload failed");
+            }
             return {};
         }
         transition(list.Get(), out.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyBufferRegion(out.Get(), 0, staging.Get(), 0, bytes);
         transition(list.Get(), out.Get(), D3D12_RESOURCE_STATE_COPY_DEST, after);
         if (FAILED(list->Close())) {
-            diag::error(std::format("dxr: closing the upload command list for the {} failed", what));
+            if (!lost) {
+                diag::error(std::format("dxr: closing the upload command list for the {} failed", what));
+            }
             return {};
         }
         ID3D12CommandList* lists[] = {list.Get()};
@@ -4806,7 +4828,7 @@ struct NativeDxrRenderer::Impl {
     }
 
     bool waitForGpu() {
-        if (device == nullptr || queue == nullptr || fence == nullptr) {
+        if (lost || device == nullptr || queue == nullptr || fence == nullptr) {
             return false;
         }
         ++fenceValue;
@@ -4874,6 +4896,9 @@ struct NativeDxrRenderer::Impl {
     }
 
     bool present(NativeDxrRenderer& r, const Camera& camera) {
+        if (lost) {
+            return false;
+        }
         if (!ensureWindowDepth()) {
             return false;
         }
