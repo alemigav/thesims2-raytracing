@@ -151,6 +151,44 @@ over a mirrored render target (`sea.vert/frag`).
   - Non-pool-style neighborhood (`--gpu-debug`) still takes the sheet path: `water sheet 3371
     quads`, `0 water draws`, `ray-traced reflections, ray-traced AO`, clean (`hood_t19_regress.png`).
 
+## Lot imposters and roads in the ray scene (T19, fourth slice)
+
+Play-testing showed glossy neighborhood objects (the moving cars' paint and glass, the water tower,
+solar nets, the T17 specular materials) reflecting terrain and trees where the houses and roads
+behind them should be, with sparkle on top: reflections traced against a ray scene that held only
+terrain and the generic opaque draws. The two raster-only neighborhood passes now join the ray
+scene as opaque stand-in instances:
+
+- **Meshes.** One BLAS each over the passes' own vertex buffers (`buildFixedLayoutBlas`, shared
+  with the terrain grid): the lot imposters' mesh (`kImposterFloats` 7-float vertices, stride 28 B;
+  its index list is made absolute at pack time — each part's local indices plus its vertex offset —
+  so the whole mesh is one BLAS and the raster draws pass no base vertex) and the road quads
+  (`kRoadFloats` 6-float vertices, stride 24 B). F001: `lot imposters BLAS built (54043 triangles,
+  3.81 MB)`, `roads BLAS built (642 triangles, 0.04 MB)`, built once per scene on the first GI ray
+  frame.
+- **Instances.** Appended after the casters and the terrain instance when the ray scene is the GI
+  scene (sun shadows off, `prepareRayScene(..., sunScene=false)`): identity transform, two-sided
+  mask 0x01, draw-table flag bit 5 (32) for the imposters and bit 6 (64) for the roads, and a flat
+  fallback colour in row `e` (light warm wall tone; asphalt grey).
+- **Hit shading (`dxr_gi.hlsl` `GiHit`).** Both flags are opaque stand-in hits returning the row
+  colour times `ambient + sunColor * 0.6`. A hit that is the visible surface at its pixel never
+  reaches that fallback: the ray generator takes this frame's rendered colour through the colour
+  copy as for any opaque hit, so the houses and roads reflected on screen carry their real shaded,
+  textured colour; only off-screen or occluded hits show the flat tone. They also block AO rays.
+- **Sun frames.** With `--sun-shadows` the ray scene is the sun-caster set and the imposters/roads
+  are left out, as mirror glass is (T18); reflections in sun mode still lack them.
+- **Not changed.** The stand-ins are not receivers: the imposters/roads draw no ray-traced sun
+  shadow or AO of their own; the water sheet remains outside the ray scene.
+
+Verification (`artifacts/dxr-t19/`):
+
+| Run | Result |
+| --- | --- |
+| Neighborhood F001, `--gpu-debug` | `hood_fix_dbg.png` `7EA9EB45AE3CAE6A…`: `lot imposters BLAS built (54043 triangles, 3.81 MB)`, `roads BLAS built (642 triangles, 0.04 MB)`; `1360 scene draws … ray-traced reflections, ray-traced AO`; no D3D12 validation messages (only the start-up debug-layer note and the menu path's known exit warnings); SDL reference `hood_fix_sdl.png` `DE439D9A…`: mean 2.65/255, >24: 1.98 % (cars and foliage differ between captures) |
+| Neighborhood F001 `--pool-style-sea --gpu-debug` | `hood_fix_sea_dbg.png` `FADAC1CE9416FA49…`: `1 water draws: 0 pond, 0 pool, 1 sea`, reflections + AO, clean |
+| 2560×1600 neighborhood close-ups | `hood_fix_hi.png` `A2B44862E164CDB6…`; crops `hi_crossing.png` (cars on the road by the yellow house), `hi_park.png` (ponds reflecting trees/sky), `hi_tower.png` |
+| Lot default / sun+full AO / gate close-ups | unchanged behavior on the lot (no imposters/roads there); see `docs/reflections-t18.md` T19 fixes |
+
 ## Limits (still open)
 
 - **Sea limits.** The ray-traced reflection replaces SDL's mirrored image, so the screen-space
@@ -167,7 +205,11 @@ over a mirrored render target (`sea.vert/frag`).
   native backend does not implement; 9 cars are placed on the roads by `neighborhood: 9 cars on its
   roads` but nothing draws them yet. Plazas/decals drawn through generic layers depend on the
   existing blended pass.
-- Roads and imposters are raster-only: they are not part of the ray TLAS (no ray-traced sun
-  shadows/AO on them, not visible in reflections). Terrain in the TLAS is T16.
+- Roads and imposters are rasterized, not ray receivers: since the fourth slice they are opaque
+  stand-in instances in the GI ray scene (sun shadows off), so reflections and AO see them, but
+  they receive no ray-traced sun shadows or AO themselves, are not in the sun-caster TLAS, and
+  their reflected off-screen colour is a flat fallback tone. Terrain in the TLAS is T16.
+- The water sheet is not in the ray scene; the neighborhood's traced reflections of the sky/trees
+  on it now also see the imposters and roads as stand-ins.
 - Imposter snow layers, per-part frustum culling and the imposter terrain's light-map tint beyond
   `lightMapTint` are not ported (not exercised by the default seed).

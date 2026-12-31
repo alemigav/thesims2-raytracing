@@ -22,7 +22,12 @@
 //   a = (firstVertex, firstIndex, uvTile.x, uvTile.y)
 //   b = (uvTile.z, uvTile.w, alphaRef, material colour alpha)
 //   c = (cut-out slice + 1, wall-mask slice + 1, flags, hair flag)
-//       flags: 1 texture, 2 wall mask, 4 mask mirrored, 8 terrain grid, 16 mirror glass
+//       flags: 1 texture, 2 wall mask, 4 mask mirrored, 8 terrain grid, 16 mirror glass,
+//              32 lot imposters' mesh and 64 road quads (T19: raster-only passes as opaque stand-in
+//              instances of the GI scene; their vertices are not MeshPack's and nothing is fetched)
+//   T19: the ray generator gives cut-out pass-throughs and mirror bounces separate budgets, and
+//   decides whether a reflected hit is the visible surface at its pixel by comparing camera distances
+//   (relative tolerance) rather than raw reversed-Z depth values.
 //   d = (turn u, turn v, 0, 0)
 //   e = (material colour rgb, 0)
 
@@ -59,6 +64,19 @@ struct GiPayload {
     float4 normalT;  // xyz: a mirror hit's world normal; w: hit distance t, 0 on a miss
     uint opaque;     // 1 shaded opaque hit, 2 mirror surface (bounce), 0 miss or cut-out pass-through
 };
+
+// T19: distance from the camera to the visible surface at a pixel of the frame's depth buffer, 0 when
+// the pixel is background.
+float SceneDistance(int2 px) {
+    px = clamp(px, int2(0, 0), int2(screen.xy) - 1);
+    const float d = DepthTexture.Load(int3(px, 0));
+    if (d <= 0.0) {
+        return 0.0;
+    }
+    const float2 c = float2(((float)px.x + 0.5) / screen.x * 2.0 - 1.0, 1.0 - ((float)px.y + 0.5) / screen.y * 2.0);
+    const float4 w = mul(inverseViewProjection, float4(c, d, 1.0));
+    return length(w.xyz / w.w - eye.xyz);
+}
 
 [shader("raygeneration")]
 void RayGen() {
@@ -147,8 +165,13 @@ void RayGen() {
         const float3 sky = extra.x > 0.5 ? SkyCube.SampleLevel(linearWrap, dir, 0).rgb : ambient.rgb;
         float3 colour = sky;
         float tMin = 1e-3;
+        // T19: separate budgets. Cut-out pass-throughs (leaves, lace, mask holes) get up to maxRetrace
+        // per reflected ray and mirror bounces are counted on their own, so a mirror seen through a
+        // few cut-out layers does not eat the bounce budget (or the other way round). Running out of
+        // cut-out passes falls back to the sky along the ray's current direction.
+        int cutPasses = 0;
         int bounces = 0;
-        for (int iter = 0; iter < maxRetrace; ++iter) {
+        for (int step = 0; step < 64; ++step) {
             RayDesc ray;
             ray.Origin = origin;
             ray.Direction = dir;
@@ -161,7 +184,12 @@ void RayGen() {
                 break;
             }
             if (p.opaque == 0u) {
-                tMin = p.normalT.w + 2e-3;  // a cut-out texel or a wall-mask hole: keep going past it
+                // A cut-out texel or a wall-mask hole: keep going past it.
+                if (++cutPasses >= maxRetrace) {
+                    colour = extra.x > 0.5 ? SkyCube.SampleLevel(linearWrap, dir, 0).rgb : ambient.rgb;
+                    break;
+                }
+                tMin = p.normalT.w + 2e-3;
                 continue;
             }
             if (p.opaque == 2u) {
@@ -187,13 +215,34 @@ void RayGen() {
                 const float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 1.0 - (clip.y / clip.w * 0.5 + 0.5));
                 if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0) {
                     const int2 px = int2(uv * screen.xy);
-                    const float hitDepth = clip.z / clip.w;
-                    const float sceneDepth = DepthTexture.Load(int3(px, 0));
-                    // Reversed-Z: the buffer holds the nearest surface, so the hit is visible when
-                    // nothing nearer stands over it.
-                    if (sceneDepth <= hitDepth + 0.002) {
-                        colour = ColourTexture.Load(int3(px, 0)).rgb;
-                        seen = true;
+                    const float centre = SceneDistance(px);
+                    if (centre > 0.0) {
+                        // T19: the hit is the visible surface when its distance from the eye matches
+                        // the depth buffer at that pixel: within a small margin directly, or else
+                        // within the distance range of the pixel's 3x3 neighbourhood (a slanted surface
+                        // seen at a grazing angle spans a long stretch of distances inside one pixel).
+                        // The old test compared raw reversed-Z depth values with a fixed 0.002, a
+                        // distance-dependent share of the range, so near depth steps pixels flipped
+                        // between the rendered colour and the flat fallback.
+                        const float hitDist = length(hitPos - eye.xyz);
+                        const float slack = max(0.02, centre * 0.004);
+                        bool visible = abs(hitDist - centre) <= slack;
+                        if (!visible) {
+                            float lo = centre, hi = centre;
+                            [unroll] for (int k = 0; k < 4; ++k) {
+                                const int2 o = int2(k == 0 ? 1 : (k == 1 ? -1 : 0), k == 2 ? 1 : (k == 3 ? -1 : 0));
+                                const float dn = SceneDistance(px + o);
+                                if (dn > 0.0) {
+                                    lo = min(lo, dn);
+                                    hi = max(hi, dn);
+                                }
+                            }
+                            visible = hitDist >= lo - slack && hitDist <= hi + slack;
+                        }
+                        if (visible) {
+                            colour = ColourTexture.Load(int3(px, 0)).rgb;
+                            seen = true;
+                        }
                     }
                 }
             }
@@ -229,6 +278,17 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
         p.opaque = 1u;
         const float facing = abs(dot(float3(0.0, 0.0, 1.0), normalize(sunDirection.xyz)));
         p.colour = float4(e.rgb * (ambient.rgb + sunColor.rgb * facing), 1.0);
+        return;
+    }
+    if ((flags & (32u | 64u)) != 0u) {
+        // T19: the neighborhood's raster-only passes as opaque stand-in hits — the lot imposters' mesh
+        // (32) and the road quads (64). A hit that is the visible surface at its pixel takes this
+        // frame's rendered colour through the screen-space copy in the ray generator, so only
+        // off-screen or occluded hits reach this flat fallback: the row's colour (a wall tone for the
+        // imposters, asphalt grey for the roads) in the ambient light plus a mid sun term.
+        p.normalT = float4(0.0, 0.0, 1.0, RayTCurrent());
+        p.opaque = 1u;
+        p.colour = float4(e.rgb * (ambient.rgb + sunColor.rgb * 0.6), 1.0);
         return;
     }
     const uint tri = PrimitiveIndex();

@@ -75,3 +75,36 @@ Visible hits still take the frame's rendered colour from the colour copy (the do
 - Off-screen hits assume the sun reaches them; only on-screen projected hits read the sun mask.
 - The water sheet's ponds still differ from SDL's mirrored-render water as noted in
   `neighborhood-t19.md` (brighter ray-traced sky reflection on the imposter-painted ponds).
+
+## T19 follow-up fixes (reflection hardening)
+
+Three defects found in play-testing after T18/T19 were fixed without new passes or targets:
+
+- **Mirror bounces and cut-out retraces budgeted separately (`dxr_gi.hlsl`).** The reflection ray
+  loop previously spent one `maxRetrace` (8) budget on both alpha cut-out pass-throughs and mirror
+  bounces, so a mirror seen through a few cut-out layers (leaves, lace, masks) could run out of
+  steps and fall back to flat ambient/sky. Cut-out pass-throughs now have their own counter (up to
+  `maxRetrace` per reflected pixel, falling back to the sky along the ray's current direction when
+  exhausted — the same result as before for rays without a mirror bounce) and mirror bounces their
+  own (3, then ambient). The outer step bound is 64.
+- **Distance-relative visibility test for the colour copy (`dxr_gi.hlsl` `SceneDistance`).** A
+  reflected hit takes this frame's rendered colour only when it is the visible surface at its
+  pixel. The old test compared raw reversed-Z depth values with a fixed `+0.002`, which is a
+  distance-dependent share of the range (several percent at mid distances) and let hits behind
+  occluders near depth steps flip between the rendered colour and the flat fallback from frame to
+  frame. The hit's distance from the eye is now compared with the depth buffer's at that pixel:
+  within `max(0.02, 0.4 %)` directly, or within the distance range of the pixel's 3×3 depth
+  neighbourhood (covers slanted surfaces seen at grazing angles, where one pixel spans a long
+  stretch of distances). Occluded hits now fall back deterministically.
+- **Neighborhood stand-in instances (see `docs/neighborhood-t19.md`, fourth slice).** Lot imposters
+  and road quads joined the GI ray scene so neighborhood reflections/AO see the houses and roads.
+
+Verification (`artifacts/dxr-m6/`, `artifacts/dxr-t19/`):
+
+| Run | Result |
+| --- | --- |
+| Default lot, `--gpu-debug` (twice) | `3DC18A6417DDE5BE…` both (`t19_fix_lot_dbg.png`, `t19_fix_lot_default2.png`); 4597 draws, 2 water draws; 0 debug errors/warnings, 0 stderr. vs T18 `312727BF…`: 3,207 pixels (0.31 %) changed by > 4, 104 (0.01 %) by > 24, max 66 — all on reflective surfaces (pond, pool, windows; `fix_lot_diff.png`) |
+| Sun + reflections + full AO, `--gpu-debug` | `C09987929B82185ACE…` (`t19_fix_lot_sun_ao.png`, was `B4C6A33C…`); 0 debug errors/warnings |
+| Gate close-ups (yaw 0/90/180/270, target `10.5 24.5 1.0`, dist 7) | `gate_fix_y*.png`; yaw 0 `984B4FBB…`, yaw 180 `CAEA3876…`; vs pre-fix gate close-ups the gate changes ≤ 17/255 on 1.2–1.5 % of the gate area, no visible change (`gate_fix_cmp.png`: fixed y0, old y0, fixed y180, old y180) |
+| Neighborhood F001, `--gpu-debug` | `hood_fix_dbg.png` `7EA9EB45…`; lot imposters BLAS 54,043 tris / 3.81 MB, roads BLAS 642 tris / 0.04 MB; no GPU-validation messages; vs SDL same frame mean 2.65/255, >24: 1.98 % (run variance: cars/foliage differ between captures) |
+| Lot `--bench 5` (1280×800) | 0 debug errors/warnings (the run reports its whole-run average, not comparable to the per-frame bench table above) |
