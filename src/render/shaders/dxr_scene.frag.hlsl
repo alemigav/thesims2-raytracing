@@ -3,11 +3,12 @@
 // shownUv, the material colour, vertex colour and alpha, alpha cutoff (alpha-tested cutouts),
 // alpha replicate, texture use, the light-map path for floors and walls, unlit, the vertex-lit
 // (object) path with the per-pixel normal-mapped lights, the sky-and-sun fallback, per-vertex
-// specular and emissive — and (M5.8) the ray-traced sun visibility from the frame's sun mask,
-// applied as scene.frag.hlsl applies the sun map's: removing the sun's share where it is blocked.
+// specular and emissive — the ray-traced sun visibility from the frame's sun mask (M5.8), applied
+// as scene.frag.hlsl applies the sun map's: removing the sun's share where it is blocked — and a
+// wall's door and window mask: a hole where the mask's alpha is below half (M5.8 follow-up).
 // Not ported yet: lamp and Sim projected shadows, environment cubes, ground bounce, caustics,
-// skirt lamps, masks, cel shading, snow, underwater haze, highlight, skin light, the light-map
-// fade-from texture and the simLighting branch (see docs/native-raster-m57.md).
+// skirt lamps, cel shading, snow, underwater haze, highlight, skin light, the light-map fade-from
+// texture and the simLighting branch (see docs/native-raster-m57.md).
 Texture2D<float4> baseTexture : register(t0, space0);
 SamplerState baseSampler : register(s0, space0);
 Texture2D<float4> lightMapTexture : register(t1, space0);
@@ -15,6 +16,7 @@ SamplerState lightMapSampler : register(s1, space0);
 Texture2D<float4> normalTexture : register(t2, space0);
 SamplerState normalSampler : register(s2, space0);
 Texture2D<float> sunMaskTexture : register(t3, space0);  // M5.8: sun visibility per pixel (1 lit, 0 shadowed)
+Texture2D<float4> maskTexture : register(t4, space0);    // a wall's door or window mask (white when none)
 
 cbuffer Material : register(b1) {
     float4 color;          // the material's diffuse, alpha in w
@@ -27,6 +29,7 @@ cbuffer Material : register(b1) {
     float4 extra2;         // x: 1 when unlit, y: alpha replicate, z: how many lights are lit per pixel, w: 1 with a normal map
     float4 sunSplit;       // rgb: the sun's light in the light map, w: 1 here, 2 a neighbor's ground, 3 a thing in a room
     float4 sunWorld;       // xyz: toward the sun (Shadows::toSun), w: 1 when ray-traced sun shadows are drawn this frame
+    float4 wallMask;       // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
 };
 
 struct PSInput {
@@ -72,6 +75,15 @@ float3 normalMappedLight(PSInput input, float2 uv, float sunSeen, bool sunOn) {
 
 float4 main(PSInput input) : SV_Target {
     const float2 uv = shownUv(input.uv);
+    // As the game's walls (scene.frag.hlsl): a hole where the mask's alpha is below half. The mask is
+    // sampled with s1, the clamped anisotropic sampler, as scene.frag.hlsl samples it with its
+    // clamped mask sampler.
+    if (wallMask.x > 0.5) {
+        const float2 maskUv = float2(wallMask.y > 0.5 ? 1 - uv.x : uv.x, uv.y);
+        if (maskTexture.Sample(lightMapSampler, maskUv).a < 0.5) {
+            discard;
+        }
+    }
     // M5.8: how much of the sun reaches the surface this pixel shows (from the ray-traced sun mask).
     const bool sunOn = sunWorld.w > 0.5;
     const float sunSeen = sunOn ? sunMaskTexture.Load(int3(int2(input.position.xy), 0)) : 1.0;

@@ -106,8 +106,9 @@ struct alignas(16) DxrMaterial {
     float extra2[4];            // x: unlit, y: alphaReplicate, z: pixelLightCount, w: normalMapped
     float sunSplit[4];          // rgb: the sun's light in the light map, w: 1 here, 2 a neighbor's ground, 3 a thing in a room
     float sunWorld[4];          // xyz: toward the sun (Shadows::toSun), w: 1 when ray-traced sun shadows are drawn this frame
+    float wallMask[4];          // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
 };
-static_assert(sizeof(DxrMaterial) == 192 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
+static_assert(sizeof(DxrMaterial) == 208 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
 
 constexpr unsigned kSpriteFloats = 8;  // position, texture coordinates, colour
 constexpr unsigned kSamplerCount = 24;
@@ -120,7 +121,8 @@ constexpr UINT kSrvWhite = 2, kSrvSky = 3, kSrvSprite = 4, kSrvTerrain = 5;
 // executes after the whole list is recorded, so each draw needs slots of its own.
 constexpr UINT kSrvDepth = 10, kSrvCutouts = 11, kSrvSunMask = 12, kSrvSunUav = 13;
 constexpr UINT kSrvDynamicBase = 16;
-constexpr UINT kSrvPerDraw = 3;
+constexpr UINT kSrvPerDraw = 4;      // base texture, light map, normal map, wall mask
+constexpr UINT kDrawBaseCount = 3;   // the base, light map and normal map share a table and the sampler pair
 constexpr UINT kSrvInitialCapacity = kSrvDynamicBase + kSrvPerDraw * 8192;
 constexpr UINT kVertexStride = 68;  // MeshPack's 17 floats
 // Sun-disc samples for soft shadow edges and the tangent of its half-angle (≈1.15°): enough to
@@ -720,10 +722,11 @@ struct NativeDxrRenderer::Impl {
         }
 
         // The scene pass: per draw vertex constants (Frame, b0) and material constants (Material,
-        // b1), a table of three textures (base, light map, normal map) and three samplers, and the
-        // frame's sun visibility mask (M5.8) in a table of its own;
+        // b1), a table of three textures (base, light map, normal map) and three samplers, the
+        // frame's sun visibility mask (M5.8) in a table of its own, and the draw's wall mask (a
+        // wall's door and window mask) in another;
         // MeshPack's 17-float vertex layout as input (with its tangent at 56), reversed-Z depth.
-        D3D12_ROOT_PARAMETER sceneParams[5]{};
+        D3D12_ROOT_PARAMETER sceneParams[6]{};
         sceneParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         sceneParams[0].Descriptor = {0, 0};
         sceneParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -732,7 +735,7 @@ struct NativeDxrRenderer::Impl {
         sceneParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_DESCRIPTOR_RANGE sceneSrvRange{};
         sceneSrvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        sceneSrvRange.NumDescriptors = kSrvPerDraw;
+        sceneSrvRange.NumDescriptors = kDrawBaseCount;
         sceneSrvRange.BaseShaderRegister = 0;
         sceneSrvRange.RegisterSpace = 0;
         sceneParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -740,7 +743,7 @@ struct NativeDxrRenderer::Impl {
         sceneParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_DESCRIPTOR_RANGE sceneSmpRange{};
         sceneSmpRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-        sceneSmpRange.NumDescriptors = kSrvPerDraw;
+        sceneSmpRange.NumDescriptors = kDrawBaseCount;
         sceneSmpRange.BaseShaderRegister = 0;
         sceneSmpRange.RegisterSpace = 0;
         sceneParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -754,7 +757,15 @@ struct NativeDxrRenderer::Impl {
         sceneParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         sceneParams[4].DescriptorTable = {1, &sunMaskRange};
         sceneParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        sceneRootSignature = createRootSignature(sceneParams, 5, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "scene");
+        D3D12_DESCRIPTOR_RANGE wallMaskRange{};
+        wallMaskRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        wallMaskRange.NumDescriptors = 1;
+        wallMaskRange.BaseShaderRegister = 4;
+        wallMaskRange.RegisterSpace = 0;
+        sceneParams[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        sceneParams[5].DescriptorTable = {1, &wallMaskRange};
+        sceneParams[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        sceneRootSignature = createRootSignature(sceneParams, 6, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "scene");
 
         const std::filesystem::path sceneVsPath = shaderFolder / "dxr_scene.vert.dxil";
         const std::filesystem::path scenePsPath = shaderFolder / "dxr_scene.frag.dxil";
@@ -1985,6 +1996,7 @@ struct NativeDxrRenderer::Impl {
             cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
             cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw));
             cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(drawSamplers[index]));
+            cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw + 3));
             cmd->DrawIndexedInstanced(d.count(), 1, d.firstIndex(), d.primitive->firstVertex, 0);
             ++index;
         }
@@ -2664,15 +2676,18 @@ struct NativeDxrRenderer::Impl {
                     mat.sunWorld[1] = sunView ? sunView->toSun[1] : 0.0f;
                     mat.sunWorld[2] = sunView ? sunView->toSun[2] : 1.0f;
                     mat.sunWorld[3] = sunOn ? 1.0f : 0.0f;
+                    mat.wallMask[0] = u.fragment.wallMask[0];
+                    mat.wallMask[1] = u.fragment.wallMask[1];
                     const UINT64 offset = static_cast<UINT64>(idx) * kDrawConstantStride;
                     std::memcpy(drawConstantsMapped + offset, &u.vertex.frame, sizeof(VertexUniforms));
                     std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
-                    // This draw's own three descriptors: base, light map and normal map (unique
-                    // slots, since the GPU executes the list after all of it is recorded).
+                    // This draw's own four descriptors: base, light map, normal map and wall mask
+                    // (unique slots, since the GPU executes the list after all of it is recorded).
                     const UINT slot = kSrvDynamicBase + static_cast<UINT>(idx) * kSrvPerDraw;
                     device->CreateShaderResourceView(textureFor(u.samplers[0].texture, r), nullptr, srvCpu(slot));
                     device->CreateShaderResourceView(textureFor(u.samplers[1].texture, r), nullptr, srvCpu(slot + 1));
                     device->CreateShaderResourceView(textureFor(u.samplers[2].texture, r), nullptr, srvCpu(slot + 2));
+                    device->CreateShaderResourceView(textureFor(u.samplers[6].texture, r), nullptr, srvCpu(slot + 3));
                     drawSamplers.push_back(samplerPair(u.samplers[0].sampler));
                 }
             };
@@ -2697,6 +2712,8 @@ struct NativeDxrRenderer::Impl {
                     cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
                     cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw));
                     cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(drawSamplers[index]));
+                    // Table 5: this draw's wall mask (white when the material has none, and wallMask.x 0).
+                    cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw + 3));
                     const unsigned count = d.count();
                     cmd->DrawIndexedInstanced(count, 1, d.firstIndex(), d.primitive->firstVertex, 0);
                     triangles += count / 3;
