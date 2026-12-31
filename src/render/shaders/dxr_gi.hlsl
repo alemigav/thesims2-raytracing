@@ -44,8 +44,8 @@ cbuffer Gi : register(b1, space0) {
     float4 sunColor;      // rgb: the sun's light on a hit surface
     float4 ambient;       // rgb: the ambient light on a hit surface
     float4 params;        // x: AO rays, y: AO radius, z: 1 when AO is computed, w: most cut-out retraces
-    float4 extra;         // x: 1 when the sky cube is bound, y: 1 when reflections are computed
-    float4 screen;        // xy: the target's size in pixels
+    float4 extra;         // x: 1 when the sky cube is bound, y: 1 when reflections are computed, z: the AO pass's downscale (1 or 2)
+    float4 screen;        // xy: the full target's size in pixels
 };
 
 struct GiPayload {
@@ -57,22 +57,29 @@ struct GiPayload {
 [shader("raygeneration")]
 void RayGen() {
     const uint2 id = DispatchRaysIndex().xy;
-    const uint2 dims = DispatchRaysDimensions().xy;
-    if (params.z > 0.5) {
+    const bool aoPass = params.z > 0.5;
+    const bool reflPass = extra.y > 0.5;
+    // The AO pass may run at a fraction of the frame's size (the game's "AO Quality: Half Size"):
+    // extra.z is its downscale (1 or 2), screen.xy the full target's size; each AO pixel then stands
+    // for the top-left full-resolution texel of its block (the same mapping dxr_ao_blur uses).
+    const uint aoScale = aoPass ? max(1u, (uint)(extra.z + 0.5)) : 1u;
+    const uint2 fullDims = uint2(screen.xy);
+    const uint2 full = aoPass ? min(id * aoScale, fullDims - 1u) : id;
+    if (aoPass) {
         AoOut[id] = 1.0;
     }
-    if (extra.y > 0.5) {
+    if (reflPass) {
         ReflOut[id] = float4(0.0, 0.0, 0.0, 1.0);
     }
-    const float depth = DepthTexture.Load(int3(id, 0));
+    const float depth = DepthTexture.Load(int3(full, 0));
     if (depth <= 0.0) {
         return;  // the background: open and nothing to reflect
     }
-    const float nx = ((float)id.x + 0.5) / (float)dims.x * 2.0 - 1.0;
-    const float ny = 1.0 - ((float)id.y + 0.5) / (float)dims.y * 2.0;
+    const float nx = ((float)full.x + 0.5) / screen.x * 2.0 - 1.0;
+    const float ny = 1.0 - ((float)full.y + 0.5) / screen.y * 2.0;
     const float4 world = mul(inverseViewProjection, float4(nx, ny, depth, 1.0));
     const float3 pos = world.xyz / world.w;
-    const float4 gb = GbufferTexture.Load(int3(id, 0));
+    const float4 gb = GbufferTexture.Load(int3(full, 0));
     // The drawn normal, turned toward the camera: the hemisphere and the mirror ray stay on the
     // visible side of the surface whatever its winding or stored normal direction.
     float3 n = normalize(gb.xyz);

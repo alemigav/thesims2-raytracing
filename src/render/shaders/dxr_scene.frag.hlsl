@@ -36,6 +36,7 @@ cbuffer Material : register(b1) {
     float4 wallMask;       // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
     float4 envCube;        // rgb: the environment cube's colour scale, w: 1 when the material reflects it
     float4 gi;             // x: AO strength (0: off), y: reflections drawn, z: 1 for a mirror glass
+    float4 aoInfo;         // xy: 1 / (the full target's width and height), z: 1 when the AO buffer is half size (bilinear upsample)
 };
 
 struct PSInput {
@@ -93,10 +94,16 @@ float4 main(PSInput input) : SV_Target {
     // M5.8: how much of the sun reaches the surface this pixel shows (from the ray-traced sun mask).
     const bool sunOn = sunWorld.w > 0.5;
     const float sunSeen = sunOn ? sunMaskTexture.Load(int3(int2(input.position.xy), 0)) : 1.0;
-    // M6: the ray-traced ambient visibility (darkening the diffuse light by visibility^strength, as the
-    // game's Ambient Occlusion option darkens corners).
+    // M6: the ray-traced ambient visibility (denoised by dxr_ao_blur, darkening the diffuse light by
+    // visibility^strength, as the game's Ambient Occlusion option darkens corners). At half size the
+    // AO buffer is upsampled with the clamped bilinear sampler (s1).
     const int2 pixel = int2(input.position.xy);
-    const float ao = gi.x > 0.0 ? max(pow(aoTexture.Load(int3(pixel, 0)), gi.x), 0.05) : 1.0;
+    float aoVis = 1.0;
+    if (gi.x > 0.0) {
+        aoVis = aoInfo.z > 0.5 ? aoTexture.SampleLevel(lightMapSampler, (float2(pixel) + 0.5) * aoInfo.xy, 0)
+                               : aoTexture.Load(int3(pixel, 0));
+    }
+    const float ao = gi.x > 0.0 ? max(pow(aoVis, gi.x), 0.05) : 1.0;
     float4 texel = extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv) : float4(1, 1, 1, 1);
     if (extra2.y > 0.5) {
         texel.rgb = texel.aaa;  // alphaReplicate

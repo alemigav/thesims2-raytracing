@@ -51,6 +51,7 @@ public:
     void setSkybox(const std::vector<scene::Image>& faces) override;
     void setSunCasters(std::vector<std::uint8_t> casters) override;
     void setAmbientOcclusion(float strength) override;
+    void setAmbientOcclusionHalfSize(bool half) override;
     void setTerrainLightMap(const scene::Image& lightMap) override;
     void setNeighborhoodSky(const std::vector<scene::Image>& faces) override;
     void setSurroundings(const scene::Scene& scene) override;

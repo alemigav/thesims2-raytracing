@@ -108,9 +108,10 @@ struct alignas(16) DxrMaterial {
     float sunWorld[4];          // xyz: toward the sun (Shadows::toSun), w: 1 when ray-traced sun shadows are drawn this frame
     float wallMask[4];          // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
     float envCube[4];           // rgb: the environment cube's colour scale, w: 1 when the material reflects it
-    float gi[4];                // x: AO strength (0: off), y: 1 when the reflection texture is valid this frame
+    float gi[4];                // x: AO strength (0: off), y: reflections drawn, z: 1 for a mirror glass
+    float aoInfo[4];            // xy: 1 / AO buffer size, z: 1 when the AO buffer is half size (bilinear upsample)
 };
-static_assert(sizeof(DxrMaterial) == 240 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
+static_assert(sizeof(DxrMaterial) == 256 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
 
 constexpr unsigned kSpriteFloats = 8;  // position, texture coordinates, colour
 constexpr unsigned kSamplerCount = 24;
@@ -416,9 +417,12 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12Resource> gbufferTarget;           // RGBA16_FLOAT: world normal xyz, reflection flag w
     ComPtr<ID3D12Resource> gbufferTarget2;          // RGBA16_FLOAT: the reflection's colour scale rgb
     D3D12_RESOURCE_STATES gbufferState = D3D12_RESOURCE_STATE_COMMON;  // both targets move together
-    ComPtr<ID3D12Resource> giAo;                    // R8_UNORM ambient visibility, screen-sized
+    ComPtr<ID3D12Resource> giAo;                    // R8_UNORM ambient visibility (full or half size)
     D3D12_RESOURCE_STATES giAoState = D3D12_RESOURCE_STATE_COMMON;
     bool giAoSrvValid = false;                      // kSrvAo holds this frame's AO SRV
+    bool aoHalf = false;                            // IRenderer::setAmbientOcclusionHalfSize
+    UINT aoWidth = 0, aoHeight = 0;                 // the AO buffer's size in pixels
+    bool giHalf = false;                            // the half-size flag the targets were made for
     ComPtr<ID3D12Resource> giRefl;                  // RGBA16_FLOAT reflection colour, screen-sized
     D3D12_RESOURCE_STATES giReflState = D3D12_RESOURCE_STATE_COMMON;
     ComPtr<ID3D12Resource> colourCopy;              // RGBA8 copy of the rendered frame (reflection hits)
@@ -1928,11 +1932,12 @@ struct NativeDxrRenderer::Impl {
     }
 
     // The screen-sized GI targets: the geometry pre-pass's two G-buffer targets (RGBA16_FLOAT: world
-    // normal xyz / reflection flag w, and the reflection colour scale), the AO (R8_UNORM) and
-    // reflection (RGBA16_FLOAT) outputs, and the colour copy the reflection pass reads; remade when
-    // the target size changes.
-    bool ensureGiTargets(UINT w, UINT h) {
-        if (gbufferTarget && gbufferTarget2 && giAo && giRefl && colourCopy && giRtvHeap && giWidth == w && giHeight == h) {
+    // normal xyz / reflection flag w, and the reflection colour scale), the AO visibility (R8_UNORM,
+    // full or half size), the reflection (RGBA16_FLOAT) output, and the colour copy the reflection
+    // pass reads; remade when the target size or the half-size AO option changes.
+    bool ensureGiTargets(UINT w, UINT h, bool half) {
+        if (gbufferTarget && gbufferTarget2 && giAo && giRefl && colourCopy && giRtvHeap && giWidth == w && giHeight == h &&
+            giHalf == half) {
             return true;
         }
         if (!waitForGpu()) {
@@ -1946,16 +1951,21 @@ struct NativeDxrRenderer::Impl {
         giRtvHeap.Reset();
         giWidth = 0;
         giHeight = 0;
+        aoWidth = 0;
+        aoHeight = 0;
         gbufferState = giAoState = giReflState = D3D12_RESOURCE_STATE_COMMON;
         colourCopyState = D3D12_RESOURCE_STATE_COMMON;
         giAoSrvValid = false;
-        const auto make = [&](DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out, const char* what) {
+        const UINT aoW = half ? (w + 1) / 2 : w;
+        const UINT aoH = half ? (h + 1) / 2 : h;
+        const auto make = [&](DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, UINT tw, UINT th, ComPtr<ID3D12Resource>& out,
+                              const char* what) {
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC desc{};
             desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            desc.Width = w;
-            desc.Height = h;
+            desc.Width = tw;
+            desc.Height = th;
             desc.DepthOrArraySize = 1;
             desc.MipLevels = 1;
             desc.Format = format;
@@ -1971,16 +1981,16 @@ struct NativeDxrRenderer::Impl {
             const HRESULT hr =
                 device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, clearValue, IID_PPV_ARGS(&out));
             if (FAILED(hr)) {
-                diag::error(std::format("dxr: reflections/AO: making the {} target ({}x{}) failed ({})", what, w, h, hrText(hr)));
+                diag::error(std::format("dxr: reflections/AO: making the {} target ({}x{}) failed ({})", what, tw, th, hrText(hr)));
                 return false;
             }
             return true;
         };
-        if (!make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, gbufferTarget, "G-buffer") ||
-            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, gbufferTarget2, "G-buffer scale") ||
-            !make(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, giAo, "AO") ||
-            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, giRefl, "reflection") ||
-            !make(kFormat, D3D12_RESOURCE_FLAG_NONE, colourCopy, "colour copy")) {
+        if (!make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, w, h, gbufferTarget, "G-buffer") ||
+            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, w, h, gbufferTarget2, "G-buffer scale") ||
+            !make(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aoW, aoH, giAo, "AO") ||
+            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, w, h, giRefl, "reflection") ||
+            !make(kFormat, D3D12_RESOURCE_FLAG_NONE, w, h, colourCopy, "colour copy")) {
             gbufferTarget.Reset();
             gbufferTarget2.Reset();
             giAo.Reset();
@@ -1990,11 +2000,11 @@ struct NativeDxrRenderer::Impl {
         }
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
         heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        heapDesc.NumDescriptors = 2;
+        heapDesc.NumDescriptors = 2;  // G-buffer and G-buffer scale
         heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         const HRESULT hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&giRtvHeap));
         if (FAILED(hr)) {
-            diag::error(std::format("dxr: reflections/AO: making the G-buffer RTV heap failed ({})", hrText(hr)));
+            diag::error(std::format("dxr: reflections/AO: making the GI RTV heap failed ({})", hrText(hr)));
             gbufferTarget.Reset();
             gbufferTarget2.Reset();
             giAo.Reset();
@@ -2003,10 +2013,10 @@ struct NativeDxrRenderer::Impl {
             return false;
         }
         giRtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = giRtvHeap->GetCPUDescriptorHandleForHeapStart();
-        device->CreateRenderTargetView(gbufferTarget.Get(), nullptr, rtv0);
-        rtv0.ptr += giRtvDescriptorSize;
-        device->CreateRenderTargetView(gbufferTarget2.Get(), nullptr, rtv0);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = giRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        device->CreateRenderTargetView(gbufferTarget.Get(), nullptr, rtv);
+        rtv.ptr += giRtvDescriptorSize;
+        device->CreateRenderTargetView(gbufferTarget2.Get(), nullptr, rtv);
         if (!giAoConstants &&
             !makeMappedUpload(256, giAoConstants, reinterpret_cast<void**>(&giAoConstantsMapped), "GI AO constants")) {
             return false;
@@ -2017,6 +2027,9 @@ struct NativeDxrRenderer::Impl {
         }
         giWidth = w;
         giHeight = h;
+        aoWidth = aoW;
+        aoHeight = aoH;
+        giHalf = half;
         return true;
     }
 
@@ -2325,7 +2338,7 @@ struct NativeDxrRenderer::Impl {
             return false;
         }
         // GI targets are best effort: without them the rays still run for the sun shadows.
-        if (giState && sceneGbuffer && !ensureGiTargets(w, h)) {
+        if (giState && sceneGbuffer && !ensureGiTargets(w, h, aoHalf)) {
             diag::warnOnce("reflections/AO: no video memory for its targets, so they are left out");
         }
         std::vector<const GpuPrimitive*> missing;
@@ -2627,6 +2640,7 @@ struct NativeDxrRenderer::Impl {
             c->params[3] = static_cast<float>(kGiMaxRetrace);
             c->extra[0] = hasSky && skyCube ? 1.0f : 0.0f;
             c->extra[1] = 0.0f;
+            c->extra[2] = aoHalf ? 2.0f : 1.0f;  // AO pass downscale (extra.z of dxr_gi.hlsl)
             c->screen[0] = static_cast<float>(w);
             c->screen[1] = static_cast<float>(h);
             cmd->SetComputeRootSignature(giRootSignature.Get());
@@ -2648,8 +2662,8 @@ struct NativeDxrRenderer::Impl {
             gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
             gr.MissShaderTable = {gva + 64, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
             gr.HitGroupTable = {gva + 128, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
-            gr.Width = w;
-            gr.Height = h;
+            gr.Width = aoWidth;
+            gr.Height = aoHeight;
             gr.Depth = 1;
             list4->DispatchRays(&gr);
             ++giFrames;
@@ -2659,6 +2673,8 @@ struct NativeDxrRenderer::Impl {
             transition(cmd, giRefl.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             giReflState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             {
+                // The scene shader reads the raw visibility: point-sampled at full size, bilinearly
+                // upsampled from half size (denoising is left to the M8 temporal/denoise milestone).
                 D3D12_SHADER_RESOURCE_VIEW_DESC s{};
                 s.Format = DXGI_FORMAT_R8_UNORM;
                 s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -2759,6 +2775,7 @@ struct NativeDxrRenderer::Impl {
         c->params[3] = static_cast<float>(kGiMaxRetrace);
         c->extra[0] = hasSky && skyCube ? 1.0f : 0.0f;
         c->extra[1] = 1.0f;
+        c->extra[2] = 1.0f;  // reflections run at the full target size
         c->screen[0] = static_cast<float>(w);
         c->screen[1] = static_cast<float>(h);
         cmd->SetComputeRootSignature(giRootSignature.Get());
@@ -3552,6 +3569,9 @@ struct NativeDxrRenderer::Impl {
                     mat.gi[0] = giOn && aoStrength > 0.0f ? aoStrength : 0.0f;
                     mat.gi[1] = giOn ? 1.0f : 0.0f;
                     mat.gi[2] = giOn && d.material && d.material->mirror ? 1.0f : 0.0f;
+                    mat.aoInfo[0] = giWidth > 0 ? 1.0f / static_cast<float>(giWidth) : 0.0f;
+                    mat.aoInfo[1] = giHeight > 0 ? 1.0f / static_cast<float>(giHeight) : 0.0f;
+                    mat.aoInfo[2] = aoHalf ? 1.0f : 0.0f;
                     const UINT64 offset = static_cast<UINT64>(idx) * kDrawConstantStride;
                     std::memcpy(drawConstantsMapped + offset, &u.vertex.frame, sizeof(VertexUniforms));
                     std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
@@ -4027,6 +4047,9 @@ struct NativeDxrRenderer::Impl {
         giRtvDescriptorSize = 0;
         giWidth = 0;
         giHeight = 0;
+        aoWidth = 0;
+        aoHeight = 0;
+        giHalf = false;
         giAoSrvValid = false;
         gbufferState = giAoState = giReflState = D3D12_RESOURCE_STATE_COMMON;
         colourCopyState = D3D12_RESOURCE_STATE_COMMON;
@@ -4302,6 +4325,12 @@ void NativeDxrRenderer::setSkybox(const std::vector<scene::Image>& faces) {
 void NativeDxrRenderer::setAmbientOcclusion(float strength) {
     if (impl_) {
         impl_->aoStrength = std::max(0.0f, strength);
+    }
+}
+
+void NativeDxrRenderer::setAmbientOcclusionHalfSize(bool half) {
+    if (impl_) {
+        impl_->aoHalf = half;
     }
 }
 

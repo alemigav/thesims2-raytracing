@@ -53,7 +53,7 @@ First interactive play session with the native backend (`--renderer dxr`, isolat
 
 ## Backlog (task list, in proposed order)
 
-1. T13 — AO denoise / grain reduction + Half Size option (playtest grain feedback)
+1. T13 — AO denoise / grain reduction + Half Size option — **Half Size option done** (follow-up §9 of the M6 report: full-size behaviour unchanged, half-size AO traced at ceil(w/2)×ceil(h/2) and bilinearly upsampled; `--gpu-debug` clean); **denoise deferred to M8/T21** by decision (spatial-only blur is not the path for path tracing)
 2. T14 — water pass: pond/pool/sea surfaces + ray-traced water reflections
 3. T15 — blended list (glass panes, decals, additive layers; 956 skipped draws in the lot shot)
 4. T19 — neighborhood view: roads, lot imposters, cars, street objects, sea ("no city" playtest note)
@@ -68,4 +68,4 @@ First interactive play session with the native backend (`--renderer dxr`, isolat
 
 ## Next smallest task
 
-T13 — AO denoise / grain reduction and the Half Size option: the cheapest visible win from the playtest (depth-aware spatial blur or more/stratified samples, and honour `setAmbientOcclusionHalfSize` by tracing AO at half resolution and upsampling). Then T14 (water) and T15 (blended list). See task list T13–T24 and engineering prompt §9.
+T14 — water pass: pond/pool/sea surfaces with ray-traced water reflections (then T15 blended list, T19 neighborhood view). Denoising stays with M8/T21. See task list T13–T24 and engineering prompt §9.
