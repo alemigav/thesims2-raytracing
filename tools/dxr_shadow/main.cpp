@@ -237,6 +237,7 @@ struct Gpu {
     std::uint32_t fenceW = 0, fenceH = 0;
     float fenceRef = 0.5f;
     std::vector<std::uint8_t> fenceAlpha;
+    bool alphaCutout = false;  // the loaded texture has texels below alphaReference
     std::vector<float> vertices;         // mesh + synthetic vertex stream (17 floats each)
     std::vector<std::uint32_t> indices;  // mesh + synthetic index stream
     Prim prims[kTotalGeoms];             // geometry slot records (ranges into the streams)
@@ -554,6 +555,7 @@ bool initGpu(Gpu& gpu, Dump& d) {
             for (std::uint8_t b : gpu.fenceAlpha) {
                 if ((static_cast<double>(b) / 255.0) < gpu.fenceRef) ++transparentTexels;
             }
+            gpu.alphaCutout = transparentTexels > 0;
             std::printf("[alpha] masked caster alpha = REAL game texture %ux%u, alphaReference=%.3f (Material::image / Image alpha, %zu bytes from scene::Image); "
                         "transparent texels (alpha < ref): %zu of %zu (%.1f%%)\n",
                         gpu.fenceW, gpu.fenceH, gpu.fenceRef, gpu.fenceAlpha.size(), transparentTexels, gpu.fenceAlpha.size(),
@@ -1284,7 +1286,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool changed = a.shadowed != b.shadowed && b.shadowed != c.shadowed;
     const bool pass = g_failures == 0 && g_errorsSeen == 0 && a.errors == 0 && b.errors == 0 && c.errors == 0 && a.shadowed > 0 && b.shadowed > 0 &&
                       c.shadowed > 0 && a.lit > 0 && b.lit > 0 && c.lit > 0 && a.interiorLeaks == 0 && b.interiorLeaks == 0 && c.interiorLeaks == 0 &&
-                      a.interior > 0 && b.interior > 0 && c.interior > 0 && a.glassPass > 0 && changed && tlasBuilds == 3 && softOk;
+                      a.interior > 0 && b.interior > 0 && c.interior > 0 && a.glassPass > 0 && changed && tlasBuilds == 3 && softOk && (!gpu.alphaCutout || a.alphaPass > 0);
     std::printf("info-queue warnings=%d errors=%d failures=%d\n", g_warningsSeen, g_errorsSeen, g_failures);
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;

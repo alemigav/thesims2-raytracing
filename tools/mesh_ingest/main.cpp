@@ -181,22 +181,35 @@ int wmain(int argc, wchar_t** argv) {
     out.write(reinterpret_cast<const char*>(records.data()), static_cast<std::streamsize>(records.size() * sizeof(PrimRecord)));
     out.write(reinterpret_cast<const char*>(data.vertices.data()), static_cast<std::streamsize>(data.vertices.size() * sizeof(float)));
     out.write(reinterpret_cast<const char*>(data.indices.data()), static_cast<std::streamsize>(data.indices.size() * sizeof(std::uint32_t)));
-    // v4: one real alpha texture for alpha-tested materials: from the first masked material that has an image.
+    // v4: one real alpha texture for alpha-tested materials: among the masked materials with an
+    // image, the one whose alpha has the most transparent texels (so cutouts are exercised if any exists).
     std::uint32_t texW = 0, texH = 0;
     float texRef = 0.5f;
     std::vector<std::uint8_t> texAlpha;
+    std::size_t bestTransparent = 0;
     for (const render::GpuPrimitive& gp : gpu.primitives) {
         if (gp.material < 0 || static_cast<std::size_t>(gp.material) >= scene.materials.size()) continue;
         const scene::Material& m = scene.materials[static_cast<std::size_t>(gp.material)];
         if (m.alpha != scene::AlphaMode::Mask || m.image < 0 || static_cast<std::size_t>(m.image) >= scene.images.size()) continue;
         const scene::Image& img = scene.images[static_cast<std::size_t>(m.image)];
         if (img.width == 0 || img.height == 0 || img.rgba.size() < static_cast<std::size_t>(img.width) * img.height * 4) continue;
-        texW = img.width; texH = img.height; texRef = m.alphaReference;
-        texAlpha.resize(static_cast<std::size_t>(texW) * texH);
-        for (std::size_t i = 0; i < texAlpha.size(); ++i) texAlpha[i] = img.rgba[i * 4 + 3];
-        std::printf("[material] alpha texture from material '%s' (prim material %d): %ux%u, alphaReference=%.3f, alpha bytes=%zu\n", m.name.c_str(),
-                    gp.material, texW, texH, texRef, texAlpha.size());
-        break;
+        std::vector<std::uint8_t> alpha(static_cast<std::size_t>(img.width) * img.height);
+        std::size_t transparent = 0;
+        for (std::size_t i = 0; i < alpha.size(); ++i) {
+            alpha[i] = img.rgba[i * 4 + 3];
+            if ((static_cast<double>(alpha[i]) / 255.0) < m.alphaReference) ++transparent;
+        }
+        std::printf("[material] masked material '%s' (prim material %d): %ux%u, alphaReference=%.3f, transparent texels %zu/%zu\n", m.name.c_str(),
+                    gp.material, img.width, img.height, m.alphaReference, transparent, alpha.size());
+        if (texAlpha.empty() || transparent > bestTransparent) {
+            texW = img.width; texH = img.height; texRef = m.alphaReference; texAlpha = std::move(alpha); bestTransparent = transparent;
+        }
+    }
+    if (texAlpha.empty()) {
+        std::printf("[material] no masked material with an image found: dump carries no alpha texture\n");
+    } else {
+        std::printf("[material] selected alpha texture: %ux%u, alphaReference=%.3f, transparent texels %zu/%zu\n", texW, texH, texRef, bestTransparent,
+                    texAlpha.size());
     }
     out.write(reinterpret_cast<const char*>(&texW), 4);
     out.write(reinterpret_cast<const char*>(&texH), 4);

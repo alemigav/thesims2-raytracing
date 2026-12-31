@@ -140,3 +140,35 @@ info-queue warnings=0 errors=0 failures=0
 
 Engine-side M5b items still open (need the integrated backend / live scene): real light list & cutaway visibility (`Shadows::toSun`, `scene::ObjectLighting`, `WallView`), per-material alpha on every masked primitive (currently the extracted texture is applied to the synthetic fence caster; fridge prims stay opaque casters), a real cutout texture test (foliage model), baked-shadow/light-map policy implementation (sketch §11.3), and A/B against the SDL GPU renderer.
 
+## 13. M5b closure — real cutout alpha verified; offline M5b scope closed
+
+`mesh_ingest` now scans **all** masked materials of the model that have an image, prints each one's transparent-texel count and selects the one with the most transparent texels. For `fridgeCheap`:
+- `fridgecheap_materials_ivery` (prim material 2): 512×512, ref 0.496, 0 transparent texels (opaque material — correct as an opaque caster, §12);
+- `fridgemoderatestainless_contents_full` (prim material 4): 256×256, ref 0.496, **30,082 / 65,536 transparent texels (45.9 %)** → selected as the alpha-tested caster texture (dump 311,100 B).
+
+`dxr_shadow` result with the real cutout texture (`artifacts/dxr-shadow/dxr_shadow_m5b_cutout.log`, exit 0, `RESULT: PASS`):
+
+```
+[alpha] REAL game texture 256x256, alphaReference=0.496; transparent texels 30082/65536 (45.9%)
+[phase A] lit=37704 shadowed=10250 misses=17282 mismatches=0 | room 1290/1290 shadowed, leaks=0 | alpha-transparent pass-throughs=683 glass 419 | boundary 300
+[phase B] lit=35291 shadowed=12586 misses=17282 mismatches=0 | room 1290/1290, leaks=0 | alpha pass-throughs=767 glass 732 | boundary 377
+[phase C] lit=38119 shadowed=9850  misses=17282 mismatches=0 | room 1290/1290, leaks=0 | alpha pass-throughs=610 glass 179 | boundary 285
+[phase D-soft] lit=36239 full-shadow=8834 penumbra=1718 misses=17282 mismatches=0 | sample-count exact 46517, +-1 sample 274 (99.41% exact), boundary 1463
+info-queue warnings=0 errors=0 failures=0
+```
+
+- The real cutout texture **partially blocks the sun**: 683/767/610 lit receiver pixels per hard phase are sun rays that crossed a transparent game texel (alpha < `alphaReference`), while opaque texels cast shadows; CPU reference (identical wrap/nearest/ref sampling) matches every pixel: **0 mismatches** in all phases, soft 99.41 % exact sample counts. Pass condition now requires `alphaPass > 0` whenever the loaded texture has transparent texels.
+- Opaque-texel material (§12) and cutout-texel material (this section) both verified with real `scene::Material` / `scene::Image` data; the procedural checker remains only as the v3-dump fallback.
+- Room seal 1290/1290 shadowed / 0 leaks in every phase, including soft sun disc; TLAS builds 3; BLAS 98,560 B; 0 debug errors.
+
+### M5b status: CLOSED for the offline tool scope
+
+| M5b item | Status |
+| --- | --- |
+| Real material alpha texture (TXTR alpha + `alphaReference`, wrap/nearest sampling) | **VERIFIED** (§12 opaque material, §13 cutout material) |
+| Soft shadows (sun-disc sampling) | **VERIFIED** (§10, re-verified with real cutout texture) |
+| Real per-primitive alpha on the fridge's own masked prims | Not in the offline tool: the extracted texture drives the alpha-tested caster quad; applying per-material alpha to every masked mesh primitive happens in the integrated backend |
+| Engine light list & cutaway visibility (`Shadows::toSun`, `scene::ObjectLighting` light sets, `WallView`) | **Deferred to the integrated native backend (M6+)** — requires the live `RendererState`/`FramePlan`; API contract and the ray-visibility policy are already documented (`docs/ray-visibility-policy.md`) |
+| Baked-shadow / light-map policy implementation | **Deferred (integrated)** — default policy sketch recorded in §11.3; needs real lot art (`Instance::lightMap`, `Shadows::objects`, `Shadows::sunLight`) to implement and validate |
+| A/B image comparison against the SDL GPU renderer shadows | **Deferred (integrated)** — blocked on the native backend owning a real game frame (M2/M3 plumbing); the baseline SDL renderer output is available via `neots2 --shot` (`docs/baseline.md`) |
+
