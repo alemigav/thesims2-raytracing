@@ -1022,7 +1022,16 @@ else()
         set(sdlgpu_shaders ao_depth.frag ao_solid.frag ao.frag ao_blur.frag ao_halfdepth.frag ao_upsample.frag bounce.frag bounce_up.frag scene.vert scene_repeated.vert skinned.vert scene.frag ui.vert ui.frag particle.vert particle.frag terrain.vert terrain.frag sky.vert sky.frag water.vert water.frag pool.vert pool.frag sea.vert sea.frag pond.vert pond.frag mirror.vert mirror.frag caustics.frag pool_shadow.frag sun_caster.frag road.vert road.frag imposter.vert imposter.frag shadow_caster.frag shadow_blur.frag object_blur.frag film_blur.frag film_bloom.frag film_cover.frag film_view.frag)
         if(dxr_enabled)
             # The native backend's own shaders: plain HLSL without SDL's binding conventions.
-            list(APPEND sdlgpu_shaders dxr_pattern.vert dxr_pattern.frag dxr_scene.vert dxr_scene.frag)
+            list(APPEND sdlgpu_shaders dxr_pattern.vert dxr_pattern.frag dxr_scene.vert dxr_scene.frag dxr_depth.frag)
+            # The sun shadow ray-tracing library (lib_6_3: raygen, miss, closest hit).
+            set(dxr_sun_output ${shader_dir}/dxr_sun.dxil)
+            add_custom_command(OUTPUT ${dxr_sun_output}
+                COMMAND ${CMAKE_COMMAND} -E make_directory ${shader_dir}
+                COMMAND ${NEOTS2_SHADER_COMPILER} -nologo -T lib_6_3 -Fo ${dxr_sun_output}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/dxr_sun.hlsl
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/dxr_sun.hlsl
+                COMMENT "Compiling dxr_sun.hlsl (lib_6_3)")
+            list(APPEND shader_outputs ${dxr_sun_output})
         endif()
         foreach(shader ${sdlgpu_shaders})
             if(shader MATCHES "vert$")

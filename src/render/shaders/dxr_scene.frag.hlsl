@@ -1,28 +1,32 @@
-// M5.7 native D3D12 raster: scene pixel shader (ps_6_0, entry main).
+// M5.7/M5.8 native D3D12 raster: scene pixel shader (ps_6_0, entry main).
 // A port of the parts of scene.frag.hlsl the opaque/layered pass needs: the base texture through
 // shownUv, the material colour, vertex colour and alpha, alpha cutoff (alpha-tested cutouts),
 // alpha replicate, texture use, the light-map path for floors and walls, unlit, the vertex-lit
 // (object) path with the per-pixel normal-mapped lights, the sky-and-sun fallback, per-vertex
-// specular and emissive.
-// Not ported yet: sun shadows (sunSplit/sunSeen), lamp and Sim projected shadows, environment
-// cubes, ground bounce, caustics, skirt lamps, masks, cel shading, snow, underwater haze, highlight,
-// skin light, the light-map fade-from texture and the simLighting branch (see docs/native-raster-m57.md).
+// specular and emissive — and (M5.8) the ray-traced sun visibility from the frame's sun mask,
+// applied as scene.frag.hlsl applies the sun map's: removing the sun's share where it is blocked.
+// Not ported yet: lamp and Sim projected shadows, environment cubes, ground bounce, caustics,
+// skirt lamps, masks, cel shading, snow, underwater haze, highlight, skin light, the light-map
+// fade-from texture and the simLighting branch (see docs/native-raster-m57.md).
 Texture2D<float4> baseTexture : register(t0, space0);
 SamplerState baseSampler : register(s0, space0);
 Texture2D<float4> lightMapTexture : register(t1, space0);
 SamplerState lightMapSampler : register(s1, space0);
 Texture2D<float4> normalTexture : register(t2, space0);
 SamplerState normalSampler : register(s2, space0);
+Texture2D<float> sunMaskTexture : register(t3, space0);  // M5.8: sun visibility per pixel (1 lit, 0 shadowed)
 
 cbuffer Material : register(b1) {
     float4 color;          // the material's diffuse, alpha in w
-    float4 sunDirection;   // xyz: toward the sun, w: the scene::Material::TextureUse
+    float4 sunDirection;   // xyz: toward the sun (the view's), w: the scene::Material::TextureUse
     float4 lightMap;       // x: gain (0: none), y: 1 to leave the material's colour out, z: 1 for the lot's terrain multiply
     float4 uvTile;         // the texture coordinates times xy plus zw
     float4 emissive;       // rgb: added to the light before the texture, w: 1 when on
     float4 extra;          // x: cameraUp.w, y: cameraForward.w (turning textures), z: 1 when textured, w: alpha cutoff
     float4 pixelLightColors[3];  // the colours of the lights lit per pixel; w: 1 when the light is the sun
     float4 extra2;         // x: 1 when unlit, y: alpha replicate, z: how many lights are lit per pixel, w: 1 with a normal map
+    float4 sunSplit;       // rgb: the sun's light in the light map, w: 1 here, 2 a neighbor's ground, 3 a thing in a room
+    float4 sunWorld;       // xyz: toward the sun (Shadows::toSun), w: 1 when ray-traced sun shadows are drawn this frame
 };
 
 struct PSInput {
@@ -40,6 +44,7 @@ struct PSInput {
     float3 lightVector0 : TEXCOORD9;
     float3 lightVector1 : TEXCOORD10;
     float3 lightVector2 : TEXCOORD11;
+    float4 sunShare : TEXCOORD12;
     bool front : SV_IsFrontFace;
 };
 
@@ -50,21 +55,26 @@ float2 shownUv(float2 uv) {
 
 // The light of the lights lit per pixel, as scene.frag.hlsl's normalMappedLight: the normal from the
 // normal map (normalized, straight out without one) against each light's tangent-space vector,
-// clamped, times the light's colour. Sun shadows are not drawn natively yet, so the sun always reaches.
-float3 normalMappedLight(PSInput input, float2 uv) {
+// clamped, times the light's colour. The sun's light (pixelLightColors w = 1) is scaled by how much
+// of the sun reaches this pixel (M5.8).
+float3 normalMappedLight(PSInput input, float2 uv, float sunSeen, bool sunOn) {
     const float3 n = extra2.w > 0.5 ? normalize(normalTexture.Sample(normalSampler, uv).xyz * 2 - 1) : float3(0, 0, 1);
-    float3 sum = saturate(dot(n, input.lightVector0)) * pixelLightColors[0].rgb;
+    const float sunPerLight = sunOn ? sunSeen : 1.0;
+    float3 sum = saturate(dot(n, input.lightVector0)) * pixelLightColors[0].rgb * (pixelLightColors[0].w > 0.5 ? sunPerLight : 1.0);
     if (extra2.z > 1.5) {
-        sum += saturate(dot(n, input.lightVector1)) * pixelLightColors[1].rgb;
+        sum += saturate(dot(n, input.lightVector1)) * pixelLightColors[1].rgb * (pixelLightColors[1].w > 0.5 ? sunPerLight : 1.0);
     }
     if (extra2.z > 2.5) {
-        sum += saturate(dot(n, input.lightVector2)) * pixelLightColors[2].rgb;
+        sum += saturate(dot(n, input.lightVector2)) * pixelLightColors[2].rgb * (pixelLightColors[2].w > 0.5 ? sunPerLight : 1.0);
     }
     return sum;
 }
 
 float4 main(PSInput input) : SV_Target {
     const float2 uv = shownUv(input.uv);
+    // M5.8: how much of the sun reaches the surface this pixel shows (from the ray-traced sun mask).
+    const bool sunOn = sunWorld.w > 0.5;
+    const float sunSeen = sunOn ? sunMaskTexture.Load(int3(int2(input.position.xy), 0)) : 1.0;
     float4 texel = extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv) : float4(1, 1, 1, 1);
     if (extra2.y > 0.5) {
         texel.rgb = texel.aaa;  // alphaReplicate
@@ -82,15 +92,24 @@ float4 main(PSInput input) : SV_Target {
         discard;
     }
     // A lot's floor or wall: its texture (floors times the material's diffuse, walls alone) times
-    // the light map times the material's gain, and no other light.
+    // the light map times the material's gain, and no other light. The sun's share of the light map
+    // is replaced by what the sun rays see (as scene.frag.hlsl does with its sun map).
     if (lightMap.x > 0) {
         const float3 base = lightMap.y > 0.5 && extra.z > 0.5 ? texel.rgb : albedo.rgb;
         const float4 map = lightMapTexture.Sample(lightMapSampler, input.lightUv);
+        float3 lit = map.rgb;
+        if (sunOn && sunSplit.w > 0.5) {
+            const float3 facingNormal = input.front ? input.normal : -input.normal;
+            const float facing = saturate(dot(normalize(facingNormal), sunWorld.xyz));
+            const float held = sunSplit.w > 1.5 ? map.a * map.a * facing : map.a;
+            const float missing = sunSplit.w < 1.5 ? max(facing - held, 0) : 0;
+            lit = max(lit - sunSplit.rgb * (held * (1 - sunSeen) - missing * sunSeen), 0);
+        }
         float3 rgb;
         if (lightMap.z > 0.5) {
-            rgb = base * saturate(map.rgb * lightMap.x);
+            rgb = base * saturate(lit * lightMap.x);
         } else {
-            rgb = saturate(base * map.rgb * lightMap.x);
+            rgb = saturate(base * lit * lightMap.x);
         }
         return float4(rgb, albedo.a);
     }
@@ -103,8 +122,19 @@ float4 main(PSInput input) : SV_Target {
         rgb = (extra.z > 0.5 ? texel.rgb : color.rgb) * input.light.rgb;
         return float4(rgb, albedo.a);
     }
+    if (sunOn && sunSplit.w > 2.5) {
+        // A thing in a room whose lights hold no sun: the sun added as it comes in, where it reaches.
+        const float3 facingNormal = input.front ? input.normal : -input.normal;
+        const float facing = saturate(dot(normalize(facingNormal), sunWorld.xyz));
+        if (facing > 0 && input.light.w > 0.5) {
+            input.light.rgb += sunSplit.rgb * (facing * sunSeen);
+        }
+    } else if (sunOn && sunSplit.w > 0.5) {
+        // Take the sun's share of the vertex light away where the rays don't see the sun.
+        input.light.rgb = max(input.light.rgb - input.sunShare.rgb * (1 - sunSeen), 0);
+    }
     if (input.light.w > 0.5) {
-        const float3 pixel = extra2.z > 0.5 ? normalMappedLight(input, uv) : float3(0, 0, 0);
+        const float3 pixel = extra2.z > 0.5 ? normalMappedLight(input, uv, sunSeen, sunOn) : float3(0, 0, 0);
         rgb = albedo.rgb * (input.light.rgb + pixel);
     } else {
         float3 n = normalize(input.normal);
@@ -115,7 +145,7 @@ float4 main(PSInput input) : SV_Target {
         const float sun = saturate(dot(n, sunDirection.xyz)) * 0.75;
         rgb = albedo.rgb * (sky + sun);
     }
-    rgb += input.specular;
+    rgb += input.specular * (sunOn ? lerp(sunSeen, 1, input.sunShare.w) : 1.0);
     if (emissive.w > 0.5) {
         rgb += emissive.rgb * (extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv).rgb : float3(1, 1, 1)) * input.vcolor;
     }

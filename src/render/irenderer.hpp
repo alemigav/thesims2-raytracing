@@ -49,6 +49,7 @@ struct Capabilities {
     bool threadedPrepare = true;           // prepare() can run on another thread and upload there
     bool offscreen = true;                 // drawToFile and drawInstancesToImage can draw off-screen
     bool projectedShadows = true;          // Sims' projected shadows (setShadows)
+    bool sunShadows = false;               // ray-traced sun shadows: setShadows' sun is drawn from what the sun sees
     int maxTextureSize = 8192;
     int mostSmoothEdgeSamples = 1;         // what setSmoothEdges can do on this card, 1 for nothing
     bool keptFrames = false;               // frames can be drawn first and shown later (drawKept)

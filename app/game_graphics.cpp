@@ -297,7 +297,7 @@ void Game::applyGraphicsOptions() {
     renderer_.setReflections(sharedOption(kReflections, graphics.propOn("Reflection", kReflections)));
     renderer_.setWaterReflections(sharedOption(kWaterReflections, graphics.propOn("Reflection", kWaterReflections)));
     const app::LotLightOptions light{graphics.propOn("Shadows", "heightMapShadows"), graphics.propOn("LightingQuality", "portalLighting"),
-                                     realisticShadows_ && renderer_.capabilities().projectedShadows,
+                                     realisticShadows_ && (renderer_.capabilities().projectedShadows || renderer_.capabilities().sunShadows),
                                      lampShadows_ && renderer_.capabilities().projectedShadows && graphics.propOn("Shadows", "heightMapShadows")};
     if (light != lotLight_) {
         lotLight_ = light;
