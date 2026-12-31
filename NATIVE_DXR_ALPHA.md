@@ -137,9 +137,9 @@ curated metadata free of proprietary content.
 - **Path tracing (M9), dynamic geometry/skinning (M10), optimisation/hardening (M11)** are future
   milestones.
 - **Visual differences that are accepted/documented:** water reflections are ray-traced rather
-  than SDL's mirrored render (ponds reflect traced sky/trees; the pool's traced reflection keeps the
-  warm colours of the courtyard surfaces where SDL's mirrored render reads cyan — the "red tint"
-  in the pool is a known look-polish item). Pool-style sea has no screen-space mirror blur.
+  than SDL's mirrored render (ponds reflect traced sky/trees; pool reflections now carry all three
+  colour channels — the earlier red/mauve pool cast was a channel-packing bug fixed in `0824ffd`,
+  see `docs/pool-reflection-fix.md`). Pool-style sea has no screen-space mirror blur.
 - **Ray scene limits:** with Sun Shadows "Realistic" the ray scene is the sun-caster set, so
   mirrors and the imposter/road stand-ins are not in it; terrain/roads/imposters are not ray
   receivers; the water sheet is not in the ray scene.
