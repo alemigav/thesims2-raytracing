@@ -1,0 +1,46 @@
+# Hybrid Ray-Traced Hard Shadows (Milestone 5) — IN PROGRESS
+
+Status: **IN PROGRESS** (2026-12-30). Not verified; see §3 for the exact remaining failure.
+
+## 1. What was built
+
+`tools/dxr_shadow/` (standalone, `d3d12 dxgi dxguid`, `raytrace_shadow.hlsl` lib_6_3 + `main.cpp`).
+
+- Scene: real `fridgeCheap` MeshPack geometry (6 primitives, hash `0x5D953A723B4ADD0D`) plus 8 synthetic test quads appended to the same MeshPack-format vertex/index streams: ground receiver (never a caster), opaque wall, procedural alpha-masked fence (checker 8 cells/m in UV, tested in a shadow any-hit shader), glass panel (primary-visible but **not** a shadow caster), and a room (3 walls + roof, camera-side wall open so the interior floor is visible; sun-facing side sealed). 14 geometry slots / 14 BLAS / 14 TLAS instances.
+- Shader (`raytrace_shadow.hlsl`): primary closest-hit (hit group record 0, rayContribution 0, miss 0) writes the M4-style record; the ray generator then casts a visibility ray toward `sunDir` with `InstanceInclusionMask = 0x01`, `rayContribution = 1`, `miss = 1` → shadow hit group record 1 (`ShadowAnyHit` + `ShadowClosestHit`): non-caster instances have `InstanceMask = 0x02` (so transparent/sky/ground never block the sun); the masked fence evaluates the checker in any-hit (`IgnoreHit` on transparent cells); `ShadowClosestHit` sets the occluded flag. Origin is offset 1e-3 along the geometric normal to the side the light is on (two-sided geometry).
+- Outputs: `OutF = (t, normal)`, `OutU = (geom, prim, inst, hit)`, `OutV = (occluded)`.
+- CPU reference (double precision): primary ray nearest hit over all 14 slots/instances (fridge offset applied to slots 0–5), then an inline shadow loop over caster slots with the same mask/alpha/boundary rules; alpha cells within 3% of a cell edge are counted as `alpha-boundary-skipped` and excluded from the visibility comparison.
+- Phases: A sun1 `(0.45, 0.55, 0.85)`, fridge at origin; B sun2 `(-0.60, 0.40, 0.75)` (still on the +y side so the room stays sealed), TLAS not rebuilt; C sun1, fridge moved `(+1.3, -0.8)`, TLAS rebuilt (BLAS reused).
+
+## 2. What is verified
+
+- Primary-ray records (hit flag, geometry slot, primitive index, t, normal) match the CPU reference in all three phases.
+- **Occluders / room seal / transforms (pixels whose primary hit is opaque geometry or ground):**
+  - Hard shadows are produced: phase A `lit=37072 shadowed=10178`, phase B `lit=34591 shadowed=12541`, phase C `lit=37558 shadowed=9769` (plus `misses=17282` each).
+  - Room interior ground pixels: **1290 / 1290 shadowed in every phase, 0 leaks** (A, B with changed sun, C with moved fridge).
+  - Shadow counts change with both the sun direction (A→B, TLAS not rebuilt) and the fridge transform (A→C, TLAS rebuilt; TLAS builds = 2, BLAS reused).
+  - Every mismatch reported in all phases is on pixels whose **primary hit is the glass panel (geometry slot 9)** — all other pixels match the CPU reference exactly, including ground under the mask fence's opaque cells, wall shadows and fridge shadows.
+- D3D12 debug layer + GPU-based validation: only the informational GBV startup notice; 0 warnings, 0 errors; no device removal.
+
+## 3. Blocker (exact)
+
+For pixels whose primary hit is the **glass panel** (slot 9, `caster[kGlass] = false`, `InstanceMask = 0x02`), the GPU reports `occluded = 1` while the CPU reference (which excludes the glass from shadow casters and finds no other caster along the sun ray — e.g. rays that pass over the top of the fence) reports `occluded = 0`. Examples from phase A: pixel(92,60) GPU occ=1 / CPU occ=0, t=14.6045 geom=9.
+
+Counts: phase A mismatches 806–909 (≈ all visible glass pixels), B ≈ 880–1014, C ≈ 736–909; `alpha-boundary-skipped` ≈ 190–250; CPU `alpha-transparent pass-throughs` is reported as 0, which itself is suspicious and suggests the CPU caster/alpha loop and the GPU disagree about which casters are in the sun path from glass points.
+
+Hypotheses still open (in order of likelihood):
+1. the GPU shadow ray from a glass hit still hits the glass itself (instance mask handling of the shadow TraceRay / rayContribution/record mapping around the glass instance),
+2. a bug in the CPU inline caster loop's glass/fence handling (transparent-through-fence count reads 0 while `glass pass-throughs` counts 344–637),
+3. checker UV/parity mismatch at non-edge cells (the barycentric mapping was tried both ways; counts barely changed, so this is less likely).
+
+**Next experiment (smallest):** add a debug output buffer per pixel holding the shadow ray's nearest hit geometry/instance (`ShadowClosestHit` writes `InstanceIndex()`+`PrimaryIndex`), run phase A, and print for one mismatching pixel which instance the GPU shadow ray hit. That identifies immediately whether it is the glass itself (mask/record issue) or the fence (alpha/UV issue). Then fix the corresponding side, re-verify, and only then the milestone can move to `VERIFIED`.
+
+## 4. Limitations / not done
+
+- Soft shadows, light-list iteration (engine `Shadows::toSun` / object lights), cutaway-wall visibility rules, baked-shadow double-counting analysis, and A/B comparison against the SDL GPU renderer's shadow output are **not yet implemented** — the tool uses a single directional sun only.
+- Alpha-masked policy currently is a procedural checker fence only (no TXTR alpha textures).
+- Not integrated into NeoTS2; static diagnostic scene.
+
+## 5. Next smallest task
+
+Fix the glass/alpha discrepancy per §3, get all three phases to 0 mismatches with `alphaPass > 0` and `glassPass > 0`, then proceed with the remaining M5 items (soft shadows, engine light integration, A/B against SDL shadows).
