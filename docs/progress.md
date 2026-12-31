@@ -1,4 +1,4 @@
-﻿# NeoTS2 Native DXR Renderer — Progress
+# The Sims 2 Ray Tracing [NeoTS2] — Progress
 
 Snapshot: 2026-12-30 audit pass against upstream `main` @ `1b67a931c3cab7180922a30505b5bc3db409cb8b`.
 Branch: `feature/native-dxr-renderer` (local only; nothing pushed).

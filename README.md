@@ -1,10 +1,12 @@
-# NeoTS2 RTX — native DXR ray tracing for NeoTS2
+# The Sims 2 Ray Tracing [NeoTS2]
 
 **A NeoTS2-compatible modification that adds an opt-in Windows-native Direct3D 12 + hardware DXR
-renderer to [NeoTS2](https://github.com/Asli-s/NeoTS2), the open-source 64-bit engine for
-The Sims 2.**
+ray-tracing renderer to [NeoTS2](https://github.com/Asli-s/NeoTS2), the open-source 64-bit engine
+for The Sims 2.**
 
-NeoTS2 RTX is an independent modification built on top of the NeoTS2 source tree. It does not
+The project is called **The Sims 2 Ray Tracing [NeoTS2]**: ray tracing for The Sims 2 as a
+NeoTS2-compatible modification (the bracketed `[NeoTS2]` marks the engine it builds on). It is an
+independent modification built on top of the NeoTS2 source tree. It does not
 replace NeoTS2 and is not the official NeoTS2 project: game simulation, UI, saves, tools and the
 original SDL GPU renderer are NeoTS2's and are left as they are; this modification adds a new
 backend (`--renderer dxr`) and everything that belongs to it. The upstream NeoTS2 README is kept
@@ -155,7 +157,7 @@ The full list, verification hashes and evidence per milestone are in the docs be
   (https://github.com/Asli-s/NeoTS2); the upstream credits and library list are in
   [README.NeoTS2.md](README.NeoTS2.md). This modification is not affiliated with or endorsed by the
   NeoTS2 project.
-- **NeoTS2 RTX modification** — the native DXR renderer (`src/render/dxr/`, `src/render/shaders/dxr_*`),
+- **The Sims 2 Ray Tracing [NeoTS2]** — the modification's native DXR renderer (`src/render/dxr/`, `src/render/shaders/dxr_*`),
   its docs and PBR metadata layer; see `docs/progress.md` for what was added per milestone.
 - **The Sims 2** is a trademark of Electronic Arts Inc.; The Sims and the plumbob are trademarks of
   Electronic Arts Inc. This is an independent fan modification, not affiliated with or endorsed by

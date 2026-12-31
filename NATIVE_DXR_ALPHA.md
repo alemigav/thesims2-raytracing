@@ -1,6 +1,6 @@
-# NeoTS2 RTX — native DXR renderer: alpha source drop
+# The Sims 2 Ray Tracing [NeoTS2] — alpha source drop
 
-**NeoTS2 RTX is a NeoTS2-compatible modification** (not the official NeoTS2 release and not
+**The Sims 2 Ray Tracing [NeoTS2] is a NeoTS2-compatible modification** (not the official NeoTS2 release and not
 affiliated with or endorsed by the NeoTS2 project): it takes the NeoTS2 source tree as its base
 and adds an **opt-in Windows-native Direct3D 12 + hardware DXR renderer backend**
 (`--renderer dxr`, Strategy C: a dedicated `IRenderer` backend). Game simulation, UI, saves and
@@ -171,8 +171,8 @@ Captures, logs and the isolated save referenced by the docs (`artifacts/`, `base
 
 ## Credits and license
 
-Upstream NeoTS2 by Asli-s and contributors ([README.NeoTS2.md](README.NeoTS2.md)); NeoTS2 RTX is an
-independent NeoTS2-compatible modification (not the official NeoTS2 release, not affiliated with or
+Upstream NeoTS2 by Asli-s and contributors ([README.NeoTS2.md](README.NeoTS2.md)); The Sims 2 Ray
+Tracing [NeoTS2] is an independent NeoTS2-compatible modification (not the official NeoTS2 release, not affiliated with or
 endorsed by the NeoTS2 project) that adds the native DXR backend on branch
 `feature/native-dxr-renderer`. The upstream license (`LICENSE`, MIT with the Commons Clause) applies
 to the whole tree; SDL 3, FreeType, Dear ImGui, stb and other dependencies keep their own licenses
