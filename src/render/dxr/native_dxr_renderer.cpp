@@ -123,6 +123,10 @@ constexpr UINT kSrvDynamicBase = 16;
 constexpr UINT kSrvPerDraw = 3;
 constexpr UINT kSrvInitialCapacity = kSrvDynamicBase + kSrvPerDraw * 8192;
 constexpr UINT kVertexStride = 68;  // MeshPack's 17 floats
+// Sun-disc samples for soft shadow edges and the tangent of its half-angle (≈1.15°): enough to
+// soften silhouettes like SDL's 4-texel-filtered sun map without a visible sample banding.
+constexpr float kSunDiscSamples = 8.0f;
+constexpr float kSunHalfAngleTan = 0.02f;
 constexpr UINT kSamplerSprite = 3, kSamplerTerrain = 4;
 constexpr UINT kSamplerPairRepeat = 9, kSamplerPairClamped = 12, kSamplerPairPoint = 15;
 
@@ -242,7 +246,11 @@ struct NativeDxrRenderer::SceneState {
     // M5.8: BLASes of the primitives used as sun-shadow casters, built the first time a shadow frame
     // needs them. Keyed by primitive (they point into this state's vertex and index buffers, so
     // they live and die with the scene state).
-    std::unordered_map<const GpuPrimitive*, ComPtr<ID3D12Resource>> blas;
+    struct BlasRef {
+        ComPtr<ID3D12Resource> buffer;  // the batch result buffer every BLAS of one build shares
+        UINT64 address = 0;             // this BLAS's acceleration structure address in it
+    };
+    std::unordered_map<const GpuPrimitive*, BlasRef> blas;
     std::uint64_t blasBytes = 0;
     std::size_t blasBuilt = 0;
     // Cut-out and wall-mask images kept as pixels for the shadow ray alpha test (image index -> bytes).
@@ -335,7 +343,13 @@ struct NativeDxrRenderer::Impl {
     UINT cutoutSlices = 0;
     std::unordered_map<int, int> cutoutSliceOf;     // scene image index -> slice in cutoutArray
     bool cutoutsTried = false;
-    std::uint64_t sunFrames = 0, sunTlasBuilds = 0;
+    std::uint64_t sunFrames = 0, sunTlasBuilds = 0, sunBlasTotal = 0;
+    // The caster set the TLAS was last built for: signature over the caster draws (instances,
+    // primitives, materials, transforms and the scene) so a static frame reuses it as is.
+    std::uint64_t tlasSignature = 0;
+    UINT tlasInstances = 0;
+    bool tlasValid = false;
+    bool sunTlasDirty = true;
 
     UINT width = 0;
     UINT height = 0;
@@ -1649,6 +1663,7 @@ struct NativeDxrRenderer::Impl {
             shadowInstances.Reset();
             shadowInstancesMapped = nullptr;
             shadowInstancesCapacity = want + want / 2;
+            tlasValid = false;
             if (!makeMappedUpload(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * shadowInstancesCapacity, shadowInstances,
                                   reinterpret_cast<void**>(&shadowInstancesMapped), "shadow instances")) {
                 return false;
@@ -1661,6 +1676,7 @@ struct NativeDxrRenderer::Impl {
             shadowDraws.Reset();
             shadowDrawsMapped = nullptr;
             shadowDrawsCapacity = want + want / 2;
+            tlasValid = false;
             if (!makeMappedUpload(sizeof(ShadowDraw) * shadowDrawsCapacity, shadowDraws, reinterpret_cast<void**>(&shadowDrawsMapped),
                                   "shadow draws")) {
                 return false;
@@ -1673,6 +1689,7 @@ struct NativeDxrRenderer::Impl {
             tlas.Reset();
             tlasScratch.Reset();
             tlasCapacity = want + want / 2;
+            tlasValid = false;
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in{};
             in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
             in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
@@ -1702,7 +1719,7 @@ struct NativeDxrRenderer::Impl {
         const std::uint64_t started = platform::ticksNs();
         struct Pending {
             const GpuPrimitive* prim = nullptr;
-            ComPtr<ID3D12Resource> result;
+            UINT64 resultOffset = 0;
             UINT64 scratchOffset = 0;
             UINT64 bytes = 0;
         };
@@ -1711,6 +1728,7 @@ struct NativeDxrRenderer::Impl {
         std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geoms(missing.size());
         std::vector<std::vector<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS>> inputs(missing.size(), std::vector<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS>(1));
         UINT64 scratchTotal = 0;
+        UINT64 resultTotal = 0;
         for (std::size_t i = 0; i < missing.size(); ++i) {
             const GpuPrimitive& p = *missing[i];
             D3D12_RAYTRACING_GEOMETRY_DESC& g = geoms[i];
@@ -1740,16 +1758,18 @@ struct NativeDxrRenderer::Impl {
             Pending item;
             item.prim = missing[i];
             item.bytes = info.ResultDataMaxSizeInBytes;
-            if (!makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, item.result, "BLAS")) {
-                return false;
-            }
+            item.resultOffset = (resultTotal + 255) & ~static_cast<UINT64>(255);
+            resultTotal = item.resultOffset + info.ResultDataMaxSizeInBytes;
             item.scratchOffset = (scratchTotal + 255) & ~static_cast<UINT64>(255);
             scratchTotal = item.scratchOffset + std::max<std::uint64_t>(info.ScratchDataSizeInBytes, 256);
             pending.push_back(std::move(item));
         }
-        ComPtr<ID3D12Resource> scratch;
-        if (!makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, scratchTotal, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        // One buffer for every BLAS of the batch (256-byte aligned inside it) and one scratch buffer:
+        // far fewer allocations than one committed resource per primitive.
+        ComPtr<ID3D12Resource> results, scratch;
+        if (!makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, resultTotal, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, results, "BLAS results") ||
+            !makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, scratchTotal, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                            scratch, "BLAS scratch")) {
             return false;
         }
@@ -1758,12 +1778,12 @@ struct NativeDxrRenderer::Impl {
         }
         for (std::size_t i = 0; i < pending.size(); ++i) {
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC b{};
-            b.DestAccelerationStructureData = pending[i].result->GetGPUVirtualAddress();
+            b.DestAccelerationStructureData = results->GetGPUVirtualAddress() + pending[i].resultOffset;
             b.Inputs = inputs[i][0];
             b.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress() + pending[i].scratchOffset;
             asList->BuildRaytracingAccelerationStructure(&b, 0, nullptr);
-            uavBarrier(asList.Get(), pending[i].result.Get());
         }
+        uavBarrier(asList.Get(), results.Get());
         uavBarrier(asList.Get(), scratch.Get());
         if (FAILED(asList->Close())) {
             diag::error("dxr: sun shadows: closing the BLAS batch list failed");
@@ -1776,13 +1796,68 @@ struct NativeDxrRenderer::Impl {
         }
         for (auto& item : pending) {
             state.blasBytes += item.bytes;
-            state.blas.emplace(item.prim, std::move(item.result));
+            state.blas.emplace(item.prim, SceneState::BlasRef{results, results->GetGPUVirtualAddress() + item.resultOffset});
             ++state.blasBuilt;
         }
+        sunBlasTotal += pending.size();
         diag::info(std::format("dxr: sun shadows: built {} caster BLAS ({} total, {:.2f} MB, {:.2f} MB scratch) in {:.1f} ms", missing.size(),
                                state.blasBuilt, static_cast<double>(state.blasBytes) / 1.0e6, static_cast<double>(scratchTotal) / 1.0e6,
                                static_cast<double>(platform::ticksNs() - started) / 1.0e6));
         return true;
+    }
+
+    // Builds the BLASes of every sun caster's primitives that doesn't have one yet. Called when the
+    // app hands over its caster set (`setSunCasters`) and after a scene upload/re-pack, so the first
+    // shadow frame doesn't stall on them. (prepareSunShadows still builds any that turn up later.)
+    void prebuildCasterBlas(NativeDxrRenderer& r) {
+        if (!r.scene_ || !asList || !sunState || !r.scene_->uploaded) {
+            return;
+        }
+        SceneState& state = *r.scene_;
+        const auto& meshes = state.meshes;
+        std::vector<const GpuPrimitive*> missing;
+        for (std::size_t i = 0; i < r.instances_.size() && i < r.sunCasters_.size(); ++i) {
+            if (!r.sunCasters_[i]) {
+                continue;
+            }
+            const auto& instance = r.instances_[i];
+            if (instance.mesh < 0 || static_cast<std::size_t>(instance.mesh) >= meshes.size() || instance.part == scene::Part::Skirt ||
+                (instance.part == scene::Part::Other && instance.object == 0)) {
+                continue;
+            }
+            const auto instanceIndex = i;
+            for (const auto& p : meshes[static_cast<std::size_t>(instance.mesh)].primitives) {
+                if (p.skinned || p.shadowGroup || p.count < 3 || p.vertices == 0) {
+                    continue;
+                }
+                // The same material filters as FramePlan::eachCaster: only solid casters (opaque, masked
+                // or see-through hair) that aren't water, wireframe or hidden. Building BLASes for the
+                // big excluded sheets (water) is what dominated the batch before.
+                int material = p.material;
+                if (instanceIndex < r.instanceMaterials_.size() && p.source < r.instanceMaterials_[instanceIndex].size()) {
+                    material = r.instanceMaterials_[instanceIndex][p.source];
+                }
+                if (material == scene::kHiddenMaterial) {
+                    continue;
+                }
+                const scene::Material* m = material >= 0 && static_cast<std::size_t>(material) < r.materials_.size()
+                                               ? &r.materials_[static_cast<std::size_t>(material)]
+                                               : nullptr;
+                const bool solid = !m || m->alpha == scene::AlphaMode::Opaque || m->alpha == scene::AlphaMode::Mask || m->blendedHair;
+                if (!solid || (m && (m->poolSurface || m->wireframe))) {
+                    continue;
+                }
+                if (state.blas.find(&p) != state.blas.end()) {
+                    continue;
+                }
+                if (std::find(missing.begin(), missing.end(), &p) == missing.end()) {
+                    missing.push_back(&p);
+                }
+            }
+        }
+        if (!missing.empty()) {
+            (void)buildBlas(state, missing);
+        }
     }
 
     // Everything a sun-shadow frame needs before its command list records the pass: the mask, the
@@ -1808,6 +1883,36 @@ struct NativeDxrRenderer::Impl {
         if (!missing.empty() && !buildBlas(state, missing)) {
             return false;
         }
+        // The TLAS and the per-caster tables only change when the caster draws do: a static frame
+        // reuses the ones already uploaded.
+        std::uint64_t signature = 1469598103934665603ull;
+        const auto mix = [&signature](const void* data, std::size_t bytes) {
+            const auto* bytesAt = static_cast<const unsigned char*>(data);
+            for (std::size_t k = 0; k < bytes; ++k) {
+                signature ^= bytesAt[k];
+                signature *= 1099511628211ull;
+            }
+        };
+        const auto mixValue = [&mix](const auto& value) { mix(&value, sizeof value); };
+        const std::uintptr_t sceneBits = reinterpret_cast<std::uintptr_t>(&state);
+        mixValue(sceneBits);
+        const std::size_t casterCount = casters.size();
+        mixValue(casterCount);
+        for (const Draw& d : casters) {
+            mixValue(d.instance);
+            mixValue(d.primitive);
+            mixValue(d.material);
+            mix(d.instance->transform.m.data(), sizeof(float) * 12);
+        }
+        if (tlasValid && signature == tlasSignature && tlasInstances == casters.size() && shadowInstancesMapped != nullptr &&
+            shadowDrawsMapped != nullptr) {
+            sunTlasDirty = false;
+            return true;
+        }
+        sunTlasDirty = true;
+        tlasSignature = signature;
+        tlasInstances = static_cast<UINT>(casters.size());
+        tlasValid = true;
         for (std::size_t i = 0; i < casters.size(); ++i) {
             const Draw& d = casters[i];
             const auto& m = d.instance->transform.m;
@@ -1822,7 +1927,7 @@ struct NativeDxrRenderer::Impl {
             desc.InstanceMask = 0x01;
             desc.InstanceContributionToHitGroupIndex = 0;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
-            desc.AccelerationStructure = state.blas.at(d.primitive)->GetGPUVirtualAddress();
+            desc.AccelerationStructure = state.blas.at(d.primitive).address;
             ShadowDraw& sd = shadowDrawsMapped[i];
             std::memset(&sd, 0, sizeof sd);
             const scene::Material* mat = d.material;
@@ -1890,13 +1995,16 @@ struct NativeDxrRenderer::Impl {
         ti.NumDescs = static_cast<UINT>(casterCount);
         ti.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         ti.InstanceDescs = shadowInstances->GetGPUVirtualAddress();
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tb{};
-        tb.DestAccelerationStructureData = tlas->GetGPUVirtualAddress();
-        tb.Inputs = ti;
-        tb.ScratchAccelerationStructureData = tlasScratch->GetGPUVirtualAddress();
-        list4->BuildRaytracingAccelerationStructure(&tb, 0, nullptr);
-        uavBarrier(cmd, tlas.Get());
-        ++sunTlasBuilds;
+        if (sunTlasDirty) {
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tb{};
+            tb.DestAccelerationStructureData = tlas->GetGPUVirtualAddress();
+            tb.Inputs = ti;
+            tb.ScratchAccelerationStructureData = tlasScratch->GetGPUVirtualAddress();
+            list4->BuildRaytracingAccelerationStructure(&tb, 0, nullptr);
+            uavBarrier(cmd, tlas.Get());
+            ++sunTlasBuilds;
+            sunTlasDirty = false;
+        }
         if (sunMaskState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
             transition(cmd, sunMask.Get(), sunMaskState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
@@ -1932,8 +2040,8 @@ struct NativeDxrRenderer::Impl {
         c.sunDirection[1] = sun.toSun[1];
         c.sunDirection[2] = sun.toSun[2];
         c.sunDirection[3] = std::max(sun.texel * 4.0f, 0.01f);
-        c.params[0] = 1.0f;  // sun-disc samples (hard shadows)
-        c.params[1] = 0.0f;
+        c.params[0] = kSunDiscSamples;
+        c.params[1] = kSunHalfAngleTan;
         cmd->SetComputeRootSignature(sunRootSignature.Get());
         list4->SetPipelineState1(sunState.Get());
         cmd->SetComputeRoot32BitConstants(0, 24, &c, 0);
@@ -2949,6 +3057,10 @@ struct NativeDxrRenderer::Impl {
             (void)waitForGpu();
             info.drain("shutdown");
         }
+        if (sunFrames > 0) {
+            diag::info(std::format("dxr: sun shadows: {} ray frames, {} TLAS builds of {} casters, {} caster BLAS built", sunFrames, sunTlasBuilds,
+                                   tlasInstances, sunBlasTotal));
+        }
         if (framesPresented > 0 && presentEndNs > presentStartNs) {
             const double seconds = static_cast<double>(presentEndNs - presentStartNs) / 1e9;
             diag::info(std::format("dxr: {} frames presented in {:.2f} s ({:.1f} ms average), {} off-screen frames, {} debug errors, {} debug warnings",
@@ -3138,6 +3250,7 @@ IRenderer::Prepared NativeDxrRenderer::swap(Prepared prepared) {
     std::swap(scene_, made->scene);
     if (impl_ && scene_) {
         impl_->ensureSceneUploaded(scene_);
+        impl_->prebuildCasterBlas(*this);
     }
     return prepared;
 }
@@ -3217,6 +3330,7 @@ void NativeDxrRenderer::rebuildScene(const scene::Scene& scene) {
     std::shared_ptr<SceneState> fresh = Impl::packScene(scene);
     impl_->ensureSceneUploaded(fresh);
     scene_ = std::move(fresh);
+    impl_->prebuildCasterBlas(*this);
 }
 
 void NativeDxrRenderer::addMaterials(const scene::Scene& scene) {
@@ -3244,6 +3358,15 @@ void NativeDxrRenderer::setLightMapFadeFrom(const std::map<int, scene::Image>&) 
 void NativeDxrRenderer::setSkybox(const std::vector<scene::Image>& faces) {
     if (impl_) {
         impl_->setSkyCube(faces);
+    }
+}
+
+void NativeDxrRenderer::setSunCasters(std::vector<std::uint8_t> casters) {
+    RendererState::setSunCasters(std::move(casters));
+    // Build the new casters' BLASes now, outside any frame's command list, so the next shadow frame
+    // doesn't stall on them.
+    if (impl_) {
+        impl_->prebuildCasterBlas(*this);
     }
 }
 

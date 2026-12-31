@@ -49,6 +49,7 @@ public:
     void setLightMapFade(float fade) override;
     void setLightMapFadeFrom(const std::map<int, scene::Image>& images) override;
     void setSkybox(const std::vector<scene::Image>& faces) override;
+    void setSunCasters(std::vector<std::uint8_t> casters) override;
     void setTerrainLightMap(const scene::Image& lightMap) override;
     void setNeighborhoodSky(const std::vector<scene::Image>& faces) override;
     void setSurroundings(const scene::Scene& scene) override;
