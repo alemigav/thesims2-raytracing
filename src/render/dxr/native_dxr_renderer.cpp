@@ -12,7 +12,9 @@
 #include "diag/log.hpp"
 #include "diag/timing.hpp"
 #include "platform/platform.hpp"
+#include "render/image_levels.hpp"
 #include "render/make_renderer.hpp"
+#include "render/terrain_mesh.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -27,6 +29,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -83,22 +87,45 @@ std::vector<std::uint8_t> readFile(const std::filesystem::path& path) {
     return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-constexpr UINT kDrawConstantStride = 512;  // bytes between draws' constants (256-byte aligned)
+// Per draw: the game's VertexUniforms (Frame, 784 bytes) at the start, then the material's own
+// constants (DxrMaterial) at kMaterialOffset, both in one 1280-byte stride (256-byte aligned).
+constexpr UINT kDrawConstantStride = 1280;
+constexpr UINT kMaterialOffset = 1024;
+static_assert(sizeof(VertexUniforms) == 784 && sizeof(VertexUniforms) <= kMaterialOffset);
 
-// One draw's constants: the numbers FramePlan::uniformsFor gives the SDL GPU renderer's shaders,
-// cut down to what the flat pass reads. Matches the cbuffer of dxr_scene.vert/frag.hlsl.
-struct alignas(16) SceneConstants {
-    float viewProjection[16];
-    float model[16];
+// The slice of FragmentUniforms dxr_scene.frag.hlsl reads (cbuffer Material).
+struct alignas(16) DxrMaterial {
     float color[4];
-    float ambient[4];
     float sunDirection[4];
-    float lightDirections[8][4];
-    float lightColors[8][4];
-    float eye[4];
-    float flags[4];
+    float lightMap[4];
+    float uvTile[4];
+    float emissive[4];
+    float extra[4];             // x: cameraUp.w, y: cameraForward.w, z: hasTexture, w: alphaCutoff
+    float pixelLightColors[3][4];  // the colours of the lights lit per pixel (w: 1 when the light is the sun)
+    float extra2[4];            // x: unlit, y: alphaReplicate, z: pixelLightCount, w: normalMapped
 };
-static_assert(sizeof(SceneConstants) == 464 && sizeof(SceneConstants) <= kDrawConstantStride);
+static_assert(sizeof(DxrMaterial) == 160 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
+
+constexpr unsigned kSpriteFloats = 8;  // position, texture coordinates, colour
+constexpr unsigned kSamplerCount = 24;
+// Shader-visible descriptor slots. CBV/SRV/UAV heap: 0/1 unused, 2 white, 3 sky cube, 4 sprites,
+// 5..9 terrain (paints, alphas, cells, light map, gradient); from 16 on, three per scene draw (base
+// texture, light map, normal map) then one per sprite run. Sampler heap: 0 repeat, 1 clamped, 2
+// point, 3 sprite, 4..8 terrain, 9..11 the scene's repeat table, 12..14 clamped, 15..17 point.
+constexpr UINT kSrvWhite = 2, kSrvSky = 3, kSrvSprite = 4, kSrvTerrain = 5;
+// Descriptors from here on are rewritten for every draw and sprite run of a frame; the GPU only
+// executes after the whole list is recorded, so each draw needs slots of its own.
+constexpr UINT kSrvDynamicBase = 16;
+constexpr UINT kSrvPerDraw = 3;
+constexpr UINT kSrvInitialCapacity = kSrvDynamicBase + kSrvPerDraw * 8192;
+constexpr UINT kSamplerSprite = 3, kSamplerTerrain = 4;
+constexpr UINT kSamplerPairRepeat = 9, kSamplerPairClamped = 12, kSamplerPairPoint = 15;
+
+// One image's pixels kept for the GPU upload (parallel to scene::Scene::images).
+struct ImageBytes {
+    std::uint32_t width = 0, height = 0;
+    std::vector<std::uint8_t> rgba;
+};
 
 // The debug layer's stored messages, printed to the log and counted. Only made when --gpu-debug
 // asked for the checks and the runtime has the layer.
@@ -150,8 +177,9 @@ private:
 
 using Microsoft::WRL::ComPtr;
 
-// One uploaded scene: the packed meshes the frame plan walks, their CPU bytes until uploaded, and
-// the native vertex/index buffers made from them. Shared with a Prepared when scenes swap.
+// One uploaded scene: the packed meshes the frame plan walks, the scene's images, the painted
+// terrain, their CPU bytes until uploaded, and the native resources made from them. Shared with a
+// Prepared when scenes swap.
 struct NativeDxrRenderer::SceneState {
     std::vector<GpuMesh> meshes;
     std::vector<float> vertices;
@@ -163,6 +191,31 @@ struct NativeDxrRenderer::SceneState {
     std::size_t primitives = 0;
     std::size_t triangles = 0;
     bool uploaded = false;
+
+    // Images, parallel to scene.images: CPU pixels until uploaded, then the GPU texture (null for
+    // ones that aren't uploadable).
+    std::vector<ImageBytes> imageData;
+    std::vector<ComPtr<ID3D12Resource>> images;
+    std::size_t imagesUploaded = 0;
+
+    // The scene's own skybox faces (a lot's sky at upload time, as the SDL renderer takes them in
+    // renderer_upload.cpp). Kept until the upload makes the cube, then cleared.
+    std::vector<scene::Image> skyFaces;
+
+    // The painted terrain (ground), uploaded separately from the mesh list.
+    bool hasTerrain = false;
+    std::vector<float> terrainVertices;
+    std::vector<std::uint32_t> terrainIndices;
+    std::uint32_t terrainPaints = 0, terrainPaintCount = 0, terrainAlphaSize = 0, terrainCellsX = 0, terrainCellsY = 0;
+    std::vector<ImageBytes> terrainPaintData;
+    std::vector<std::uint8_t> terrainAlphas, terrainCells;
+    ImageBytes terrainLight, terrainGradient;
+    TerrainUniforms terrainUniforms{};
+    ComPtr<ID3D12Resource> terrainVertexBuffer, terrainIndexBuffer;
+    D3D12_VERTEX_BUFFER_VIEW terrainVertexView{};
+    D3D12_INDEX_BUFFER_VIEW terrainIndexView{};
+    unsigned terrainIndexCount = 0;
+    ComPtr<ID3D12Resource> terrainPaintsTex, terrainAlphasTex, terrainCellsTex, terrainLightTex, terrainGradientTex;
 };
 
 struct NativeDxrRenderer::Impl {
@@ -171,6 +224,15 @@ struct NativeDxrRenderer::Impl {
     struct PreparedScene final : IRenderer::PreparedBase {
         std::shared_ptr<SceneState> scene;
         void releaseSome(std::size_t) override {}
+    };
+
+    // One texture subresource to upload: `src` holds `height` rows of `bytesPerRow` bytes.
+    struct TextureJob {
+        ID3D12Resource* texture = nullptr;
+        UINT subresource = 0;
+        const std::uint8_t* src = nullptr;
+        UINT width = 0, height = 0, bytesPerRow = 0;
+        D3D12_RESOURCE_STATES before = D3D12_RESOURCE_STATE_COPY_DEST;
     };
 
     platform::Window* window = nullptr;
@@ -194,12 +256,28 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12RootSignature> rootSignature;
     ComPtr<ID3D12PipelineState> pipeline;
     ComPtr<ID3D12RootSignature> sceneRootSignature;
-    ComPtr<ID3D12PipelineState> scenePipeline;
+    ComPtr<ID3D12PipelineState> scenePipelines[2][2];  // [two-sided][blended] (layers blend)
     ComPtr<ID3D12Resource> windowDepth;            // the swapchain-sized depth buffer (reversed-Z, D32)
     UINT windowDepthWidth = 0, windowDepthHeight = 0;
     ComPtr<ID3D12Resource> drawConstants;          // mapped upload buffer: one stride of constants per draw
     std::uint8_t* drawConstantsMapped = nullptr;
     UINT64 drawConstantsCapacity = 0;
+    ComPtr<ID3D12RootSignature> skyRootSignature, terrainRootSignature, spriteRootSignature;
+    ComPtr<ID3D12PipelineState> skyPipeline, terrainPipeline, spritePipeline;
+    ComPtr<ID3D12DescriptorHeap> srvHeap;          // shader-visible textures (slots at kSrv*)
+    UINT srvCapacity = 0;
+    ComPtr<ID3D12DescriptorHeap> samplerHeap;      // shader-visible samplers (slots at kSampler*)
+    UINT srvDescriptorSize = 0, samplerDescriptorSize = 0;
+    ComPtr<ID3D12Resource> whiteTexture;
+    ComPtr<ID3D12Resource> skyCube;                // the lot's or neighborhood's sky cube (6 faces)
+    bool hasSky = false;
+    std::vector<ComPtr<ID3D12Resource>> spriteTextures;   // UI textures by sprite texture index
+    std::vector<std::array<unsigned, 2>> spriteSizes;
+    ComPtr<ID3D12Resource> spriteVertices;         // mapped upload buffer: 6 vertices per sprite
+    std::uint8_t* spriteVerticesMapped = nullptr;
+    UINT64 spriteVerticesCapacity = 0;
+    std::size_t lastSpriteCount = 0;
+    bool lastHadSky = false, lastHadTerrain = false;
     InfoQueue info;
 
     UINT width = 0;
@@ -477,28 +555,109 @@ struct NativeDxrRenderer::Impl {
             throw std::runtime_error("native dxr: creating the diagnostic pattern pipeline failed (" + hrText(hr) + ")");
         }
 
-        // The scene pass (M5.6): one root constant buffer per draw at b0, MeshPack's 17-float vertex
-        // layout as input, reversed-Z depth (1 near, 0 far), clockwise-front culling as measured in M3.
-        D3D12_ROOT_PARAMETER sceneParam{};
-        sceneParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-        sceneParam.Descriptor.ShaderRegister = 0;
-        sceneParam.Descriptor.RegisterSpace = 0;
-        sceneParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_ROOT_SIGNATURE_DESC sceneRsDesc{};
-        sceneRsDesc.NumParameters = 1;
-        sceneRsDesc.pParameters = &sceneParam;
-        sceneRsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-        blob.Reset();
-        errorBlob.Reset();
-        hr = D3D12SerializeRootSignature(&sceneRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errorBlob);
+        // Shader-visible descriptor heaps: scenes, sky, terrain and sprites bind their textures and
+        // samplers through root descriptor tables (slot layout at the constants above).
+        D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
+        srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        srvDesc.NumDescriptors = kSrvInitialCapacity;
+        srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hr = device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap));
         if (FAILED(hr)) {
-            const std::string why = errorBlob ? std::string(static_cast<const char*>(errorBlob->GetBufferPointer())) : hrText(hr);
-            throw std::runtime_error("native dxr: serializing the scene root signature failed: " + why);
+            throw std::runtime_error("native dxr: CreateDescriptorHeap(SRV, shader visible) failed (" + hrText(hr) + ")");
         }
-        hr = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&sceneRootSignature));
+        srvCapacity = kSrvInitialCapacity;
+        srvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_DESCRIPTOR_HEAP_DESC smpDesc{};
+        smpDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        smpDesc.NumDescriptors = kSamplerCount;
+        smpDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hr = device->CreateDescriptorHeap(&smpDesc, IID_PPV_ARGS(&samplerHeap));
         if (FAILED(hr)) {
-            throw std::runtime_error("native dxr: creating the scene root signature failed (" + hrText(hr) + ")");
+            throw std::runtime_error("native dxr: CreateDescriptorHeap(Sampler, shader visible) failed (" + hrText(hr) + ")");
         }
+        samplerDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+
+        // Samplers mirror the SDL renderer's: 0 repeat/anisotropic, 1 clamped/anisotropic, 2 point,
+        // 3 sprite (linear, clamp, no mips, as spriteSampler_), 4..8 the terrain's five
+        // (paints repeat, alphas/cells/gradient sprite-clamped, light map repeat), 9..17 the scene's
+        // (base, light map, normal map) tables: repeat, clamped and point base samplers with a
+        // clamped light map and a repeating normal map each.
+        const auto makeSampler = [&](UINT slot, D3D12_FILTER filter, D3D12_TEXTURE_ADDRESS_MODE address) {
+            D3D12_SAMPLER_DESC sd{};
+            sd.Filter = filter;
+            sd.AddressU = address;
+            sd.AddressV = address;
+            sd.AddressW = address;
+            sd.MaxAnisotropy = 8;
+            sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            sd.MinLOD = 0;
+            sd.MaxLOD = D3D12_FLOAT32_MAX;
+            device->CreateSampler(&sd, samplerCpu(slot));
+        };
+        constexpr D3D12_FILTER kAniso = D3D12_FILTER_ANISOTROPIC;
+        constexpr D3D12_FILTER kPoint = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        constexpr D3D12_FILTER kSprite = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        constexpr D3D12_TEXTURE_ADDRESS_MODE kWrap = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        constexpr D3D12_TEXTURE_ADDRESS_MODE kClamp = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        makeSampler(0, kAniso, kWrap);
+        makeSampler(1, kAniso, kClamp);
+        makeSampler(2, kPoint, kWrap);
+        makeSampler(kSamplerSprite, kSprite, kClamp);
+        makeSampler(kSamplerTerrain + 0, kAniso, kWrap);
+        makeSampler(kSamplerTerrain + 1, kSprite, kClamp);
+        makeSampler(kSamplerTerrain + 2, kSprite, kClamp);
+        makeSampler(kSamplerTerrain + 3, kAniso, kWrap);
+        makeSampler(kSamplerTerrain + 4, kSprite, kClamp);
+        makeSampler(kSamplerPairRepeat + 0, kAniso, kWrap);
+        makeSampler(kSamplerPairRepeat + 1, kAniso, kClamp);
+        makeSampler(kSamplerPairRepeat + 2, kAniso, kWrap);
+        makeSampler(kSamplerPairClamped + 0, kAniso, kClamp);
+        makeSampler(kSamplerPairClamped + 1, kAniso, kClamp);
+        makeSampler(kSamplerPairClamped + 2, kAniso, kWrap);
+        makeSampler(kSamplerPairPoint + 0, kPoint, kWrap);
+        makeSampler(kSamplerPairPoint + 1, kAniso, kClamp);
+        makeSampler(kSamplerPairPoint + 2, kAniso, kWrap);
+
+        // A 1x1 white texture: untextured surfaces and sprites without a picture.
+        {
+            const std::uint8_t whitePixel[4] = {255, 255, 255, 255};
+            whiteTexture = makeTexture2D(1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+            std::vector<TextureJob> whiteJob;
+            whiteJob.push_back({whiteTexture.Get(), 0, whitePixel, 1, 1, 4});
+            if (!whiteTexture || !uploadTextures(whiteJob)) {
+                throw std::runtime_error("native dxr: making the white texture failed");
+            }
+            fillStaticSrvs(nullptr);
+        }
+
+        // The scene pass: per draw vertex constants (Frame, b0) and material constants (Material,
+        // b1), a table of three textures (base, light map, normal map) and three samplers;
+        // MeshPack's 17-float vertex layout as input (with its tangent at 56), reversed-Z depth.
+        D3D12_ROOT_PARAMETER sceneParams[4]{};
+        sceneParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        sceneParams[0].Descriptor = {0, 0};
+        sceneParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        sceneParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        sceneParams[1].Descriptor = {1, 0};
+        sceneParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE sceneSrvRange{};
+        sceneSrvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        sceneSrvRange.NumDescriptors = kSrvPerDraw;
+        sceneSrvRange.BaseShaderRegister = 0;
+        sceneSrvRange.RegisterSpace = 0;
+        sceneParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        sceneParams[2].DescriptorTable = {1, &sceneSrvRange};
+        sceneParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE sceneSmpRange{};
+        sceneSmpRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        sceneSmpRange.NumDescriptors = kSrvPerDraw;
+        sceneSmpRange.BaseShaderRegister = 0;
+        sceneSmpRange.RegisterSpace = 0;
+        sceneParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        sceneParams[3].DescriptorTable = {1, &sceneSmpRange};
+        sceneParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        sceneRootSignature = createRootSignature(sceneParams, 4, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "scene");
+
         const std::filesystem::path sceneVsPath = shaderFolder / "dxr_scene.vert.dxil";
         const std::filesystem::path scenePsPath = shaderFolder / "dxr_scene.frag.dxil";
         const std::vector<std::uint8_t> sceneVs = readFile(sceneVsPath);
@@ -512,7 +671,9 @@ struct NativeDxrRenderer::Impl {
             {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 44, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TANGENT", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 56, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
         };
         D3D12_GRAPHICS_PIPELINE_STATE_DESC scenePsoDesc{};
         scenePsoDesc.pRootSignature = sceneRootSignature.Get();
@@ -542,11 +703,180 @@ struct NativeDxrRenderer::Impl {
         scenePsoDesc.RTVFormats[0] = kFormat;
         scenePsoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         scenePsoDesc.SampleDesc = {1, 0};
-        hr = device->CreateGraphicsPipelineState(&scenePsoDesc, IID_PPV_ARGS(&scenePipeline));
-        if (FAILED(hr)) {
-            throw std::runtime_error("native dxr: creating the scene raster pipeline failed (" + hrText(hr) + ")");
+        // Four variants as the SDL renderer builds them: single-sided (cull back) or double-sided
+        // (no cull) by the material's flag, opaque or alpha-blended (the layered list); front face
+        // counter-clockwise as SDL sets it; the layered pass keeps the depth test but not the write.
+        for (int twoSided = 0; twoSided < 2; ++twoSided) {
+            for (int blend = 0; blend < 2; ++blend) {
+                // Both-sided rasterising for every scene draw for now: the scene's assets disagree on
+                // winding (authored meshes wind clockwise-front, the procedural ground the other way),
+                // and depth testing hides the back faces of closed geometry anyway. Back-face culling
+                // per material is a later optimisation once a per-primitive winding rule is established.
+                scenePsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                scenePsoDesc.RasterizerState.FrontCounterClockwise = FALSE;
+                scenePsoDesc.DepthStencilState.DepthWriteMask = blend == 0 ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+                scenePsoDesc.BlendState.RenderTarget[0].BlendEnable = blend ? TRUE : FALSE;
+                scenePsoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+                scenePsoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                scenePsoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+                scenePsoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                hr = device->CreateGraphicsPipelineState(&scenePsoDesc, IID_PPV_ARGS(&scenePipelines[twoSided][blend]));
+                if (FAILED(hr)) {
+                    throw std::runtime_error("native dxr: creating a scene raster pipeline failed (" + hrText(hr) + ")");
+                }
+            }
         }
-        diag::info(std::format("dxr: pipelines ready (pattern: {}, {}; scene: {}, {})", diag::utf8(vsPath.filename()),
+
+        // The sky, terrain and sprite passes reuse the game's own compiled shaders (the same DXIL
+        // the SDL GPU renderer loads) with native root signatures matching their register spaces:
+        // sky.vert/frag (Camera b0 space3, cube t0/s0 space2), terrain.vert/frag (Frame b0 space1,
+        // Terrain b0 space3, arrays/light map t0..t4 + s0..s4 space2), ui.vert/frag (Screen b0
+        // space1, Picture b0 space3, image t0/s0 space2).
+        const auto requireShader = [&](const char* name) {
+            std::vector<std::uint8_t> bytes = readFile(shaderFolder / name);
+            if (bytes.empty()) {
+                throw std::runtime_error(std::string("native dxr: missing compiled shader ") + name + " in " + diag::utf8(shaderFolder));
+            }
+            return bytes;
+        };
+        const std::vector<std::uint8_t> skyVs = requireShader("sky.vert.dxil");
+        const std::vector<std::uint8_t> skyPs = requireShader("sky.frag.dxil");
+        const std::vector<std::uint8_t> terrainVs = requireShader("terrain.vert.dxil");
+        const std::vector<std::uint8_t> terrainPs = requireShader("terrain.frag.dxil");
+        const std::vector<std::uint8_t> spriteVs = requireShader("ui.vert.dxil");
+        const std::vector<std::uint8_t> spritePs = requireShader("ui.frag.dxil");
+
+        // Sky root signature: Camera constants (b0 space3), cube (t0 space2), sampler (s0 space2).
+        D3D12_ROOT_PARAMETER skyParams[3]{};
+        skyParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        skyParams[0].Constants = {0, 3, 12};
+        skyParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE skySrvRange{};
+        skySrvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        skySrvRange.NumDescriptors = 1;
+        skySrvRange.BaseShaderRegister = 0;
+        skySrvRange.RegisterSpace = 2;
+        skyParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        skyParams[1].DescriptorTable = {1, &skySrvRange};
+        skyParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE skySmpRange{};
+        skySmpRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        skySmpRange.NumDescriptors = 1;
+        skySmpRange.BaseShaderRegister = 0;
+        skySmpRange.RegisterSpace = 2;
+        skyParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        skyParams[2].DescriptorTable = {1, &skySmpRange};
+        skyParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        skyRootSignature = createRootSignature(skyParams, 3, D3D12_ROOT_SIGNATURE_FLAG_NONE, "sky");
+
+        // Terrain root signature: view-projection (b0 space1), TerrainUniforms (b0 space3, 20
+        // floats), five textures (t0..t4 space2) and their samplers (s0..s4 space2).
+        D3D12_ROOT_PARAMETER terrainParams[4]{};
+        terrainParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        terrainParams[0].Constants = {0, 1, 16};
+        terrainParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        terrainParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        terrainParams[1].Constants = {0, 3, 20};
+        terrainParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE terrainSrvRange{};
+        terrainSrvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        terrainSrvRange.NumDescriptors = 5;
+        terrainSrvRange.BaseShaderRegister = 0;
+        terrainSrvRange.RegisterSpace = 2;
+        terrainParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        terrainParams[2].DescriptorTable = {1, &terrainSrvRange};
+        terrainParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE terrainSmpRange{};
+        terrainSmpRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        terrainSmpRange.NumDescriptors = 5;
+        terrainSmpRange.BaseShaderRegister = 0;
+        terrainSmpRange.RegisterSpace = 2;
+        terrainParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        terrainParams[3].DescriptorTable = {1, &terrainSmpRange};
+        terrainParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        terrainRootSignature = createRootSignature(terrainParams, 4, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "terrain");
+
+        // Sprite root signature: screen size (b0 space1), picture (b0 space3), texture (t0 space2),
+        // sampler (s0 space2).
+        D3D12_ROOT_PARAMETER spriteParams[4]{};
+        spriteParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        spriteParams[0].Constants = {0, 1, 4};
+        spriteParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        spriteParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        spriteParams[1].Constants = {0, 3, 4};
+        spriteParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE spriteSrvRange{};
+        spriteSrvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        spriteSrvRange.NumDescriptors = 1;
+        spriteSrvRange.BaseShaderRegister = 0;
+        spriteSrvRange.RegisterSpace = 2;
+        spriteParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        spriteParams[2].DescriptorTable = {1, &spriteSrvRange};
+        spriteParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE spriteSmpRange{};
+        spriteSmpRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        spriteSmpRange.NumDescriptors = 1;
+        spriteSmpRange.BaseShaderRegister = 0;
+        spriteSmpRange.RegisterSpace = 2;
+        spriteParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        spriteParams[3].DescriptorTable = {1, &spriteSmpRange};
+        spriteParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        spriteRootSignature = createRootSignature(spriteParams, 4, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "sprite");
+
+        const auto makePso = [&](const char* what, ID3D12RootSignature* rootSignature, const std::vector<std::uint8_t>& vs,
+                                 const std::vector<std::uint8_t>& ps, const D3D12_INPUT_ELEMENT_DESC* layout, UINT layoutCount,
+                                 D3D12_CULL_MODE cull, bool depthTest, bool depthWrite, bool blend) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+            d.pRootSignature = rootSignature;
+            d.VS = {vs.data(), vs.size()};
+            d.PS = {ps.data(), ps.size()};
+            d.BlendState.RenderTarget[0].BlendEnable = blend ? TRUE : FALSE;
+            d.BlendState.RenderTarget[0].SrcBlend = blend ? D3D12_BLEND_SRC_ALPHA : D3D12_BLEND_ONE;
+            d.BlendState.RenderTarget[0].DestBlend = blend ? D3D12_BLEND_INV_SRC_ALPHA : D3D12_BLEND_ZERO;
+            d.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+            d.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+            d.BlendState.RenderTarget[0].DestBlendAlpha = blend ? D3D12_BLEND_INV_SRC_ALPHA : D3D12_BLEND_ZERO;
+            d.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            d.SampleMask = UINT_MAX;
+            d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            d.RasterizerState.CullMode = cull;
+            d.RasterizerState.FrontCounterClockwise = TRUE;
+            d.RasterizerState.DepthClipEnable = TRUE;
+            d.DepthStencilState.DepthEnable = depthTest ? TRUE : FALSE;
+            d.DepthStencilState.DepthWriteMask = depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+            d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+            d.DepthStencilState.StencilEnable = FALSE;
+            d.InputLayout = {layout, layoutCount};
+            d.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            d.NumRenderTargets = 1;
+            d.RTVFormats[0] = kFormat;
+            d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            d.SampleDesc = {1, 0};
+            ComPtr<ID3D12PipelineState> out;
+            const HRESULT hr2 = device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out));
+            if (FAILED(hr2)) {
+                throw std::runtime_error(std::string("native dxr: creating the ") + what + " pipeline failed (" + hrText(hr2) + ")");
+            }
+            return out;
+        };
+        skyPipeline = makePso("sky", skyRootSignature.Get(), skyVs, skyPs, nullptr, 0, D3D12_CULL_MODE_NONE, false, false, false);
+        const D3D12_INPUT_ELEMENT_DESC terrainLayout[] = {
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+        terrainPipeline = makePso("terrain", terrainRootSignature.Get(), terrainVs, terrainPs, terrainLayout, 3, D3D12_CULL_MODE_NONE,
+                                  true, true, false);
+        const D3D12_INPUT_ELEMENT_DESC spriteLayout[] = {
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+        spritePipeline = makePso("sprite", spriteRootSignature.Get(), spriteVs, spritePs, spriteLayout, 3, D3D12_CULL_MODE_NONE, false, false, true);
+
+        diag::info(std::format("dxr: pipelines ready (pattern {}, {}; scene {}, {}; sky, terrain, ui from the game's shaders)", diag::utf8(vsPath.filename()),
                                diag::utf8(psPath.filename()), diag::utf8(sceneVsPath.filename()), diag::utf8(scenePsPath.filename())));
 
         info.drain("init");
@@ -565,12 +895,391 @@ struct NativeDxrRenderer::Impl {
         return true;
     }
 
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu(UINT slot) const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(slot) * srvDescriptorSize;
+        return h;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu(UINT slot) const {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = srvHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<UINT64>(slot) * srvDescriptorSize;
+        return h;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE samplerCpu(UINT slot) const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = samplerHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(slot) * samplerDescriptorSize;
+        return h;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE samplerGpu(UINT slot) const {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = samplerHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<UINT64>(slot) * samplerDescriptorSize;
+        return h;
+    }
+
+    ComPtr<ID3D12RootSignature> createRootSignature(const D3D12_ROOT_PARAMETER* params, UINT count, D3D12_ROOT_SIGNATURE_FLAGS flags,
+                                                    const char* what) {
+        D3D12_ROOT_SIGNATURE_DESC desc{};
+        desc.NumParameters = count;
+        desc.pParameters = params;
+        desc.Flags = flags;
+        ComPtr<ID3DBlob> blob, error;
+        HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error);
+        if (FAILED(hr)) {
+            const std::string why = error ? std::string(static_cast<const char*>(error->GetBufferPointer())) : hrText(hr);
+            throw std::runtime_error(std::string("native dxr: serializing the ") + what + " root signature failed: " + why);
+        }
+        ComPtr<ID3D12RootSignature> out;
+        hr = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&out));
+        if (FAILED(hr)) {
+            throw std::runtime_error(std::string("native dxr: creating the ") + what + " root signature failed (" + hrText(hr) + ")");
+        }
+        return out;
+    }
+
+    // A one-mip texture-2D (or array of `arraySize` slices) in COPY_DEST, ready for uploadTextures.
+    ComPtr<ID3D12Resource> makeTexture2D(UINT w, UINT h, DXGI_FORMAT format, UINT arraySize) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = w;
+        desc.Height = h;
+        desc.DepthOrArraySize = static_cast<UINT16>(arraySize);
+        desc.MipLevels = 1;
+        desc.Format = format;
+        desc.SampleDesc = {1, 0};
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ComPtr<ID3D12Resource> out;
+        const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                           IID_PPV_ARGS(&out));
+        if (FAILED(hr)) {
+            diag::error(std::format("dxr: making a {}x{} texture failed ({})", w, h, hrText(hr)));
+            return {};
+        }
+        return out;
+    }
+
+    // Uploads every job through one staging buffer and one command list (rows are copied into the
+    // copyable footprint), leaving every texture in PIXEL_SHADER_RESOURCE.
+    bool uploadTextures(std::vector<TextureJob>& jobs) {
+        if (jobs.empty()) {
+            return true;
+        }
+        if (!waitForGpu()) {
+            return false;
+        }
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(jobs.size());
+        UINT64 total = 0;
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            total = (total + 511) & ~static_cast<UINT64>(511);
+            const D3D12_RESOURCE_DESC desc = jobs[i].texture->GetDesc();
+            UINT64 bytes = 0;
+            device->GetCopyableFootprints(&desc, jobs[i].subresource, 1, total, &footprints[i], nullptr, nullptr, &bytes);
+            // Keep the running end from the footprint itself: rows of RowPitch bytes from its Offset.
+            total = footprints[i].Offset + static_cast<UINT64>(footprints[i].Footprint.RowPitch) * footprints[i].Footprint.Height;
+        }
+        D3D12_HEAP_PROPERTIES uploadHeap{};
+        uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC stagingDesc{};
+        stagingDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        stagingDesc.Width = total;
+        stagingDesc.Height = 1;
+        stagingDesc.DepthOrArraySize = 1;
+        stagingDesc.MipLevels = 1;
+        stagingDesc.Format = DXGI_FORMAT_UNKNOWN;
+        stagingDesc.SampleDesc = {1, 0};
+        stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> staging;
+        HRESULT hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &stagingDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                     nullptr, IID_PPV_ARGS(&staging));
+        if (FAILED(hr)) {
+            diag::error(std::format("dxr: making a {} byte texture staging buffer failed ({})", total, hrText(hr)));
+            return false;
+        }
+        std::uint8_t* mapped = nullptr;
+        hr = staging->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+        if (FAILED(hr)) {
+            diag::error(std::format("dxr: mapping the texture staging buffer failed ({})", hrText(hr)));
+            return false;
+        }
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            std::uint8_t* dst = mapped + footprints[i].Offset;
+            const UINT rowPitch = footprints[i].Footprint.RowPitch;
+            for (UINT y = 0; y < jobs[i].height; ++y) {
+                std::memcpy(dst + static_cast<std::size_t>(y) * rowPitch, jobs[i].src + static_cast<std::size_t>(y) * jobs[i].bytesPerRow,
+                            jobs[i].bytesPerRow);
+            }
+        }
+        staging->Unmap(0, nullptr);
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) {
+            return false;
+        }
+        ID3D12GraphicsCommandList* cmd = list.Get();
+        for (const TextureJob& job : jobs) {
+            if (job.before != D3D12_RESOURCE_STATE_COPY_DEST) {
+                transition(cmd, job.texture, job.before, D3D12_RESOURCE_STATE_COPY_DEST, job.subresource);
+            }
+        }
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = jobs[i].texture;
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = jobs[i].subresource;
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = staging.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            srcLoc.PlacedFootprint = footprints[i];
+            cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        }
+        for (const TextureJob& job : jobs) {
+            transition(cmd, job.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, job.subresource);
+        }
+        if (FAILED(list->Close())) {
+            diag::error("dxr: closing a texture upload command list failed");
+            return false;
+        }
+        ID3D12CommandList* lists[] = {cmd};
+        queue->ExecuteCommandLists(1, lists);
+        return waitForGpu() && checkRemoved("after a texture upload");
+    }
+
+    // Makes the sky cube from six faces (decoding DXT if needed) and (re)writes the sky SRV slot.
+    void setSkyCube(const std::vector<scene::Image>& faces) {
+        if (!waitForGpu()) {
+            return;
+        }
+        skyCube.Reset();
+        hasSky = false;
+        if (faces.size() != 6) {
+            return;
+        }
+        std::vector<scene::Image> storage;
+        storage.reserve(6);
+        std::array<const scene::Image*, 6> ptrs{};
+        for (std::size_t i = 0; i < 6; ++i) {
+            if (complete(faces[i])) {
+                ptrs[i] = &faces[i];
+                continue;
+            }
+            scene::Image decoded;
+            const scene::Image& plain = withPixels(faces[i], decoded);
+            if (!complete(plain)) {
+                return;
+            }
+            storage.push_back(std::move(decoded));
+            ptrs[i] = &storage.back();
+        }
+        const UINT w = ptrs[0]->width, h = ptrs[0]->height;
+        for (std::size_t i = 1; i < 6; ++i) {
+            if (ptrs[i]->width != w || ptrs[i]->height != h) {
+                return;
+            }
+        }
+        ComPtr<ID3D12Resource> cube = makeTexture2D(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 6);
+        if (!cube) {
+            return;
+        }
+        std::vector<TextureJob> jobs;
+        jobs.reserve(6);
+        for (UINT layer = 0; layer < 6; ++layer) {
+            jobs.push_back({cube.Get(), layer, ptrs[layer]->rgba.data(), w, h, w * 4});
+        }
+        if (!uploadTextures(jobs)) {
+            return;
+        }
+        skyCube = cube;
+        hasSky = true;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.TextureCube.MostDetailedMip = 0;
+        srv.TextureCube.MipLevels = 1;
+        device->CreateShaderResourceView(skyCube.Get(), &srv, srvCpu(kSrvSky));
+        diag::info(std::format("dxr: sky cube uploaded ({}x{}, 6 faces)", w, h));
+    }
+
+    // Uploads the UI's pictures by texture index (as SdlGpuRenderer::setSprites does: a new texture
+    // when the slot is empty or the picture changed size, the same texture written again otherwise).
+    void setSpriteImages(const std::vector<std::pair<int, const scene::Image*>>& images) {
+        if (images.empty() || !waitForGpu()) {
+            return;
+        }
+        struct Pending {
+            std::size_t slot;
+            ComPtr<ID3D12Resource> texture;
+        };
+        std::vector<TextureJob> jobs;
+        std::vector<Pending> pending;
+        for (const auto& [index, image] : images) {
+            if (index < 0 || image == nullptr || image->width == 0 || image->height == 0 ||
+                image->rgba.size() != static_cast<std::size_t>(image->width) * image->height * 4) {
+                continue;
+            }
+            const auto slot = static_cast<std::size_t>(index);
+            if (slot >= spriteTextures.size()) {
+                spriteTextures.resize(slot + 1);
+                spriteSizes.resize(slot + 1, {0, 0});
+            }
+            if (spriteTextures[slot] && spriteSizes[slot][0] == image->width && spriteSizes[slot][1] == image->height) {
+                jobs.push_back({spriteTextures[slot].Get(), 0, image->rgba.data(), image->width, image->height, image->width * 4,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE});
+                continue;
+            }
+            ComPtr<ID3D12Resource> fresh = makeTexture2D(image->width, image->height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+            if (!fresh) {
+                continue;
+            }
+            jobs.push_back({fresh.Get(), 0, image->rgba.data(), image->width, image->height, image->width * 4});
+            pending.push_back({slot, fresh});
+            spriteSizes[slot] = {image->width, image->height};
+        }
+        if (!uploadTextures(jobs)) {
+            return;
+        }
+        for (auto& p : pending) {
+            spriteTextures[p.slot] = std::move(p.texture);
+        }
+    }
+
+    // Room for `sprites` sprites' worth of quads in the mapped sprite vertex buffer.
+    bool ensureSpriteVertices(std::size_t sprites) {
+        const UINT64 needed = static_cast<UINT64>(sprites) * 6 * kSpriteFloats * sizeof(float);
+        if (spriteVertices && needed <= spriteVerticesCapacity) {
+            return true;
+        }
+        if (!waitForGpu()) {
+            return false;
+        }
+        spriteVertices.Reset();
+        spriteVerticesMapped = nullptr;
+        spriteVerticesCapacity = 0;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = needed;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc = {1, 0};
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                     IID_PPV_ARGS(&spriteVertices));
+        if (FAILED(hr)) {
+            diag::error(std::format("dxr: making the sprite vertex buffer ({} bytes) failed ({})", needed, hrText(hr)));
+            return false;
+        }
+        hr = spriteVertices->Map(0, nullptr, reinterpret_cast<void**>(&spriteVerticesMapped));
+        if (FAILED(hr)) {
+            diag::error(std::format("dxr: mapping the sprite vertex buffer failed ({})", hrText(hr)));
+            spriteVertices.Reset();
+            return false;
+        }
+        spriteVerticesCapacity = needed;
+        return true;
+    }
+
+    // Writes the descriptors that do not change per draw: white, the sky cube and the terrain's
+    // five textures. Run at init and again whenever the SRV heap is replaced (it grows).
+    void fillStaticSrvs(const NativeDxrRenderer* r) {
+        if (whiteTexture) {
+            device->CreateShaderResourceView(whiteTexture.Get(), nullptr, srvCpu(kSrvWhite));
+        }
+        if (hasSky && skyCube) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.TextureCube.MostDetailedMip = 0;
+            srv.TextureCube.MipLevels = 1;
+            device->CreateShaderResourceView(skyCube.Get(), &srv, srvCpu(kSrvSky));
+        }
+        const SceneState* s = r != nullptr ? r->scene_.get() : nullptr;
+        if (s == nullptr || !s->hasTerrain) {
+            return;
+        }
+        const auto arraySrv = [&](ID3D12Resource* res, DXGI_FORMAT format, UINT count, UINT slot) {
+            if (!res) {
+                return;
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            desc.Format = format;
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc.Texture2DArray.MostDetailedMip = 0;
+            desc.Texture2DArray.MipLevels = 1;
+            desc.Texture2DArray.FirstArraySlice = 0;
+            desc.Texture2DArray.ArraySize = count;
+            device->CreateShaderResourceView(res, &desc, srvCpu(slot));
+        };
+        arraySrv(s->terrainPaintsTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, s->terrainPaintCount, kSrvTerrain + 0);
+        arraySrv(s->terrainAlphasTex.Get(), DXGI_FORMAT_R8_UNORM, s->terrainPaints, kSrvTerrain + 1);
+        arraySrv(s->terrainCellsTex.Get(), DXGI_FORMAT_R8_UNORM, s->terrainPaints, kSrvTerrain + 2);
+        if (s->terrainLightTex) {
+            device->CreateShaderResourceView(s->terrainLightTex.Get(), nullptr, srvCpu(kSrvTerrain + 3));
+        }
+        if (s->terrainGradientTex) {
+            device->CreateShaderResourceView(s->terrainGradientTex.Get(), nullptr, srvCpu(kSrvTerrain + 4));
+        }
+    }
+
+    // Room for `needed` CBV/SRV/UAV descriptors; replaces the shader-visible heap (and rewrites the
+    // static descriptors) when a frame holds more draws than any before it.
+    bool ensureSrvCapacity(const NativeDxrRenderer& r, UINT needed) {
+        if (srvHeap && needed <= srvCapacity) {
+            return true;
+        }
+        if (!waitForGpu()) {
+            return false;
+        }
+        UINT capacity = kSrvInitialCapacity;
+        while (capacity < needed && capacity < (1u << 20)) {
+            capacity *= 2;
+        }
+        D3D12_DESCRIPTOR_HEAP_DESC desc{};
+        desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        desc.NumDescriptors = capacity;
+        desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ComPtr<ID3D12DescriptorHeap> heap;
+        const HRESULT hr = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
+        if (FAILED(hr)) {
+            diag::error(std::format("dxr: growing the texture descriptor heap to {} descriptors failed ({})", capacity, hrText(hr)));
+            return false;
+        }
+        srvHeap = heap;
+        srvCapacity = capacity;
+        srvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        fillStaticSrvs(&r);
+        return true;
+    }
+
+    // The GPU texture a plan's texture reference stands for: its scene image, or the white stand-in.
+    ID3D12Resource* textureFor(const TextureRef& ref, const NativeDxrRenderer& r) const {
+        if (ref.kind == TextureRef::Kind::Image && r.scene_ && ref.index >= 0 &&
+            static_cast<std::size_t>(ref.index) < r.scene_->images.size() && r.scene_->images[static_cast<std::size_t>(ref.index)]) {
+            return r.scene_->images[static_cast<std::size_t>(ref.index)].Get();
+        }
+        return whiteTexture.Get();
+    }
+
+    // Which of the static sampler pairs (base, light map) a draw's sampler kinds pick.
+    static UINT samplerPair(SamplerKind base) {
+        switch (base) {
+        case SamplerKind::Clamped: return kSamplerPairClamped;
+        case SamplerKind::Point: return kSamplerPairPoint;
+        default: return kSamplerPairRepeat;
+        }
+    }
+
     static void transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
-                           D3D12_RESOURCE_STATES after) {
+                           D3D12_RESOURCE_STATES after, UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition.pResource = resource;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.Subresource = subresource;
         barrier.Transition.StateBefore = before;
         barrier.Transition.StateAfter = after;
         cmd->ResourceBarrier(1, &barrier);
@@ -636,8 +1345,9 @@ struct NativeDxrRenderer::Impl {
         return out;
     }
 
-    // All the scene's meshes packed into one vertex/index set (as the SDL renderer packs them);
-    // the CPU bytes wait in the state until the buffers are made.
+    // All the scene's meshes packed into one vertex/index set, its images decoded to RGBA8 (DXT
+    // decoded through withPixels), and its painted terrain gathered; the CPU bytes wait in the
+    // state until the buffers and textures are made.
     static std::shared_ptr<SceneState> packScene(const scene::Scene& scene) {
         auto state = std::make_shared<SceneState>();
         MeshData data;
@@ -656,41 +1366,260 @@ struct NativeDxrRenderer::Impl {
         }
         state->vertices = std::move(data.vertices);
         state->indices = std::move(data.indices);
+        if (scene.skybox.size() == 6) {
+            state->skyFaces = scene.skybox;
+        }
+
+        // Images: everything the SDL renderer would upload (complete RGBA images and DXT ones,
+        // decoded to RGBA8 here). A broken image stays out (hasImage false -> white stand-in).
+        state->imageData.resize(scene.images.size());
+        for (std::size_t i = 0; i < scene.images.size(); ++i) {
+            const scene::Image& image = scene.images[i];
+            if (!uploadable(image)) {
+                continue;
+            }
+            scene::Image decoded;
+            const scene::Image& plain = withPixels(image, decoded);
+            if (!complete(plain)) {
+                continue;
+            }
+            state->imageData[i] = {plain.width, plain.height, plain.rgba};
+        }
+
+        // The painted terrain (the lot's or the neighborhood's ground).
+        if (scene.terrain && scene.terrain->columns > 1 && scene.terrain->rows > 1) {
+            const scene::PaintedTerrain& t = *scene.terrain;
+            const IndexedMesh grid = terrainGrid(t);
+            if (!grid.indices.empty()) {
+                state->hasTerrain = true;
+                state->terrainVertices = grid.vertices;
+                state->terrainIndices = grid.indices;
+                state->terrainPaints = static_cast<std::uint32_t>(t.paints());
+                state->terrainAlphaSize = t.alphaSize;
+                state->terrainCellsX = t.cellsX;
+                state->terrainCellsY = t.cellsY;
+                state->terrainAlphas = t.alphas;
+                state->terrainCells = t.cellTextures;
+                state->terrainPaintCount = static_cast<std::uint32_t>(t.textures.size());
+                state->terrainPaintData.resize(t.textures.size());
+                for (std::size_t i = 0; i < t.textures.size(); ++i) {
+                    scene::Image decoded;
+                    const scene::Image& plain = withPixels(t.textures[i], decoded);
+                    if (complete(plain)) {
+                        state->terrainPaintData[i] = {plain.width, plain.height, plain.rgba};
+                    }
+                }
+                const auto copyImage = [](const scene::Image& image, ImageBytes& out) {
+                    if (complete(image)) {
+                        out = {image.width, image.height, image.rgba};
+                    }
+                };
+                copyImage(t.lightMap, state->terrainLight);
+                copyImage(t.underwaterGradient, state->terrainGradient);
+                TerrainUniforms& u = state->terrainUniforms;
+                u.alphaSize = static_cast<float>(t.alphaSize);
+                u.textureRepeat = t.textureRepeat;
+                u.cellTiles = static_cast<float>(t.cellTiles);
+                u.layers = static_cast<float>(t.paints());
+                u.cellsX = static_cast<float>(t.cellsX);
+                u.cellsY = static_cast<float>(t.cellsY);
+                u.lightMapScale = t.lightMap.width ? t.lightMapScale : 1.0f;
+                u.litFrom = t.litFrom;
+                u.gradientDepth = t.gradientDepth;
+                u.reflected = 0.0f;
+                u.slice = 0.0f;
+                u.passAlpha = 0.0f;
+                u.seaHaze = t.poolStyleSea ? 1.0f : t.seaHazesGround ? 2.0f : 0.0f;
+                u.seaLevel = t.waterLevel;
+                u.seaLight = std::isfinite(t.seaLight) ? t.seaLight : 1.0f;
+                u.breakTiling = 0.0f;
+                u.snowLight[0] = t.snowLight[0];
+                u.snowLight[1] = t.snowLight[1];
+                u.snowLight[2] = t.snowLight[2];
+                u.snowLight[3] = 0.0f;
+            }
+        }
         return state;
     }
 
-    // Makes the native vertex and index buffers for a packed scene (once).
+    // Makes the native buffers and textures for a packed scene (once).
     void ensureSceneUploaded(std::shared_ptr<SceneState>& state) {
         if (!state || state->uploaded) {
             return;
         }
-        if (state->indices.empty() || state->vertices.empty()) {
-            state->uploaded = true;
-            return;
+        std::size_t vertexBytes = 0, indexBytes = 0;
+        if (!state->indices.empty() && !state->vertices.empty()) {
+            vertexBytes = state->vertices.size() * sizeof(float);
+            indexBytes = state->indices.size() * sizeof(std::uint32_t);
+            ComPtr<ID3D12Resource> vb = uploadBuffer(state->vertices.data(), vertexBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                      "scene vertex buffer");
+            if (!vb) {
+                return;
+            }
+            ComPtr<ID3D12Resource> ib = uploadBuffer(state->indices.data(), indexBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "scene index buffer");
+            if (!ib) {
+                return;
+            }
+            state->vertexBuffer = vb;
+            state->indexBuffer = ib;
+            state->vertexView = {vb->GetGPUVirtualAddress(), static_cast<UINT>(vertexBytes), 17 * sizeof(float)};
+            state->indexView = {ib->GetGPUVirtualAddress(), static_cast<UINT>(indexBytes), DXGI_FORMAT_R32_UINT};
+            state->vertices.clear();
+            state->vertices.shrink_to_fit();
+            state->indices.clear();
+            state->indices.shrink_to_fit();
         }
-        const std::size_t vertexBytes = state->vertices.size() * sizeof(float);
-        const std::size_t indexBytes = state->indices.size() * sizeof(std::uint32_t);
-        ComPtr<ID3D12Resource> vb = uploadBuffer(state->vertices.data(), vertexBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                  "scene vertex buffer");
-        if (!vb) {
-            return;
+
+        // Images: one RGBA8 texture each, uploaded in one batch of jobs.
+        state->images.resize(state->imageData.size());
+        state->imagesUploaded = 0;
+        {
+            std::vector<TextureJob> jobs;
+            for (std::size_t i = 0; i < state->imageData.size(); ++i) {
+                const ImageBytes& bytes = state->imageData[i];
+                if (bytes.width == 0 || bytes.height == 0 || bytes.rgba.empty()) {
+                    continue;
+                }
+                ComPtr<ID3D12Resource> tex = makeTexture2D(bytes.width, bytes.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+                if (!tex) {
+                    continue;
+                }
+                jobs.push_back({tex.Get(), 0, bytes.rgba.data(), bytes.width, bytes.height, bytes.width * 4});
+                state->images[i] = std::move(tex);
+                ++state->imagesUploaded;
+            }
+            if (!uploadTextures(jobs)) {
+                return;
+            }
+            state->imageData.clear();
+            state->imageData.shrink_to_fit();
         }
-        ComPtr<ID3D12Resource> ib = uploadBuffer(state->indices.data(), indexBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "scene index buffer");
-        if (!ib) {
-            return;
+
+        // Terrain: its grid, paint arrays, light map and gradient.
+        if (state->hasTerrain) {
+            const std::size_t tvBytes = state->terrainVertices.size() * sizeof(float);
+            const std::size_t tiBytes = state->terrainIndices.size() * sizeof(std::uint32_t);
+            ComPtr<ID3D12Resource> tv = uploadBuffer(state->terrainVertices.data(), tvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                     "terrain vertex buffer");
+            ComPtr<ID3D12Resource> ti = uploadBuffer(state->terrainIndices.data(), tiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                                                     "terrain index buffer");
+            if (!tv || !ti) {
+                return;
+            }
+            state->terrainVertexBuffer = tv;
+            state->terrainIndexBuffer = ti;
+            state->terrainVertexView = {tv->GetGPUVirtualAddress(), static_cast<UINT>(tvBytes), kTerrainFloats * sizeof(float)};
+            state->terrainIndexView = {ti->GetGPUVirtualAddress(), static_cast<UINT>(tiBytes), DXGI_FORMAT_R32_UINT};
+            state->terrainIndexCount = static_cast<unsigned>(state->terrainIndices.size());
+            state->terrainVertices.clear();
+            state->terrainVertices.shrink_to_fit();
+            state->terrainIndices.clear();
+            state->terrainIndices.shrink_to_fit();
+
+            const UINT layers = state->terrainPaints;
+            const UINT alphaSize = state->terrainAlphaSize;
+            const UINT cellsX = state->terrainCellsX, cellsY = state->terrainCellsY;
+            const UINT paintCount = static_cast<UINT>(state->terrainPaintData.size());
+            std::vector<TextureJob> jobs;
+            UINT paintW = 0, paintH = 0;
+            for (const ImageBytes& p : state->terrainPaintData) {
+                if (p.width > 0 && p.height > 0) {
+                    paintW = p.width;
+                    paintH = p.height;
+                    break;
+                }
+            }
+            if (paintCount > 0 && paintW > 0) {
+                state->terrainPaintsTex = makeTexture2D(paintW, paintH, DXGI_FORMAT_R8G8B8A8_UNORM, paintCount);
+                if (state->terrainPaintsTex) {
+                    for (UINT layer = 0; layer < paintCount; ++layer) {
+                        const ImageBytes& p = state->terrainPaintData[layer];
+                        if (p.width == paintW && p.height == paintH) {
+                            jobs.push_back({state->terrainPaintsTex.Get(), layer, p.rgba.data(), paintW, paintH, paintW * 4});
+                        }
+                    }
+                }
+            }
+            if (layers > 0 && alphaSize > 0) {
+                state->terrainAlphasTex = makeTexture2D(alphaSize, alphaSize, DXGI_FORMAT_R8_UNORM, layers);
+                if (state->terrainAlphasTex) {
+                    const std::size_t per = static_cast<std::size_t>(alphaSize) * alphaSize;
+                    for (UINT layer = 0; layer < layers && (layer + 1) * per <= state->terrainAlphas.size(); ++layer) {
+                        jobs.push_back({state->terrainAlphasTex.Get(), layer, state->terrainAlphas.data() + layer * per, alphaSize, alphaSize, alphaSize});
+                    }
+                }
+            }
+            if (layers > 0 && cellsX > 0 && cellsY > 0) {
+                state->terrainCellsTex = makeTexture2D(cellsX, cellsY, DXGI_FORMAT_R8_UNORM, layers);
+                if (state->terrainCellsTex) {
+                    const std::size_t per = static_cast<std::size_t>(cellsX) * cellsY;
+                    for (UINT layer = 0; layer < layers && (layer + 1) * per <= state->terrainCells.size(); ++layer) {
+                        jobs.push_back({state->terrainCellsTex.Get(), layer, state->terrainCells.data() + layer * per, cellsX, cellsY, cellsX});
+                    }
+                }
+            }
+            const std::uint8_t whitePixel[4] = {255, 255, 255, 255};
+            const auto makePlain = [&](const ImageBytes& bytes, ComPtr<ID3D12Resource>& out) {
+                if (bytes.width > 0 && bytes.height > 0 && !bytes.rgba.empty()) {
+                    out = makeTexture2D(bytes.width, bytes.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+                    if (out) {
+                        jobs.push_back({out.Get(), 0, bytes.rgba.data(), bytes.width, bytes.height, bytes.width * 4});
+                        return;
+                    }
+                }
+                // No image: a 1x1 white texture (the light map and gradient then change nothing).
+                out = makeTexture2D(1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+                if (out) {
+                    jobs.push_back({out.Get(), 0, whitePixel, 1, 1, 4});
+                }
+            };
+            makePlain(state->terrainLight, state->terrainLightTex);
+            makePlain(state->terrainGradient, state->terrainGradientTex);
+            if (!uploadTextures(jobs)) {
+                return;
+            }
+            const auto arraySrv = [&](ID3D12Resource* res, DXGI_FORMAT format, UINT count, UINT slot) {
+                if (!res) {
+                    return;
+                }
+                D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+                s.Format = format;
+                s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                s.Texture2DArray.MostDetailedMip = 0;
+                s.Texture2DArray.MipLevels = 1;
+                s.Texture2DArray.FirstArraySlice = 0;
+                s.Texture2DArray.ArraySize = count;
+                device->CreateShaderResourceView(res, &s, srvCpu(slot));
+            };
+            arraySrv(state->terrainPaintsTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, paintCount, kSrvTerrain + 0);
+            arraySrv(state->terrainAlphasTex.Get(), DXGI_FORMAT_R8_UNORM, layers, kSrvTerrain + 1);
+            arraySrv(state->terrainCellsTex.Get(), DXGI_FORMAT_R8_UNORM, layers, kSrvTerrain + 2);
+            if (state->terrainLightTex) {
+                device->CreateShaderResourceView(state->terrainLightTex.Get(), nullptr, srvCpu(kSrvTerrain + 3));
+            }
+            if (state->terrainGradientTex) {
+                device->CreateShaderResourceView(state->terrainGradientTex.Get(), nullptr, srvCpu(kSrvTerrain + 4));
+            }
+            state->terrainPaintData.clear();
+            state->terrainPaintData.shrink_to_fit();
+            state->terrainAlphas.clear();
+            state->terrainAlphas.shrink_to_fit();
+            state->terrainCells.clear();
+            state->terrainCells.shrink_to_fit();
+            state->terrainLight = {};
+            state->terrainGradient = {};
         }
-        state->vertexBuffer = vb;
-        state->indexBuffer = ib;
-        state->vertexView = {vb->GetGPUVirtualAddress(), static_cast<UINT>(vertexBytes), 17 * sizeof(float)};
-        state->indexView = {ib->GetGPUVirtualAddress(), static_cast<UINT>(indexBytes), DXGI_FORMAT_R32_UINT};
-        state->vertices.clear();
-        state->vertices.shrink_to_fit();
-        state->indices.clear();
-        state->indices.shrink_to_fit();
+        // The scene's own skybox (none when the scene has none), as the SDL renderer's upload sets it.
+        // The daylight refresh can replace it later through setSkybox.
+        setSkyCube(state->skyFaces);
+        state->skyFaces.clear();
+        state->skyFaces.shrink_to_fit();
+
         state->uploaded = true;
-        diag::info(std::format("dxr: scene geometry uploaded: {} meshes, {} primitives, {:.2f} MB vertices + {:.2f} MB indices",
+        diag::info(std::format("dxr: scene uploaded: {} meshes ({} primitives, {:.2f} MB vertices + {:.2f} MB indices), {} images, terrain {}",
                                state->meshes.size(), state->primitives, static_cast<double>(vertexBytes) / 1.0e6,
-                               static_cast<double>(indexBytes) / 1.0e6));
+                               static_cast<double>(indexBytes) / 1.0e6, state->imagesUploaded, state->hasTerrain ? "yes" : "no"));
     }
 
     // Room for `draws` draws' constants in the mapped upload buffer.
@@ -772,8 +1701,9 @@ struct NativeDxrRenderer::Impl {
         return true;
     }
 
-    // Records one complete frame into `cmd`: the clear, then the scene's opaque and layered lists
-    // from FramePlan (or the diagnostic pattern when no scene is uploaded or nothing is in view).
+    // Records one complete frame into `cmd`: the clear, the sky, the frame plan's opaque list, the
+    // terrain, the layered list, then the UI sprites (or the diagnostic pattern when there is
+    // neither a scene to draw nor a sprite to show).
     void recordFrame(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
                      D3D12_CPU_DESCRIPTOR_HANDLE dsv, UINT w, UINT h, const Camera& camera) {
         const float clear[4] = {r.clear_[0], r.clear_[1], r.clear_[2], 1.0f};
@@ -783,7 +1713,12 @@ struct NativeDxrRenderer::Impl {
         D3D12_RECT scissor{0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
         cmd->RSSetViewports(1, &viewport);
         cmd->RSSetScissorRects(1, &scissor);
-        const auto pattern = [&] {
+
+        const bool hasScene = scenePipelines[0][0] && r.scene_ && !r.scene_->meshes.empty() && r.scene_->indexBuffer != nullptr;
+        const bool drawScene3D = hasScene && r.drawScene_ && !r.instancesOnly_;
+        const bool haveSprites = !r.sprites_.empty();
+        if (!drawScene3D && !haveSprites) {
+            // Nothing to draw: the diagnostic pattern keeps a visible, verifiable image.
             cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
             cmd->SetGraphicsRootSignature(rootSignature.Get());
             cmd->SetPipelineState(pipeline.Get());
@@ -791,68 +1726,187 @@ struct NativeDxrRenderer::Impl {
             cmd->SetGraphicsRoot32BitConstants(0, 2, targetSize, 0);
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             cmd->DrawInstanced(3, 1, 0, 0);
-        };
-        if (!scenePipeline || !r.scene_ || r.scene_->meshes.empty() || r.scene_->indexBuffer == nullptr) {
-            pattern();
-            return;
-        }
-        const FrameView view = FrameView::make(camera, w, h);
-        FramePlan::refreshInstanceBlocks(r, r);
-        FramePlan::refreshSkinBoxes(r, r.scene_->meshes);
-        thread_local std::vector<Draw> opaque, layers, blended;
-        opaque.clear();
-        layers.clear();
-        blended.clear();
-        FramePlan::collectDraws(r, r, view, opaque, layers, blended);
-        const std::size_t total = opaque.size() + layers.size();
-        if (total == 0) {
-            pattern();
-            return;
-        }
-        if (!ensureDrawConstants(total)) {
-            pattern();
             return;
         }
         cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
-        cmd->SetGraphicsRootSignature(sceneRootSignature.Get());
-        cmd->SetPipelineState(scenePipeline.Get());
-        cmd->IASetVertexBuffers(0, 1, &r.scene_->vertexView);
-        cmd->IASetIndexBuffer(&r.scene_->indexView);
-        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D12DescriptorHeap* heaps[] = {srvHeap.Get(), samplerHeap.Get()};
+        cmd->SetDescriptorHeaps(2, heaps);
+
+        std::size_t draws = 0, skippedBlended = 0;
         std::uint64_t triangles = 0;
-        std::size_t index = 0;
-        const auto drawOne = [&](const Draw& d) {
-            const DrawUniforms u = FramePlan::uniformsFor(r, r, view, d, 0);
-            SceneConstants c{};
-            std::memcpy(c.viewProjection, u.vertex.frame.viewProjection, sizeof c.viewProjection);
-            std::memcpy(c.model, u.vertex.frame.model, sizeof c.model);
-            std::memcpy(c.color, u.fragment.color, sizeof c.color);
-            std::memcpy(c.ambient, u.vertex.frame.ambient, sizeof c.ambient);
-            std::memcpy(c.sunDirection, u.fragment.sunDirection, sizeof c.sunDirection);
-            std::memcpy(c.lightDirections, u.vertex.frame.lightDirections, sizeof c.lightDirections);
-            std::memcpy(c.lightColors, u.vertex.frame.lightColors, sizeof c.lightColors);
-            std::memcpy(c.eye, u.vertex.frame.eye, sizeof c.eye);
-            c.flags[0] = u.fragment.unlit;
-            c.flags[1] = d.primitive->vertexColors ? 1.0f : 0.0f;
-            const UINT64 offset = static_cast<UINT64>(index) * kDrawConstantStride;
-            std::memcpy(drawConstantsMapped + offset, &c, sizeof c);
-            cmd->SetGraphicsRootConstantBufferView(0, drawConstants->GetGPUVirtualAddress() + offset);
-            const unsigned count = d.count();
-            cmd->DrawIndexedInstanced(count, 1, d.firstIndex(), d.primitive->firstVertex, 0);
-            triangles += count / 3;
-            ++index;
-        };
-        for (const Draw& d : opaque) {
-            drawOne(d);
+        bool drewSky = false, drewTerrain = false;
+        if (drawScene3D) {
+            const FrameView view = FrameView::make(camera, w, h);
+            if (hasSky && camera.orthographic[1] <= camera.orthographic[0]) {
+                cmd->SetGraphicsRootSignature(skyRootSignature.Get());
+                cmd->SetPipelineState(skyPipeline.Get());
+                const auto sky = skyCamera(view, 1.0f);
+                cmd->SetGraphicsRoot32BitConstants(0, 12, sky.data(), 0);
+                cmd->SetGraphicsRootDescriptorTable(1, srvGpu(kSrvSky));
+                cmd->SetGraphicsRootDescriptorTable(2, samplerGpu(0));
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                cmd->DrawInstanced(3, 1, 0, 0);
+                drewSky = true;
+            }
+            FramePlan::refreshInstanceBlocks(r, r);
+            FramePlan::refreshSkinBoxes(r, r.scene_->meshes);
+            thread_local std::vector<Draw> opaque, layers, blended;
+            opaque.clear();
+            layers.clear();
+            blended.clear();
+            FramePlan::collectDraws(r, r, view, opaque, layers, blended);
+            skippedBlended = blended.size();
+            const std::size_t total = opaque.size() + layers.size();
+            const bool constantsOk = total == 0 || ensureDrawConstants(total);
+            const UINT spriteRuns = haveSprites ? static_cast<UINT>(r.sprites_.size()) : 0;
+            const UINT dynamicNeeded = kSrvDynamicBase + static_cast<UINT>(kSrvPerDraw * total) + spriteRuns + 2;
+            const bool srvOk = ensureSrvCapacity(r, dynamicNeeded);
+            std::size_t index = 0;
+            const auto drawList = [&](const std::vector<Draw>& list, int blend) {
+                if (list.empty()) {
+                    return;
+                }
+                cmd->SetGraphicsRootSignature(sceneRootSignature.Get());
+                cmd->IASetVertexBuffers(0, 1, &r.scene_->vertexView);
+                cmd->IASetIndexBuffer(&r.scene_->indexView);
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                for (const Draw& d : list) {
+                    // Pond, pool and sea surfaces use their own shaders in the SDL renderer (water,
+                    // reflections, ripples); they are skipped here until that pass is ported.
+                    if (d.material && (d.material->pondWater || d.material->poolSurface || d.material->skirtSea)) {
+                        continue;
+                    }
+                    cmd->SetPipelineState(scenePipelines[d.material && d.material->doubleSided ? 1 : 0][blend].Get());
+                    const DrawUniforms u = FramePlan::uniformsFor(r, r, view, d, 0);
+                    DxrMaterial mat{};
+                    std::memcpy(mat.color, u.fragment.color, sizeof mat.color);
+                    std::memcpy(mat.sunDirection, u.fragment.sunDirection, sizeof mat.sunDirection);
+                    std::memcpy(mat.lightMap, u.fragment.lightMap, sizeof mat.lightMap);
+                    std::memcpy(mat.uvTile, u.fragment.uvTile, sizeof mat.uvTile);
+                    std::memcpy(mat.emissive, u.fragment.emissive, sizeof mat.emissive);
+                    mat.extra[0] = u.fragment.cameraUp[3];
+                    mat.extra[1] = u.fragment.cameraForward[3];
+                    mat.extra[2] = u.fragment.hasTexture;
+                    mat.extra[3] = u.fragment.alphaCutoff;
+                    for (int k = 0; k < 3; ++k) {
+                        std::memcpy(mat.pixelLightColors[k], u.fragment.pixelLightColors[k], sizeof mat.pixelLightColors[k]);
+                    }
+                    mat.extra2[0] = u.fragment.unlit;
+                    mat.extra2[1] = u.fragment.alphaReplicate;
+                    mat.extra2[2] = u.fragment.pixelLightCount;
+                    mat.extra2[3] = u.fragment.normalMapped;
+                    const UINT64 offset = static_cast<UINT64>(index) * kDrawConstantStride;
+                    std::memcpy(drawConstantsMapped + offset, &u.vertex.frame, sizeof(VertexUniforms));
+                    std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
+                    const UINT64 base = drawConstants->GetGPUVirtualAddress() + offset;
+                    cmd->SetGraphicsRootConstantBufferView(0, base);
+                    cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
+                    // This draw's own three descriptors: base, light map and normal map (unique
+                    // slots, since the GPU executes the list after all of it is recorded).
+                    const UINT slot = kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw;
+                    device->CreateShaderResourceView(textureFor(u.samplers[0].texture, r), nullptr, srvCpu(slot));
+                    device->CreateShaderResourceView(textureFor(u.samplers[1].texture, r), nullptr, srvCpu(slot + 1));
+                    device->CreateShaderResourceView(textureFor(u.samplers[2].texture, r), nullptr, srvCpu(slot + 2));
+                    cmd->SetGraphicsRootDescriptorTable(2, srvGpu(slot));
+                    cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(samplerPair(u.samplers[0].sampler)));
+                    const unsigned count = d.count();
+                    cmd->DrawIndexedInstanced(count, 1, d.firstIndex(), d.primitive->firstVertex, 0);
+                    triangles += count / 3;
+                    ++index;
+                }
+            };
+            if (constantsOk && srvOk) {
+                drawList(opaque, 0);
+                draws = index;
+                if (r.scene_->hasTerrain && r.scene_->terrainIndexCount > 0 && r.scene_->terrainIndexBuffer != nullptr) {
+                    TerrainUniforms tu = r.scene_->terrainUniforms;
+                    if (r.terrainTiles_ > 0) {
+                        tu.textureRepeat = r.terrainTiles_;
+                        tu.breakTiling = 1.0f;
+                    }
+                    tu.reflected = 0.0f;
+                    cmd->SetGraphicsRootSignature(terrainRootSignature.Get());
+                    cmd->SetPipelineState(terrainPipeline.Get());
+                    cmd->SetGraphicsRoot32BitConstants(0, 16, view.viewProjection.m.data(), 0);
+                    cmd->SetGraphicsRoot32BitConstants(1, 20, &tu, 0);
+                    cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvTerrain));
+                    cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(kSamplerTerrain));
+                    cmd->IASetVertexBuffers(0, 1, &r.scene_->terrainVertexView);
+                    cmd->IASetIndexBuffer(&r.scene_->terrainIndexView);
+                    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    cmd->DrawIndexedInstanced(r.scene_->terrainIndexCount, 1, 0, 0, 0);
+                    drewTerrain = true;
+                }
+                drawList(layers, 1);
+                draws = index;
+            }
         }
-        for (const Draw& d : layers) {
-            drawOne(d);
+        if (haveSprites) {
+            const std::size_t n = r.sprites_.size();
+            if (spritePipeline && ensureSpriteVertices(n)) {
+                float* out = reinterpret_cast<float*>(spriteVerticesMapped);
+                const auto put = [&out](const Sprite& s) {
+                    const float corners[6][4] = {{s.x0, s.y0, s.u0, s.v0}, {s.x1, s.y0, s.u1, s.v0}, {s.x1, s.y1, s.u1, s.v1},
+                                                 {s.x0, s.y0, s.u0, s.v0}, {s.x1, s.y1, s.u1, s.v1}, {s.x0, s.y1, s.u0, s.v1}};
+                    for (const auto& c : corners) {
+                        const float vertex[kSpriteFloats] = {c[0], c[1], c[2], c[3], s.color[0], s.color[1], s.color[2], s.color[3]};
+                        std::memcpy(out, vertex, sizeof(vertex));
+                        out += kSpriteFloats;
+                    }
+                };
+                for (const Sprite& s : r.sprites_) {
+                    put(s);
+                }
+                cmd->SetGraphicsRootSignature(spriteRootSignature.Get());
+                cmd->SetPipelineState(spritePipeline.Get());
+                const float screen[4] = {static_cast<float>(w), static_cast<float>(h), 0.0f, 0.0f};
+                cmd->SetGraphicsRoot32BitConstants(0, 4, screen, 0);
+                D3D12_VERTEX_BUFFER_VIEW vb{spriteVertices->GetGPUVirtualAddress(), static_cast<UINT>(n * 6 * kSpriteFloats * sizeof(float)),
+                                            kSpriteFloats * sizeof(float)};
+                cmd->IASetVertexBuffers(0, 1, &vb);
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(kSamplerSprite));
+                UINT nextSlot = kSrvDynamicBase + static_cast<UINT>(kSrvPerDraw * draws) + 2;
+                for (std::size_t i = 0; i < n;) {
+                    const int t = r.sprites_[i].texture;
+                    std::size_t j = i;
+                    while (j < n && r.sprites_[j].texture == t && r.sprites_[j].moving == r.sprites_[i].moving) {
+                        ++j;
+                    }
+                    if (t == kInsetTexture) {
+                        i = j;  // no inset picture yet (drawInset is not implemented)
+                        continue;
+                    }
+                    ID3D12Resource* tex = whiteTexture.Get();
+                    std::array<unsigned, 2> size{1, 1};
+                    if (t >= 0 && static_cast<std::size_t>(t) < spriteTextures.size() && spriteTextures[static_cast<std::size_t>(t)]) {
+                        tex = spriteTextures[static_cast<std::size_t>(t)].Get();
+                        size = spriteSizes[static_cast<std::size_t>(t)];
+                    }
+                    const UINT slot = nextSlot++;
+                    if (!ensureSrvCapacity(r, slot + 1)) {
+                        break;
+                    }
+                    device->CreateShaderResourceView(tex, nullptr, srvCpu(slot));
+                    cmd->SetGraphicsRootDescriptorTable(2, srvGpu(slot));
+                    const float picture[4] = {static_cast<float>(size[0]), static_cast<float>(size[1]), r.spriteScale_,
+                                              r.sprites_[i].moving ? 1.0f : 0.0f};
+                    cmd->SetGraphicsRoot32BitConstants(1, 4, picture, 0);
+                    cmd->DrawInstanced(static_cast<UINT>((j - i) * 6), 1, static_cast<UINT>(i * 6), 0);
+                    i = j;
+                }
+            }
         }
-        if (lastFrameDraws != index || lastFrameTriangles != triangles) {
-            lastFrameDraws = index;
+        if (lastFrameDraws != draws || lastFrameTriangles != triangles || lastSpriteCount != r.sprites_.size() ||
+            lastHadSky != drewSky || lastHadTerrain != drewTerrain) {
+            lastFrameDraws = draws;
             lastFrameTriangles = static_cast<std::size_t>(triangles);
-            diag::info(std::format("dxr: native raster frame {}x{}: {} draws ({} opaque, {} layered, {} blended skipped), {} triangles",
-                                   w, h, index, opaque.size(), layers.size(), blended.size(), triangles));
+            lastSpriteCount = r.sprites_.size();
+            lastHadSky = drewSky;
+            lastHadTerrain = drewTerrain;
+            diag::info(std::format("dxr: native frame {}x{}: {} scene draws ({} blended skipped), {} triangles, {} sprites, sky {}, terrain {}",
+                                   w, h, draws, skippedBlended, triangles, r.sprites_.size(), drewSky ? "yes" : "no",
+                                   drewTerrain ? "yes" : "no"));
         }
     }
 
@@ -1124,8 +2178,27 @@ struct NativeDxrRenderer::Impl {
         drawConstants.Reset();
         drawConstantsMapped = nullptr;
         drawConstantsCapacity = 0;
+        spriteVertices.Reset();
+        spriteVerticesMapped = nullptr;
+        spriteVerticesCapacity = 0;
+        spriteTextures.clear();
+        spriteSizes.clear();
+        skyCube.Reset();
+        whiteTexture.Reset();
+        skyPipeline.Reset();
+        terrainPipeline.Reset();
+        spritePipeline.Reset();
+        skyRootSignature.Reset();
+        terrainRootSignature.Reset();
+        spriteRootSignature.Reset();
+        srvHeap.Reset();
+        samplerHeap.Reset();
         windowDepth.Reset();
-        scenePipeline.Reset();
+        for (auto& row : scenePipelines) {
+            for (auto& pso : row) {
+                pso.Reset();
+            }
+        }
         sceneRootSignature.Reset();
         pipeline.Reset();
         rootSignature.Reset();
@@ -1179,9 +2252,10 @@ void NativeDxrRenderer::noteFrame(bool worked) {
 }
 
 Capabilities NativeDxrRenderer::capabilities() const {
-    // Honest for the backend as it stands (M5.6): the opaque/layered scene geometry is drawn by the
-    // native raster pass, but textures, lighting maps, skinning, shadows, sprites/UI and the effect
-    // passes are still missing, so every optional feature stays off. The SDL GPU renderer stays the default.
+    // Honest for the backend as it stands (M5.7): the opaque and layered passes draw textured,
+    // light-mapped surfaces, the sky, the painted terrain and the UI sprites, but skinning, normal
+    // maps, environment cubes, shadows, reflections, kept frames and block textures are missing, so
+    // every optional feature stays off. The SDL GPU renderer stays the default.
     Capabilities c;
     c.bumpMapping = false;
     c.floorWallNormalMapping = false;
@@ -1200,15 +2274,17 @@ Capabilities NativeDxrRenderer::capabilities() const {
     return c;
 }
 
-// The ResourceQuery the frame plan asks: only the packed mesh list is real so far. No image, cube
-// or skinned mesh is uploaded, so the plan falls back to the white texture and skips skinned parts.
+// The ResourceQuery the frame plan asks: the packed mesh list and the scene's uploaded images are
+// real; no environment cube or skinned mesh is uploaded, so the plan uses the white cube and skips
+// skinned parts.
 const std::vector<GpuMesh>& NativeDxrRenderer::meshes() const {
     static const std::vector<GpuMesh> empty;
     return scene_ ? scene_->meshes : empty;
 }
 
-bool NativeDxrRenderer::hasImage(int) const {
-    return false;
+bool NativeDxrRenderer::hasImage(int index) const {
+    return scene_ && index >= 0 && static_cast<std::size_t>(index) < scene_->images.size() &&
+           scene_->images[static_cast<std::size_t>(index)] != nullptr;
 }
 
 bool NativeDxrRenderer::hasEnvCube(int) const {
@@ -1257,7 +2333,11 @@ bool NativeDxrRenderer::uploaded() {
     return true;
 }
 
-void NativeDxrRenderer::setSprites(const std::vector<std::pair<int, const scene::Image*>>&) {}
+void NativeDxrRenderer::setSprites(const std::vector<std::pair<int, const scene::Image*>>& images) {
+    if (impl_) {
+        impl_->setSpriteImages(images);
+    }
+}
 
 bool NativeDxrRenderer::draw(const Camera& camera) {
     if (!impl_ || deviceLost_ || impl_->lost) {
@@ -1347,9 +2427,21 @@ void NativeDxrRenderer::setImages(const scene::Scene&, const std::vector<int>&, 
 void NativeDxrRenderer::setImagePixels(int, const scene::Image&) {}
 void NativeDxrRenderer::setLightMapFade(float) {}
 void NativeDxrRenderer::setLightMapFadeFrom(const std::map<int, scene::Image>&) {}
-void NativeDxrRenderer::setSkybox(const std::vector<scene::Image>&) {}
+
+void NativeDxrRenderer::setSkybox(const std::vector<scene::Image>& faces) {
+    if (impl_) {
+        impl_->setSkyCube(faces);
+    }
+}
+
 void NativeDxrRenderer::setTerrainLightMap(const scene::Image&) {}
-void NativeDxrRenderer::setNeighborhoodSky(const std::vector<scene::Image>&) {}
+
+void NativeDxrRenderer::setNeighborhoodSky(const std::vector<scene::Image>& faces) {
+    if (impl_) {
+        impl_->setSkyCube(faces);
+    }
+}
+
 void NativeDxrRenderer::setSurroundings(const scene::Scene&) {}
 
 void NativeDxrRenderer::setWaitForScreen(bool on) {

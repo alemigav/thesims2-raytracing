@@ -55,8 +55,8 @@ public:
     void setWaitForScreen(bool on) override;
 
 private:
-    // What the frame plan asks about the uploaded scene (see ResourceQuery). No textures, cubes or
-    // skinned meshes are uploaded yet, so only the mesh list is real.
+    // What the frame plan asks about the uploaded scene (see ResourceQuery). The mesh list and the
+    // scene's images are real; no environment cube or skinned mesh is uploaded yet.
     [[nodiscard]] const std::vector<GpuMesh>& meshes() const override;
     [[nodiscard]] bool hasImage(int index) const override;
     [[nodiscard]] bool hasEnvCube(int index) const override;
