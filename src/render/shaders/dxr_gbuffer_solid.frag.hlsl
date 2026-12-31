@@ -15,6 +15,7 @@ cbuffer Material : register(b1) {
     float4 sunWorld;
     float4 wallMask;       // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
     float4 envCube;        // rgb: the environment cube's colour scale, w: 1 when the material reflects it
+    float4 gi;             // x: AO strength, y: reflections drawn, z: 1 for a mirror glass, w: unused
 };
 
 // The same input signature as the scene pixel shader (so the stage registers line up with what
@@ -27,8 +28,18 @@ struct PSInput {
     float alpha : TEXCOORD2;
 };
 
-float4 main(PSInput input) : SV_Target {
+struct PSOut {
+    float4 normal : SV_Target0;
+    float4 reflect : SV_Target1;
+};
+
+PSOut main(PSInput input) {
     const float length2 = dot(input.normal, input.normal);
     const float3 n = length2 > 1e-12 ? input.normal * rsqrt(length2) : float3(0.0, 0.0, 1.0);
-    return float4(n, envCube.w);
+    const bool mirror = gi.z > 0.5;
+    const bool cube = envCube.w > 0.5;
+    PSOut o;
+    o.normal = float4(n, mirror || cube ? 1.0 : 0.0);
+    o.reflect = float4(mirror ? float3(1.0, 1.0, 1.0) : envCube.rgb, 0.0);
+    return o;
 }

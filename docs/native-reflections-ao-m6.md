@@ -32,13 +32,13 @@ bathtubShowerColonial@(30.5,31.5,0.8), …)
 | Category | How it is found | Raster pass | Ray passes (reflections / AO) | Documented behaviour / limits |
 | --- | --- | --- | --- | --- |
 | Opaque | `AlphaMode::Opaque` | scene PS, depth write | in G-buffer and TLAS; opaque occluder and reflection hit | — |
-| Alpha-tested | `AlphaMode::Mask` (46 materials) | scene PS discards below `alphaReference`; pre-pass uses `dxr_gbuffer.frag` (cut-out discard) | reflection hit tests the cut-out texture × material colour alpha × vertex alpha against `alphaReference` and retraces past transparent texels (max 8); **AO rays: any closest hit within the radius blocks** (no cut-out test → leaf cards occlude like solid cards, slightly over-darkening behind foliage) | AO limitation documented; reflections honour cut-outs |
+| Alpha-tested | `AlphaMode::Mask` (46 materials) | scene PS discards below `alphaReference`; pre-pass uses `dxr_gbuffer.frag` (cut-out discard) | reflection hit tests the cut-out texture × material colour alpha × vertex alpha against `alphaReference` and retraces past transparent texels (max 8); AO rays also retrace past transparent cut-out texels and wall-mask holes (follow-up, §8) | — |
 | Blended / additive | other `AlphaMode`s (121 materials) | **not drawn** (M5.7 gap: `blended` list skipped, 956 draws in the lot shot) | not in G-buffer or TLAS; no reflections/AO | glass panes in the blended list still show the wall hole / room behind them |
 | Layers (double-sided overlay) | `layers` list | drawn blended after opaque | not in pre-pass: AO and reflection read the underlying opaque pixel's normal | — |
 | Emissive | `emissive[] > 0` (13 materials) | emissive added after the AO multiply, so emissive light is not darkened | reflection hits ignore emissive (flat material colour shading) | — |
 | Env-cube reflective | `envCube >= 0`, `envCubeCoef > 0`, cube uploadable, not water/mirror (41 materials, max coef 0.40, 66 instances) | `envCube` uniform set by FramePlan; G-buffer w = 1; scene PS adds `reflectionColor.rgb × envCube.rgb` | one mirror ray per pixel; miss samples the sky cube; hit returns material colour × (ambient + sun × facing) | hit shading is flat (no hit texture/light map/shadow); coefficient matches the game's env-cube scale |
 | Specular (non-env-cube) | `specPower > 0` with `specCoef > 0` (129 materials) | unchanged per-vertex specular | no ray tracing | not part of this slice ("selected material categories" = env-cube category) |
-| Mirror | `Material::mirror` (1 material, `SimpleMirrorReflection`) | drawn as its unlit flat grey material (`kMirrorOffGrey`, the game's Reflections-off look) | not classified reflective (no env cube); no ray-traced mirror | **no mirror-plane pass**: the SDL renderer's mirrored-view pass (`drawMirrorImages`) is not ported |
+| Mirror | `Material::mirror` (1 material, `SimpleMirrorReflection`, 9 `mirror*` instances in the lot) | drawn black under its reflection (unlit, `gi.z` set) — the composite adds the ray-traced reflection at scale 1; with GI unavailable it falls back to the unlit flat grey | flagged reflective in the G-buffer (scale 1): one mirror ray per pixel (follow-up, §8) | single-bounce ray reflection with screen-space hit colour (no mirrored-view pass / mirrored camera); off-screen or occluded hits fall back to flat shading |
 | Pool water | `Material::poolSurface` (1 material) | **skipped** by `skipped()` (M5.7 gap) | excluded from TLAS and AO/reflection geometry | no water surface, no pool reflections |
 | Pond water | `Material::pondWater` (2 materials) | **skipped** | excluded | pond shows its bed |
 | Sea | `Material::skirtSea` (0 in this lot) | **skipped** | excluded | — |
@@ -74,7 +74,7 @@ bathtubShowerColonial@(30.5,31.5,0.8), …)
 
 ## 4. Commands and results
 
-All runs: `neots2.exe "<install>" "baseline-save\Neighborhoods\N001\Lots\N001_Lot82.package" --time 3 --seed 1 --renderer dxr --no-crash-dialog [options] --shot <png>`; artifacts in the project-level `artifacts/dxr-m6/`.
+All runs: `neots2.exe "<install>" "baseline-save\Neighborhoods\N001\Lots\N001_Lot82.package" --time 3 --seed 1 --renderer dxr --no-crash-dialog [options] --shot <png>`; artifacts in the project-level `artifacts/dxr-m6/`. (These are the first-slice hashes; the follow-up of §8 changes the default and AO images — its hashes are in §8.)
 
 | Run | Options | SHA-256 | Notes |
 | --- | --- | --- | --- |
@@ -120,15 +120,52 @@ Cost drivers: the geometry pre-pass (opaque list drawn a second time into depth 
 
 ## 7. Limitations and things not verified
 
-- **Reflection hit shading is flat**: material colour × (ambient + sun × facing) — no hit texture, light map, shadow, AO or emissive; the sun direction is `Shadows::toSun` and the sun colour `Shadows::sunLight` when present (else 0.55/0.50/0.42). A mirror-like material would show flat coloured geometry, not the textured scene. Sky misses sample the bound sky cube (or the ambient colour when no sky).
+- **Reflection hit shading** (first slice: flat material colour × (ambient + sun × facing); **superseded by the screen-space hit colour of §8**): the flat shading remains the fallback when the hit pixel is off-screen, behind the camera, or occluded in the frame's depth. Sky misses sample the bound sky cube (or the ambient colour when no sky).
 - **Reflective category only**: env-cube materials (41 materials / 66 instances in the lot). Non-env-cube specular materials (`specCoef`/`specPower`, 129 materials) keep their per-vertex raster specular only; no textured glossy reflections.
-- **AO approximations**: 8 rays within 1.0 world unit, no denoise (interleaved-gradient-rotated samples read as fine grain at high strength), no distance falloff beyond the hard radius, any hit blocks (cut-out texels and wall-mask holes do not let AO through — foliage cards occlude like solid cards; rooms/large openings do not leak), AO is computed at full view size (the Half Size AO option is ignored), AO is applied to the diffuse light only (not to unlit surfaces, specular, emissive or reflections). Strength mapping `pow(visibility, strength)` with a 0.05 floor; the three game levels (0.6 / 1.4 / 2.0) darken progressively.
-- **Special surfaces**: mirrors are not ray-reflected (flat grey material, no mirrored-view pass); pool/pond/sea water is still skipped (not drawn, not a receiver and not in the TLAS); the blended list is still skipped (glass panes, 956 draws); wireframe materials render solid; terrain and neighbourhood ground are not ray receivers/occluders in the lot path (the GI instance list comes from the opaque list or sun casters, not the painted terrain); skinned meshes/Sims are absent (`skinReady` false).
+- **AO approximations**: 8 rays within 1.0 world unit, no denoise (interleaved-gradient-rotated samples read as fine grain at high strength), no distance falloff beyond the hard radius, cut-out texels and wall-mask holes let AO rays through (follow-up, §8; retraces capped at 8), AO is computed at full view size (the Half Size AO option is ignored), AO is applied to the diffuse light only (not to unlit surfaces, specular, emissive or reflections). Strength mapping `pow(visibility, strength)` with a 0.05 floor; the three game levels (0.6 / 1.4 / 2.0) darken progressively.
+- **Special surfaces**: pool/pond/sea water is still skipped (not drawn, not a receiver and not in the TLAS); the blended list is still skipped (glass panes, 956 draws); wireframe materials render solid; terrain and neighbourhood ground are not ray receivers/occluders in the lot path (the GI instance list comes from the opaque list or sun casters, not the painted terrain); skinned meshes/Sims are absent (`skinReady` false). Mirrors are ray-reflected as of the §8 follow-up (single bounce, screen-space hit colour).
 - **Layers** (`layers` list) are not in the pre-pass, so an over-surface reads the opaque pixel's normal and AO value.
 - **TLAS caching**: keyed by the draw list signature; with sun shadows off the ray instances are the opaque list's draws, so camera culling changes rebuild the TLAS (and when the draw list is re-ordered, its 2055-primitive BLAS cache is still per primitive and reused; new primitives build on demand). `ensureShadowUpload` grows the instance/draw tables on demand; a reallocation invalidates the cached TLAS.
 - **Not verified**: live AO quality on moving characters (Sims are not drawn natively yet), night/twilight lighting states, neighbourhood-shot determinism with GI, device-removal/teardown of the new targets (the teardown summary prints, but removal was not injected), multi-scene sessions beyond the menu run above, SDL/GL2 builds beyond the unchanged SDL default shot, and reflection/AO behaviour on other lots with different reflective material sets.
 
-## 8. Next
+## 8. Follow-up completed (same milestone): screen-space reflection colours, mirrors, AO through cut-outs
 
-- M6 follow-up candidates: reflection colour lookup from the rendered frame (screen-projected hit colour) or hit-surface texturing; mirror-plane reflection pass; water surfaces via the ray path; AO denoise / half-size option; terrain in the ray instance set.
+Done after the first slice to close the cheapest limits of §7.
+
+### Changes
+
+- **Two dispatches instead of one.** `recordRayPasses` became `recordPreSceneRays` (geometry pre-pass + TLAS build + sun dispatch + AO dispatch only when `setAmbientOcclusion > 0`, otherwise no GI dispatch at all before the scene) and `recordReflectionPass` (after the opaque, terrain and layer lists are drawn, before the UI sprites). `recordFrame` takes the colour target resource; `present`/`renderOffscreen` pass the back-buffer/off-screen target.
+- **Colour copy + composite pass.** `ensureGiTargets` also makes `colourCopy` (kFormat, screen-sized) and a second G-buffer target `gbufferTarget2`; `recordReflectionPass` copies the rendered frame into `colourCopy` (`CopyResource`, RENDER_TARGET → COPY_SOURCE → RENDER_TARGET), gives the reflection rays the copy as `t8` and the view-projection, and after the dispatch draws `dxr_composite.vert/frag.hlsl` full-screen with additive blending (ONE/ONE, alpha ZERO/ONE, no depth, `dxr_composite` root signature with one table of `t0..t2` = G-buffer, G-buffer scale, reflection). The scene shader no longer adds the reflection: it only applies AO, and draws mirror glass black (`gi.z > 0.5`), so the composite fills mirrors with reflection alone and adds env-cube reflections on top of the lit colour.
+- **G-buffer second target.** `dxr_gbuffer.frag` and `dxr_gbuffer_solid.frag` write two targets: `(normal.xyz, reflect flag)` and `(reflection colour scale rgb)` — the material's `envCube.rgb` for an env-cube material, white for a mirror; mirror flag comes from `DxrMaterial.gi[2]`, set in `writeList` when `giOn` and `d.material->mirror`.
+- **Screen-space hit colour.** In `dxr_gi.hlsl` the reflection hit's world position (`origin + dir * RayTCurrent()`) is projected with `viewProjection`; if it lies on-screen and the frame's depth at that pixel is not nearer than the hit (`sceneDepth <= hitDepth + 0.002`, reversed-Z), the reflection colour is `ColourTexture.Load(px).rgb`; otherwise the old flat shading (`material colour × (ambient + sun × facing)`) is used. Misses still sample the sky cube.
+- **AO through cut-outs.** The AO hemisphere loop now retraces past hits whose closest-hit test says transparent (cut-out texels and wall-mask holes), capped at `kGiMaxRetrace` (8) per sample, instead of treating any hit as blocking.
+- **GI constants as a root CBV.** The 240-byte `GiConstants` (now includes `viewProjection[16]` and `screen[4]`) would have made the GI root signature 75 of D3D12's 64 root-signature units; it moved to a root CBV (`cbuffer Gi : register(b1, space0)`) fed by two mapped 256-byte upload buffers (`giAoConstants`, `giReflConstants`), one per dispatch.
+- **Mirror instances in the log.** `dxr: env-cube reflective instances` now also lists `mirror:` instances (9 in the lot: `mirrorMoroccan` ×7, `mirrorCentralAsian`, `MirrorFloorModerate`) and the scene bounds.
+
+### Verification (artifacts in `artifacts/dxr-m6/`)
+
+| Run | Options | SHA-256 |
+| --- | --- | --- |
+| Default (reflections) | — | `907999575F2719D8232D6DD1F125176BCCE8FF80A9716CE611F1E1DDCC933C84` (`gi3_default.png`) |
+| Default under debug layer | `--gpu-debug` | identical hash (`gi3_default_dbg.png`), 0 debug errors, 0 debug warnings, 0 stderr bytes |
+| AO medium | `--ambient-occlusion 1.4 --gpu-debug` | `427A49E615765CF81D170D722D5A27726EF6F090F7C4535D4442248D2F8A5134` (`gi3_ao14_dbg.png`), 0 debug errors/warnings |
+| Sun + reflections + AO | `--sun-shadows --ambient-occlusion 1.4 --gpu-debug` | `FB699354CF6076329FC51A62C5ED3CD00004B6C77E97BF4D119A91595D784245` (`gi3_sun_ao_dbg.png`), 0 debug errors/warnings |
+| SDL default regression | `--renderer sdlgpu` | `6269B6FBCB14F2D01E75E96A979AC84E4726807E00692CB674BEB8B98288ECD5` (unchanged) |
+| Live menu lot path | `--menu … --play 3 --lot 82` | frames log `ray-traced reflections`; capture `live_menu_m6c.png`; 1166 BLAS (14.71 MB) in 22.4 ms after cuts; stderr only the game's usual slow-frame/effects warnings |
+
+- **Reflection colour changes the image**: `gi3_default.png` vs the flat-shading build (`gi2_default.png`): 752 pixels changed (34 > 24/255, max 59); vs pre-M6 (`lot_mask.png`): 801 changed (199 > 24/255, max 66), bbox (185,206)–(1033,724) — the same reflective window/glass/fixture clusters as before; `gi3_ab_arch.png` shows the tower's arched window before/after.
+- **Mirrors**: in the interior probe `probe_mu3.png` (cutaway level 2, camera near the ground-floor bathroom) the `mirrorMoroccan` glass above the sink reads RGB ≈ (28,7,5) — a dark scene colour — where the unlit material would have drawn `kMirrorOffGrey` 0.6 (≈153); the mirror pixel is black under the composite and filled with its ray-traced reflection. No dedicated pass framed a mirror in the default lot shot; the mirror behaviour is verified by that probe and the pixel values only.
+- **AO through cut-outs**: `gi3_ao_crop_tower.png` (new default / new AO 1.4 / first-slice AO 1.4): same look on walls and corners; foliage/fences/lattice areas lose the slight over-darkening. AO 1.4 vs new default: 186,725 pixels changed (119,187 > 24/255, max 242; first slice: 196,627); first-slice AO 1.4 vs new AO 1.4: 59,437 pixels changed.
+- **Performance** (`--bench 10`, 1280x800, RTX 2070, same machine variance as §6): reflections 18.3–20.3 ms; reflections + AO 22.4 ms with one 34.9 ms outlier run; sun + reflections 24.4–30.1 ms (earlier 23.1–26.1); sun + reflections + AO one run 34.7 ms (outlier; earlier runs 23.9–26.6). The AO-only dispatch is skipped when AO is off; the reflection dispatch and composite always run when GI is on.
+
+### Limits after the follow-up
+
+- Reflection hit colour is **screen-space**: a hit that is off-screen, behind the camera, occluded in the depth buffer (or on the blended list / water / terrain, which are not drawn or not in the TLAS) falls back to the flat material-colour shading; a reflection of something that was never drawn this frame shows flat colour. There is one bounce only.
+- Mirrors are single-bounce ray reflections with the same screen-space limits; there is still no mirrored-view render target, no recursive mirror, and the mirror does not appear in reflections (mirror surfaces are in the TLAS as their black raster material, so a reflection hitting a mirror sees black).
+- AO still has no denoise, is full-size only, and its cut-out retrace is capped at 8 transparent hits per ray.
+- Water (pond/pool/sea, skipped), blended list (skipped), non-env-cube specular materials (raster specular only), terrain in the TLAS, and layers in the pre-pass are unchanged from §7.
+
+## 9. Next
+
+- M6 follow-up candidates still open: water surfaces via the ray path, reflection of reflections / mirror-in-mirror, hit textures for the flat fallback, AO denoise / half-size option, terrain in the ray instance set, blended list.
 - Then the prompt's M7 (PBR/material layer) onward.

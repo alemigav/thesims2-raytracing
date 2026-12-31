@@ -1022,7 +1022,7 @@ else()
         set(sdlgpu_shaders ao_depth.frag ao_solid.frag ao.frag ao_blur.frag ao_halfdepth.frag ao_upsample.frag bounce.frag bounce_up.frag scene.vert scene_repeated.vert skinned.vert scene.frag ui.vert ui.frag particle.vert particle.frag terrain.vert terrain.frag sky.vert sky.frag water.vert water.frag pool.vert pool.frag sea.vert sea.frag pond.vert pond.frag mirror.vert mirror.frag caustics.frag pool_shadow.frag sun_caster.frag road.vert road.frag imposter.vert imposter.frag shadow_caster.frag shadow_blur.frag object_blur.frag film_blur.frag film_bloom.frag film_cover.frag film_view.frag)
         if(dxr_enabled)
             # The native backend's own shaders: plain HLSL without SDL's binding conventions.
-            list(APPEND sdlgpu_shaders dxr_pattern.vert dxr_pattern.frag dxr_scene.vert dxr_scene.frag dxr_depth.frag dxr_gbuffer.frag dxr_gbuffer_solid.frag)
+            list(APPEND sdlgpu_shaders dxr_pattern.vert dxr_pattern.frag dxr_scene.vert dxr_scene.frag dxr_depth.frag dxr_gbuffer.frag dxr_gbuffer_solid.frag dxr_composite.vert dxr_composite.frag)
             # The sun shadow ray-tracing library (lib_6_3: raygen, miss, closest hit).
             set(dxr_sun_output ${shader_dir}/dxr_sun.dxil)
             add_custom_command(OUTPUT ${dxr_sun_output}

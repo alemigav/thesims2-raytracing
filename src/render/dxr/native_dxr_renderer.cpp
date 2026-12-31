@@ -123,10 +123,13 @@ constexpr UINT kSrvWhite = 2, kSrvSky = 3, kSrvSprite = 4, kSrvTerrain = 5;
 // Descriptors from here on are rewritten for every draw and sprite run of a frame; the GPU only
 // executes after the whole list is recorded, so each draw needs slots of its own.
 constexpr UINT kSrvDepth = 10, kSrvCutouts = 11, kSrvSunMask = 12, kSrvSunUav = 13;
-// M6: the geometry pre-pass G-buffer and the ray-traced ambient occlusion / reflection outputs. The
-// AO and reflection SRVs sit next to each other: the scene pass binds them as one table.
-constexpr UINT kSrvGbuf = 14, kSrvAo = 15, kSrvRefl = 16, kSrvAoUav = 17, kSrvReflUav = 18;
+// M6: the geometry pre-pass G-buffer targets (normal+flag, reflection scale), the reflection colour
+// and the ambient visibility; the first three sit next to each other for the composite pass's table
+// (t0..t2). The colour copy of the frame (for screen-space reflection hit colours) follows.
+constexpr UINT kSrvGbuf = 14, kSrvGbuf2 = 15, kSrvRefl = 16, kSrvAo = 17, kSrvAoUav = 18, kSrvReflUav = 19;
+constexpr UINT kSrvColour = 20;
 constexpr UINT kSrvDynamicBase = 24;
+constexpr UINT kGiComposeTextures = 3;  // G-buffer, G-buffer scale and reflection: one table
 constexpr UINT kSrvPerDraw = 4;      // base texture, light map, normal map, wall mask
 constexpr UINT kDrawBaseCount = 3;   // the base, light map and normal map share a table and the sampler pair
 constexpr UINT kSrvInitialCapacity = kSrvDynamicBase + kSrvPerDraw * 8192;
@@ -168,17 +171,19 @@ struct alignas(16) SunConstants {
 };
 static_assert(sizeof(SunConstants) == 96);
 
-// The GI ray pass's constants (dxr_gi.hlsl, cbuffer Gi, 40 floats).
+// The GI ray pass's constants (dxr_gi.hlsl, cbuffer Gi, 60 floats).
 struct alignas(16) GiConstants {
     float inverseViewProjection[16];
-    float eye[4];           // xyz: the camera's position
-    float sunDirection[4];  // xyz: toward the lighting state's sun, w: reflection ray origin bias
-    float sunColor[4];      // rgb: the sun's light on a hit surface
-    float ambient[4];       // rgb: the ambient light on a hit surface
-    float params[4];        // x: AO rays, y: AO radius in world units, z: 1 when AO is computed, w: most cut-out retraces
-    float extra[4];         // x: 1 when the sky cube is bound
+    float viewProjection[16];  // world to clip space: projects a reflection hit to its pixel
+    float eye[4];              // xyz: the camera's position
+    float sunDirection[4];     // xyz: toward the lighting state's sun, w: reflection ray origin bias
+    float sunColor[4];         // rgb: the sun's light on a hit surface
+    float ambient[4];          // rgb: the ambient light on a hit surface
+    float params[4];           // x: AO rays, y: AO radius in world units, z: 1 when AO is computed, w: most cut-out retraces
+    float extra[4];            // x: 1 when the sky cube is bound, y: 1 when reflections are computed
+    float screen[4];           // xy: the target's size in pixels
 };
-static_assert(sizeof(GiConstants) == 160);
+static_assert(sizeof(GiConstants) == 240);
 
 // The debug layer's stored messages, printed to the log and counted. Only made when --gpu-debug
 // asked for the checks and the runtime has the layer.
@@ -286,6 +291,7 @@ struct NativeDxrRenderer::SceneState {
     // M6: one flag per scene.envCubes entry: 1 when the cube is uploadable (six equal square faces
     // the SDL renderer would bind), so a material's env-cube reflection is on for it.
     std::vector<std::uint8_t> envCubeValid;
+    float boundsLo[3] = {0, 0, 0}, boundsHi[3] = {0, 0, 0};  // the placed instances' bounds (logged)
     // M6: the instances drawn with an env-cube reflective material, by mesh name and place (logged).
     struct EnvInstance {
         std::string mesh;
@@ -405,16 +411,26 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12Resource> giShaderTable;           // RayGen, Miss, GiHitGroup (64-byte records)
     ComPtr<ID3D12PipelineState> sceneGbuffer;       // the opaque list's geometry pre-pass (depth + G-buffer)
     ComPtr<ID3D12PipelineState> sceneGbufferSolid;  // the same for materials without holes (no texture reads)
-    ComPtr<ID3D12DescriptorHeap> giRtvHeap;         // one RTV for the G-buffer target
+    ComPtr<ID3D12DescriptorHeap> giRtvHeap;         // two RTVs: the G-buffer's two targets
+    UINT giRtvDescriptorSize = 0;
     ComPtr<ID3D12Resource> gbufferTarget;           // RGBA16_FLOAT: world normal xyz, reflection flag w
-    D3D12_RESOURCE_STATES gbufferState = D3D12_RESOURCE_STATE_COMMON;
+    ComPtr<ID3D12Resource> gbufferTarget2;          // RGBA16_FLOAT: the reflection's colour scale rgb
+    D3D12_RESOURCE_STATES gbufferState = D3D12_RESOURCE_STATE_COMMON;  // both targets move together
     ComPtr<ID3D12Resource> giAo;                    // R8_UNORM ambient visibility, screen-sized
     D3D12_RESOURCE_STATES giAoState = D3D12_RESOURCE_STATE_COMMON;
+    bool giAoSrvValid = false;                      // kSrvAo holds this frame's AO SRV
     ComPtr<ID3D12Resource> giRefl;                  // RGBA16_FLOAT reflection colour, screen-sized
     D3D12_RESOURCE_STATES giReflState = D3D12_RESOURCE_STATE_COMMON;
+    ComPtr<ID3D12Resource> colourCopy;              // RGBA8 copy of the rendered frame (reflection hits)
+    D3D12_RESOURCE_STATES colourCopyState = D3D12_RESOURCE_STATE_COMMON;
+    ComPtr<ID3D12Resource> giAoConstants, giReflConstants;  // mapped upload: GiConstants per GI dispatch
+    std::uint8_t* giAoConstantsMapped = nullptr;
+    std::uint8_t* giReflConstantsMapped = nullptr;
+    ComPtr<ID3D12RootSignature> compositeRootSignature;  // the reflection composite pass (3 SRVs)
+    ComPtr<ID3D12PipelineState> compositePipeline;       // additive blend, no depth
     UINT giWidth = 0, giHeight = 0;
     float aoStrength = 0.0f;                        // IRenderer::setAmbientOcclusion (0: off)
-    std::uint64_t giFrames = 0, giAoFrames = 0;
+    std::uint64_t giFrames = 0, giAoFrames = 0, giReflFrames = 0;
     bool lastHadGi = false, lastHadAo = false;
 
     UINT width = 0;
@@ -832,7 +848,7 @@ struct NativeDxrRenderer::Impl {
         sceneParams[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_DESCRIPTOR_RANGE giRange{};
         giRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        giRange.NumDescriptors = 2;
+        giRange.NumDescriptors = 1;
         giRange.BaseShaderRegister = 5;
         giRange.RegisterSpace = 0;
         sceneParams[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -970,8 +986,9 @@ struct NativeDxrRenderer::Impl {
             gbufPso.InputLayout = {sceneLayout, static_cast<UINT>(std::size(sceneLayout))};
             gbufPso.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
             gbufPso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            gbufPso.NumRenderTargets = 1;
+            gbufPso.NumRenderTargets = 2;
             gbufPso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            gbufPso.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;  // the reflection's colour scale
             gbufPso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
             gbufPso.SampleDesc = {1, 0};
             hr = device->CreateGraphicsPipelineState(&gbufPso, IID_PPV_ARGS(&sceneGbuffer));
@@ -1143,8 +1160,9 @@ struct NativeDxrRenderer::Impl {
 
         createSunPipeline();
         createGiPipeline();
+        createCompositePipeline();
         diag::info(std::format("dxr: pipelines ready (pattern {}, {}; scene {}, {}; sky, terrain, ui from the game's shaders; sun dxr_sun.dxil; "
-                               "reflections and AO dxr_gi.dxil, G-buffer dxr_gbuffer.frag.dxil)",
+                               "reflections and AO dxr_gi.dxil, G-buffer dxr_gbuffer.frag.dxil, composite dxr_composite.frag.dxil)",
                                diag::utf8(vsPath.filename()), diag::utf8(psPath.filename()), diag::utf8(sceneVsPath.filename()),
                                diag::utf8(scenePsPath.filename())));
 
@@ -1731,9 +1749,12 @@ struct NativeDxrRenderer::Impl {
         ranges[4].RegisterSpace = 0;
         ranges[5] = ranges[4];
         ranges[5].BaseShaderRegister = 1;
-        D3D12_ROOT_PARAMETER params[11]{};
-        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants = {0, 0, static_cast<UINT>(sizeof(GiConstants) / sizeof(float))};
+        D3D12_DESCRIPTOR_RANGE colourRange = srvRange(8, 1);
+        D3D12_ROOT_PARAMETER params[12]{};
+        // The constants are a root CBV (b1) to a small upload buffer (a 240-byte root-constant block
+        // plus four root SRVs and seven tables would exceed the 64-unit root signature limit).
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor = {1, 0};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         static const UINT kRootRegisters[4] = {0, 1, 2, 5};  // TLAS, vertices, indices, instance draw table
         for (UINT k = 0; k < 4; ++k) {
@@ -1746,6 +1767,9 @@ struct NativeDxrRenderer::Impl {
             params[5 + k].DescriptorTable = {1, &ranges[k]};
             params[5 + k].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
+        params[11].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[11].DescriptorTable = {1, &colourRange};
+        params[11].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -1762,7 +1786,7 @@ struct NativeDxrRenderer::Impl {
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samplers[1].ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC rs{};
-        rs.NumParameters = 11;
+        rs.NumParameters = 12;
         rs.pParameters = params;
         rs.NumStaticSamplers = 2;
         rs.pStaticSamplers = samplers;
@@ -1840,23 +1864,91 @@ struct NativeDxrRenderer::Impl {
         giShaderTable->Unmap(0, nullptr);
     }
 
-    // The screen-sized GI targets: the geometry pre-pass G-buffer (RGBA16_FLOAT: world normal xyz,
-    // reflection flag w) and the AO (R8_UNORM) and reflection (RGBA16_FLOAT) outputs, made again
-    // when the target size changes.
+    // The reflection composite pipeline (dxr_composite.vert/frag.dxil): a full-screen triangle with
+    // additive blending reading the G-buffer's two targets and the reflection colour (t0..t2), no
+    // depth. Drawn after the scene and before the UI sprites.
+    void createCompositePipeline() {
+        const std::vector<std::uint8_t> vs = readFile(shaderFolder / "dxr_composite.vert.dxil");
+        const std::vector<std::uint8_t> ps = readFile(shaderFolder / "dxr_composite.frag.dxil");
+        if (vs.empty() || ps.empty()) {
+            throw std::runtime_error("native dxr: missing compiled shader in " + diag::utf8(shaderFolder) +
+                                     " (dxr_composite.vert.dxil / dxr_composite.frag.dxil)");
+        }
+        D3D12_DESCRIPTOR_RANGE range{};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        range.NumDescriptors = kGiComposeTextures;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        D3D12_ROOT_PARAMETER param{};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.DescriptorTable = {1, &range};
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rs{};
+        rs.NumParameters = 1;
+        rs.pParameters = &param;
+        rs.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        ComPtr<ID3DBlob> blob, errorBlob;
+        HRESULT hr = D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errorBlob);
+        if (FAILED(hr)) {
+            const std::string why = errorBlob ? std::string(static_cast<const char*>(errorBlob->GetBufferPointer())) : hrText(hr);
+            throw std::runtime_error("native dxr: serializing the composite root signature failed: " + why);
+        }
+        hr = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&compositeRootSignature));
+        if (FAILED(hr)) {
+            throw std::runtime_error("native dxr: creating the composite root signature failed (" + hrText(hr) + ")");
+        }
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = compositeRootSignature.Get();
+        d.VS = {vs.data(), vs.size()};
+        d.PS = {ps.data(), ps.size()};
+        d.BlendState.RenderTarget[0].BlendEnable = TRUE;
+        d.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+        d.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+        d.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        d.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ZERO;
+        d.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+        d.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.DepthStencilState.DepthEnable = FALSE;
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        d.DepthStencilState.StencilEnable = FALSE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = kFormat;
+        d.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        d.SampleDesc = {1, 0};
+        hr = device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&compositePipeline));
+        if (FAILED(hr)) {
+            throw std::runtime_error("native dxr: creating the composite pipeline failed (" + hrText(hr) + ")");
+        }
+    }
+
+    // The screen-sized GI targets: the geometry pre-pass's two G-buffer targets (RGBA16_FLOAT: world
+    // normal xyz / reflection flag w, and the reflection colour scale), the AO (R8_UNORM) and
+    // reflection (RGBA16_FLOAT) outputs, and the colour copy the reflection pass reads; remade when
+    // the target size changes.
     bool ensureGiTargets(UINT w, UINT h) {
-        if (gbufferTarget && giAo && giRefl && giRtvHeap && giWidth == w && giHeight == h) {
+        if (gbufferTarget && gbufferTarget2 && giAo && giRefl && colourCopy && giRtvHeap && giWidth == w && giHeight == h) {
             return true;
         }
         if (!waitForGpu()) {
             return false;
         }
         gbufferTarget.Reset();
+        gbufferTarget2.Reset();
         giAo.Reset();
         giRefl.Reset();
+        colourCopy.Reset();
         giRtvHeap.Reset();
         giWidth = 0;
         giHeight = 0;
         gbufferState = giAoState = giReflState = D3D12_RESOURCE_STATE_COMMON;
+        colourCopyState = D3D12_RESOURCE_STATE_COMMON;
+        giAoSrvValid = false;
         const auto make = [&](DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out, const char* what) {
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1885,26 +1977,44 @@ struct NativeDxrRenderer::Impl {
             return true;
         };
         if (!make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, gbufferTarget, "G-buffer") ||
+            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, gbufferTarget2, "G-buffer scale") ||
             !make(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, giAo, "AO") ||
-            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, giRefl, "reflection")) {
+            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, giRefl, "reflection") ||
+            !make(kFormat, D3D12_RESOURCE_FLAG_NONE, colourCopy, "colour copy")) {
             gbufferTarget.Reset();
+            gbufferTarget2.Reset();
             giAo.Reset();
             giRefl.Reset();
+            colourCopy.Reset();
             return false;
         }
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
         heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        heapDesc.NumDescriptors = 1;
+        heapDesc.NumDescriptors = 2;
         heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         const HRESULT hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&giRtvHeap));
         if (FAILED(hr)) {
             diag::error(std::format("dxr: reflections/AO: making the G-buffer RTV heap failed ({})", hrText(hr)));
             gbufferTarget.Reset();
+            gbufferTarget2.Reset();
             giAo.Reset();
             giRefl.Reset();
+            colourCopy.Reset();
             return false;
         }
-        device->CreateRenderTargetView(gbufferTarget.Get(), nullptr, giRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        giRtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = giRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        device->CreateRenderTargetView(gbufferTarget.Get(), nullptr, rtv0);
+        rtv0.ptr += giRtvDescriptorSize;
+        device->CreateRenderTargetView(gbufferTarget2.Get(), nullptr, rtv0);
+        if (!giAoConstants &&
+            !makeMappedUpload(256, giAoConstants, reinterpret_cast<void**>(&giAoConstantsMapped), "GI AO constants")) {
+            return false;
+        }
+        if (!giReflConstants &&
+            !makeMappedUpload(256, giReflConstants, reinterpret_cast<void**>(&giReflConstantsMapped), "GI reflection constants")) {
+            return false;
+        }
         giWidth = w;
         giHeight = h;
         return true;
@@ -2318,25 +2428,29 @@ struct NativeDxrRenderer::Impl {
         return true;
     }
 
-    // Records the ray passes into the frame's command list: the opaque list's geometry pre-pass
-    // (depth and, when GI runs, the G-buffer), the TLAS build from this frame's ray instances, the
-    // sun shadow dispatch (when sunOn) writing the sun mask and the GI dispatch (when giOn) writing
-    // the ambient visibility and the reflection colour.
-    void recordRayPasses(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection, const Vec3& eye, UINT w, UINT h,
-                         const SunView* sun, bool sunOn, bool giOn, std::size_t casterCount, const std::vector<Draw>& opaque,
-                         const std::vector<UINT>& drawSamplers, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
-                         D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
+    // Records the pre-scene ray work into the frame's command list: the opaque list's geometry
+    // pre-pass (depth and, when GI runs, the two G-buffer targets), the TLAS build from this frame's
+    // ray instances, the sun shadow dispatch (when sunOn) writing the sun mask, and the ambient
+    // occlusion dispatch (when giOn and AO is on) writing the ambient visibility the scene shader
+    // reads. The reflection dispatch and composite run later, after the scene is drawn.
+    void recordPreSceneRays(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection, const Vec3& eye, UINT w, UINT h,
+                            const SunView* sun, bool sunOn, bool giOn, std::size_t casterCount, const std::vector<Draw>& opaque,
+                            const std::vector<UINT>& drawSamplers, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                            D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
         SceneState& state = *r.scene_;
-        const bool gbuffer = giOn && sceneGbuffer && gbufferTarget && giRtvHeap;
+        const bool gbuffer = giOn && sceneGbuffer && gbufferTarget && gbufferTarget2 && giRtvHeap;
         if (gbuffer) {
             if (gbufferState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 transition(cmd, gbufferTarget.Get(), gbufferState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                transition(cmd, gbufferTarget2.Get(), gbufferState, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 gbufferState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
-            const D3D12_CPU_DESCRIPTOR_HANDLE gbufRtv = giRtvHeap->GetCPUDescriptorHandleForHeapStart();
-            cmd->OMSetRenderTargets(1, &gbufRtv, FALSE, &dsv);
+            D3D12_CPU_DESCRIPTOR_HANDLE gbufRtvs[2] = {giRtvHeap->GetCPUDescriptorHandleForHeapStart(), giRtvHeap->GetCPUDescriptorHandleForHeapStart()};
+            gbufRtvs[1].ptr += giRtvDescriptorSize;
+            cmd->OMSetRenderTargets(2, gbufRtvs, FALSE, &dsv);
             const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            cmd->ClearRenderTargetView(gbufRtv, zero, 0, nullptr);
+            cmd->ClearRenderTargetView(gbufRtvs[0], zero, 0, nullptr);
+            cmd->ClearRenderTargetView(gbufRtvs[1], zero, 0, nullptr);
         } else {
             cmd->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
         }
@@ -2375,6 +2489,7 @@ struct NativeDxrRenderer::Impl {
         transition(cmd, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (gbuffer) {
             transition(cmd, gbufferTarget.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, gbufferTarget2.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             gbufferState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         }
         // The TLAS, built only when this frame's ray instances changed.
@@ -2463,7 +2578,8 @@ struct NativeDxrRenderer::Impl {
                 device->CreateShaderResourceView(sunMask.Get(), &s, srvCpu(kSrvSunMask));
             }
         }
-        if (gbuffer) {
+        giAoSrvValid = false;
+        if (gbuffer && aoStrength > 0.0f) {
             if (giAoState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
                 transition(cmd, giAo.Get(), giAoState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
@@ -2484,33 +2600,38 @@ struct NativeDxrRenderer::Impl {
                 s.Texture2D.MipLevels = 1;
                 device->CreateShaderResourceView(gbufferTarget.Get(), &s, srvCpu(kSrvGbuf));
             }
-            GiConstants c{};
-            std::memcpy(c.inverseViewProjection, viewProjection.inverse().m.data(), sizeof c.inverseViewProjection);
-            c.eye[0] = eye[0];
-            c.eye[1] = eye[1];
-            c.eye[2] = eye[2];
-            c.eye[3] = 1.0f;
+            GiConstants* c = reinterpret_cast<GiConstants*>(giAoConstantsMapped);
+            std::memset(c, 0, sizeof *c);
+            std::memcpy(c->inverseViewProjection, viewProjection.inverse().m.data(), sizeof c->inverseViewProjection);
+            std::memcpy(c->viewProjection, viewProjection.m.data(), sizeof c->viewProjection);
+            c->eye[0] = eye[0];
+            c->eye[1] = eye[1];
+            c->eye[2] = eye[2];
+            c->eye[3] = 1.0f;
             const float sunLength = std::sqrt(dot(r.shadows_.toSun, r.shadows_.toSun));
             const Vec3 toSun = sunLength > 1e-6f ? scale(r.shadows_.toSun, 1.0f / sunLength) : Vec3{0.0f, 0.0f, 1.0f};
-            c.sunDirection[0] = toSun[0];
-            c.sunDirection[1] = toSun[1];
-            c.sunDirection[2] = toSun[2];
-            c.sunDirection[3] = 0.03f;  // reflection ray origin bias along the normal, in world units
+            c->sunDirection[0] = toSun[0];
+            c->sunDirection[1] = toSun[1];
+            c->sunDirection[2] = toSun[2];
+            c->sunDirection[3] = 0.03f;  // reflection ray origin bias along the normal, in world units
             const std::array<float, 3> sunLight = r.shadows_.sunLight ? *r.shadows_.sunLight : std::array<float, 3>{0.55f, 0.50f, 0.42f};
-            c.sunColor[0] = sunLight[0];
-            c.sunColor[1] = sunLight[1];
-            c.sunColor[2] = sunLight[2];
-            c.ambient[0] = 0.40f;
-            c.ambient[1] = 0.43f;
-            c.ambient[2] = 0.48f;
-            c.params[0] = static_cast<float>(kAoSamples);
-            c.params[1] = kAoRadius;
-            c.params[2] = aoStrength > 0.0f ? 1.0f : 0.0f;
-            c.params[3] = static_cast<float>(kGiMaxRetrace);
-            c.extra[0] = hasSky && skyCube ? 1.0f : 0.0f;
+            c->sunColor[0] = sunLight[0];
+            c->sunColor[1] = sunLight[1];
+            c->sunColor[2] = sunLight[2];
+            c->ambient[0] = 0.40f;
+            c->ambient[1] = 0.43f;
+            c->ambient[2] = 0.48f;
+            c->params[0] = static_cast<float>(kAoSamples);
+            c->params[1] = kAoRadius;
+            c->params[2] = 1.0f;  // AO pass: no reflections
+            c->params[3] = static_cast<float>(kGiMaxRetrace);
+            c->extra[0] = hasSky && skyCube ? 1.0f : 0.0f;
+            c->extra[1] = 0.0f;
+            c->screen[0] = static_cast<float>(w);
+            c->screen[1] = static_cast<float>(h);
             cmd->SetComputeRootSignature(giRootSignature.Get());
             list4->SetPipelineState1(giState.Get());
-            cmd->SetComputeRoot32BitConstants(0, static_cast<UINT>(sizeof(GiConstants) / sizeof(float)), &c, 0);
+            cmd->SetComputeRootConstantBufferView(0, giAoConstants->GetGPUVirtualAddress());
             cmd->SetComputeRootShaderResourceView(1, tlas->GetGPUVirtualAddress());
             cmd->SetComputeRootShaderResourceView(2, state.vertexBuffer->GetGPUVirtualAddress());
             cmd->SetComputeRootShaderResourceView(3, state.indexBuffer->GetGPUVirtualAddress());
@@ -2518,9 +2639,10 @@ struct NativeDxrRenderer::Impl {
             cmd->SetComputeRootDescriptorTable(5, srvGpu(kSrvDepth));
             cmd->SetComputeRootDescriptorTable(6, srvGpu(kSrvCutouts));
             cmd->SetComputeRootDescriptorTable(7, srvGpu(kSrvGbuf));
-            cmd->SetComputeRootDescriptorTable(8, srvGpu(kSrvSky));
+            cmd->SetComputeRootDescriptorTable(8, srvGpu(hasSky && skyCube ? kSrvSky : kSrvWhite));
             cmd->SetComputeRootDescriptorTable(9, srvGpu(kSrvAoUav));
             cmd->SetComputeRootDescriptorTable(10, srvGpu(kSrvReflUav));
+            cmd->SetComputeRootDescriptorTable(11, srvGpu(kSrvWhite));  // the colour copy: not read in the AO pass
             const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
             D3D12_DISPATCH_RAYS_DESC gr{};
             gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -2531,25 +2653,164 @@ struct NativeDxrRenderer::Impl {
             gr.Depth = 1;
             list4->DispatchRays(&gr);
             ++giFrames;
-            if (aoStrength > 0.0f) {
-                ++giAoFrames;
-            }
+            ++giAoFrames;
             transition(cmd, giAo.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             giAoState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             transition(cmd, giRefl.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             giReflState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             {
                 D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+                s.Format = DXGI_FORMAT_R8_UNORM;
                 s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 s.Texture2D.MipLevels = 1;
-                s.Format = DXGI_FORMAT_R8_UNORM;
                 device->CreateShaderResourceView(giAo.Get(), &s, srvCpu(kSrvAo));
-                s.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                device->CreateShaderResourceView(giRefl.Get(), &s, srvCpu(kSrvRefl));
+                giAoSrvValid = true;
             }
         }
         transition(cmd, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    }
+
+    // Records the post-scene reflection work: copies the rendered colour, dispatches one mirror ray
+    // per reflective pixel (screen-space hit colours from the copy), and composes the reflection
+    // over the frame with additive blending (mirror pixels are black from the scene shader).
+    void recordReflectionPass(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection, const Vec3& eye, UINT w, UINT h,
+                              ID3D12Resource* depth, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                              D3D12_CPU_DESCRIPTOR_HANDLE dsv) {
+        SceneState& state = *r.scene_;
+        if (!colourCopy || !colour) {
+            return;
+        }
+        if (colourCopyState != D3D12_RESOURCE_STATE_COPY_DEST) {
+            transition(cmd, colourCopy.Get(), colourCopyState, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+        transition(cmd, colour, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyResource(colourCopy.Get(), colour);
+        transition(cmd, colour, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transition(cmd, colourCopy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        colourCopyState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if (giAoState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            transition(cmd, giAo.Get(), giAoState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        if (giReflState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            transition(cmd, giRefl.Get(), giReflState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = DXGI_FORMAT_R8_UNORM;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(giAo.Get(), nullptr, &uav, srvCpu(kSrvAoUav));
+            uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            device->CreateUnorderedAccessView(giRefl.Get(), nullptr, &uav, srvCpu(kSrvReflUav));
+            D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+            s.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            s.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(gbufferTarget.Get(), &s, srvCpu(kSrvGbuf));
+            device->CreateShaderResourceView(gbufferTarget2.Get(), &s, srvCpu(kSrvGbuf2));
+            s.Format = kFormat;
+            device->CreateShaderResourceView(colourCopy.Get(), &s, srvCpu(kSrvColour));
+            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+            d.Format = DXGI_FORMAT_R32_FLOAT;
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            d.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(depth, &d, srvCpu(kSrvDepth));
+            if (cutoutArray && cutoutSlices > 0) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC a{};
+                a.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                a.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                a.Texture2DArray.MipLevels = 1;
+                a.Texture2DArray.FirstArraySlice = 0;
+                a.Texture2DArray.ArraySize = cutoutSlices;
+                device->CreateShaderResourceView(cutoutArray.Get(), &a, srvCpu(kSrvCutouts));
+            } else {
+                device->CreateShaderResourceView(whiteTexture.Get(), nullptr, srvCpu(kSrvCutouts));
+            }
+        }
+        transition(cmd, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        GiConstants* c = reinterpret_cast<GiConstants*>(giReflConstantsMapped);
+        std::memset(c, 0, sizeof *c);
+        std::memcpy(c->inverseViewProjection, viewProjection.inverse().m.data(), sizeof c->inverseViewProjection);
+        std::memcpy(c->viewProjection, viewProjection.m.data(), sizeof c->viewProjection);
+        c->eye[0] = eye[0];
+        c->eye[1] = eye[1];
+        c->eye[2] = eye[2];
+        c->eye[3] = 1.0f;
+        const float sunLength = std::sqrt(dot(r.shadows_.toSun, r.shadows_.toSun));
+        const Vec3 toSun = sunLength > 1e-6f ? scale(r.shadows_.toSun, 1.0f / sunLength) : Vec3{0.0f, 0.0f, 1.0f};
+        c->sunDirection[0] = toSun[0];
+        c->sunDirection[1] = toSun[1];
+        c->sunDirection[2] = toSun[2];
+        c->sunDirection[3] = 0.03f;  // reflection ray origin bias along the normal, in world units
+        const std::array<float, 3> sunLight = r.shadows_.sunLight ? *r.shadows_.sunLight : std::array<float, 3>{0.55f, 0.50f, 0.42f};
+        c->sunColor[0] = sunLight[0];
+        c->sunColor[1] = sunLight[1];
+        c->sunColor[2] = sunLight[2];
+        c->ambient[0] = 0.40f;
+        c->ambient[1] = 0.43f;
+        c->ambient[2] = 0.48f;
+        c->params[0] = static_cast<float>(kAoSamples);
+        c->params[1] = kAoRadius;
+        c->params[2] = 0.0f;  // reflection pass: no AO
+        c->params[3] = static_cast<float>(kGiMaxRetrace);
+        c->extra[0] = hasSky && skyCube ? 1.0f : 0.0f;
+        c->extra[1] = 1.0f;
+        c->screen[0] = static_cast<float>(w);
+        c->screen[1] = static_cast<float>(h);
+        cmd->SetComputeRootSignature(giRootSignature.Get());
+        list4->SetPipelineState1(giState.Get());
+        cmd->SetComputeRootConstantBufferView(0, giReflConstants->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(1, tlas->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(2, state.vertexBuffer->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(3, state.indexBuffer->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(4, shadowDraws->GetGPUVirtualAddress());
+        cmd->SetComputeRootDescriptorTable(5, srvGpu(kSrvDepth));
+        cmd->SetComputeRootDescriptorTable(6, srvGpu(kSrvCutouts));
+        cmd->SetComputeRootDescriptorTable(7, srvGpu(kSrvGbuf));
+        cmd->SetComputeRootDescriptorTable(8, srvGpu(hasSky && skyCube ? kSrvSky : kSrvWhite));
+        cmd->SetComputeRootDescriptorTable(9, srvGpu(kSrvAoUav));
+        cmd->SetComputeRootDescriptorTable(10, srvGpu(kSrvReflUav));
+        cmd->SetComputeRootDescriptorTable(11, srvGpu(kSrvColour));
+        const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
+        D3D12_DISPATCH_RAYS_DESC gr{};
+        gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
+        gr.MissShaderTable = {gva + 64, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
+        gr.HitGroupTable = {gva + 128, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
+        gr.Width = w;
+        gr.Height = h;
+        gr.Depth = 1;
+        list4->DispatchRays(&gr);
+        ++giFrames;
+        ++giReflFrames;
+        transition(cmd, giAo.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        giAoState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        transition(cmd, giRefl.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        giReflState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+            s.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            s.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(giRefl.Get(), &s, srvCpu(kSrvRefl));
+        }
+        transition(cmd, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (gbufferState == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            transition(cmd, gbufferTarget.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            transition(cmd, gbufferTarget2.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            gbufferState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+        // The composite: additive over the scene, under the UI sprites.
+        cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        cmd->SetGraphicsRootSignature(compositeRootSignature.Get());
+        cmd->SetPipelineState(compositePipeline.Get());
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->SetGraphicsRootDescriptorTable(0, srvGpu(kSrvGbuf));
+        cmd->DrawInstanced(3, 1, 0, 0);
         cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
     }
 
@@ -2717,6 +2978,22 @@ struct NativeDxrRenderer::Impl {
                 if (m.wireframe) ++c.wireframe;
             }
             state->classes = c;
+            {
+                // The placed instances' bounds (as the app's frameScene frames the lot), for the log.
+                float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+                for (const auto& inst : scene.instances) {
+                    if (inst.mesh < 0) {
+                        continue;
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        const float at = inst.transform.m[static_cast<std::size_t>(k * 4 + 3)];
+                        lo[k] = std::min(lo[k], at);
+                        hi[k] = std::max(hi[k], at);
+                    }
+                }
+                std::copy_n(lo, 3, state->boundsLo);
+                std::copy_n(hi, 3, state->boundsHi);
+            }
             // The instances that carry one of those reflective materials (for the log; the ray pass
             // itself uses the per-draw envCube uniform).
             std::vector<std::uint8_t> reflective(scene.materials.size(), 0);
@@ -2736,8 +3013,12 @@ struct NativeDxrRenderer::Impl {
                     return p.material >= 0 && static_cast<std::size_t>(p.material) < reflective.size() &&
                            reflective[static_cast<std::size_t>(p.material)] != 0;
                 });
-                if (uses) {
-                    state->envInstances.push_back({mesh.name, {inst.transform.m[3], inst.transform.m[7], inst.transform.m[11]}});
+                const bool mirror = std::any_of(mesh.primitives.begin(), mesh.primitives.end(), [&](const scene::Primitive& p) {
+                    return p.material >= 0 && static_cast<std::size_t>(p.material) < scene.materials.size() &&
+                           scene.materials[static_cast<std::size_t>(p.material)].mirror;
+                });
+                if (uses || mirror) {
+                    state->envInstances.push_back({(mirror ? "mirror:" : "") + mesh.name, {inst.transform.m[3], inst.transform.m[7], inst.transform.m[11]}});
                 }
             }
         }
@@ -2856,14 +3137,24 @@ struct NativeDxrRenderer::Impl {
                                        "env-cube {}/{} (max coef {:.2f}), specular {}; special: mirror {}, pool {}, pond {}, sea {}, wireframe {}",
                                        c.total(), c.opaque, c.alphaTested, c.blended, c.hair, c.emissive, c.envReflective, c.withCube,
                                        c.maxCubeCoef, c.specular, c.mirror, c.pool, c.pond, c.sea, c.wireframe));
+                diag::info(std::format("dxr: scene bounds ({:.1f},{:.1f},{:.1f}) .. ({:.1f},{:.1f},{:.1f}), centre ({:.1f},{:.1f},{:.1f})",
+                                       state->boundsLo[0], state->boundsLo[1], state->boundsLo[2], state->boundsHi[0], state->boundsHi[1],
+                                       state->boundsHi[2], (state->boundsLo[0] + state->boundsHi[0]) / 2, (state->boundsLo[1] + state->boundsHi[1]) / 2,
+                                       (state->boundsLo[2] + state->boundsHi[2]) / 2));
                 if (!state->envInstances.empty()) {
-                    std::string list;
-                    for (std::size_t i = 0; i < state->envInstances.size() && i < 8; ++i) {
-                        const auto& e = state->envInstances[i];
-                        list += std::format("{}{}@({:.1f},{:.1f},{:.1f})", i == 0 ? "" : ", ", e.mesh, e.at[0], e.at[1], e.at[2]);
+                    std::string list, mirrors;
+                    std::size_t shown = 0;
+                    for (const auto& e : state->envInstances) {
+                        if (e.mesh.rfind("mirror:", 0) == 0) {
+                            mirrors += std::format("{}{}@({:.1f},{:.1f},{:.1f})", mirrors.empty() ? "" : ", ", e.mesh.substr(7), e.at[0], e.at[1],
+                                                   e.at[2]);
+                        } else if (shown < 8) {
+                            list += std::format("{}{}@({:.1f},{:.1f},{:.1f})", shown == 0 ? "" : ", ", e.mesh, e.at[0], e.at[1], e.at[2]);
+                            ++shown;
+                        }
                     }
-                    diag::info(std::format("dxr: env-cube reflective instances: {} ({}{})", state->envInstances.size(), list,
-                                           state->envInstances.size() > 8 ? ", ..." : ""));
+                    diag::info(std::format("dxr: env-cube reflective instances: {} ({}{}){}", state->envInstances.size(), list,
+                                           state->envInstances.size() > 8 ? ", ..." : "", mirrors.empty() ? "" : "; mirror: " + mirrors));
                 }
             }
         }
@@ -3124,7 +3415,7 @@ struct NativeDxrRenderer::Impl {
     // Records one complete frame into `cmd`: the clear, the sky, the frame plan's opaque list, the
     // terrain, the layered list, then the UI sprites (or the diagnostic pattern when there is
     // neither a scene to draw nor a sprite to show).
-    void recordFrame(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+    void recordFrame(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE rtv, ID3D12Resource* colour,
                      D3D12_CPU_DESCRIPTOR_HANDLE dsv, ID3D12Resource* depth, UINT w, UINT h, const Camera& camera) {
         const float clear[4] = {r.clear_[0], r.clear_[1], r.clear_[2], 1.0f};
         cmd->ClearRenderTargetView(rtv, clear, 0, nullptr);
@@ -3260,6 +3551,7 @@ struct NativeDxrRenderer::Impl {
                     std::memcpy(mat.envCube, u.fragment.envCube, sizeof mat.envCube);
                     mat.gi[0] = giOn && aoStrength > 0.0f ? aoStrength : 0.0f;
                     mat.gi[1] = giOn ? 1.0f : 0.0f;
+                    mat.gi[2] = giOn && d.material && d.material->mirror ? 1.0f : 0.0f;
                     const UINT64 offset = static_cast<UINT64>(idx) * kDrawConstantStride;
                     std::memcpy(drawConstantsMapped + offset, &u.vertex.frame, sizeof(VertexUniforms));
                     std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
@@ -3284,8 +3576,8 @@ struct NativeDxrRenderer::Impl {
                 cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 // Table 4: this frame's sun visibility (or the white stand-in when shadows are off).
                 cmd->SetGraphicsRootDescriptorTable(4, srvGpu(sunOn ? kSrvSunMask : kSrvWhite));
-                // Table 6: this frame's ray-traced ambient visibility and reflection colour.
-                cmd->SetGraphicsRootDescriptorTable(6, srvGpu(giOn ? kSrvAo : kSrvWhite));
+                // Table 6: this frame's ray-traced ambient visibility (or the white stand-in when it wasn't computed).
+                cmd->SetGraphicsRootDescriptorTable(6, srvGpu(giAoSrvValid ? kSrvAo : kSrvWhite));
                 for (const Draw& d : list) {
                     if (skipped(d)) {
                         continue;
@@ -3308,10 +3600,9 @@ struct NativeDxrRenderer::Impl {
                 writeList(opaque);
                 writeList(layers);
                 if (raysOk) {
-                    recordRayPasses(r, cmd, view.viewProjection, camera.eye, w, h, sunView ? &*sunView : nullptr, sunOn, giOn, casters.size(), opaque,
-                                    drawSamplers, depth, dsv, rtv);
+                    recordPreSceneRays(r, cmd, view.viewProjection, camera.eye, w, h, sunView ? &*sunView : nullptr, sunOn, giOn, casters.size(),
+                                       opaque, drawSamplers, depth, dsv, rtv);
                     drewSun = sunOn;
-                    drewGi = giOn;
                     drewAo = giOn && aoStrength > 0.0f;
                 }
                 drawList(opaque, 0);
@@ -3337,6 +3628,10 @@ struct NativeDxrRenderer::Impl {
                 }
                 drawList(layers, 1);
                 draws = index;
+                if (raysOk && giOn) {
+                    recordReflectionPass(r, cmd, view.viewProjection, camera.eye, w, h, depth, colour, rtv, dsv);
+                    drewGi = true;
+                }
             }
         }
         if (haveSprites) {
@@ -3509,7 +3804,7 @@ struct NativeDxrRenderer::Impl {
         transition(cmd, windowDepth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += static_cast<SIZE_T>(index) * rtvDescriptorSize;
-        recordFrame(r, cmd, rtv, dsvHeap->GetCPUDescriptorHandleForHeapStart(), windowDepth.Get(), width, height, camera);
+        recordFrame(r, cmd, rtv, backBuffer.Get(), dsvHeap->GetCPUDescriptorHandleForHeapStart(), windowDepth.Get(), width, height, camera);
         transition(cmd, windowDepth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
         transition(cmd, backBuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
         if (FAILED(list->Close())) {
@@ -3628,7 +3923,7 @@ struct NativeDxrRenderer::Impl {
         device->CreateRenderTargetView(target.Get(), nullptr, rtv);
         transition(cmd, target.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(cmd, depth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        recordFrame(r, cmd, rtv, dsv, depth.Get(), w, h, camera);
+        recordFrame(r, cmd, rtv, target.Get(), dsv, depth.Get(), w, h, camera);
         transition(cmd, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
         transition(cmd, target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION src{};
@@ -3674,8 +3969,8 @@ struct NativeDxrRenderer::Impl {
             info.drain("shutdown");
         }
         if (sunFrames > 0 || giFrames > 0) {
-            diag::info(std::format("dxr: rays: {} sun frames, {} reflection/AO frames ({} with AO), {} TLAS builds of {} instances, {} BLAS built",
-                                   sunFrames, giFrames, giAoFrames, sunTlasBuilds, tlasInstances, sunBlasTotal));
+            diag::info(std::format("dxr: rays: {} sun frames, {} reflection frames, {} AO frames, {} TLAS builds of {} instances, {} BLAS built",
+                                   sunFrames, giReflFrames, giAoFrames, sunTlasBuilds, tlasInstances, sunBlasTotal));
         }
         if (framesPresented > 0 && presentEndNs > presentStartNs) {
             const double seconds = static_cast<double>(presentEndNs - presentStartNs) / 1e9;
@@ -3717,13 +4012,24 @@ struct NativeDxrRenderer::Impl {
         giRootSignature.Reset();
         sceneGbuffer.Reset();
         sceneGbufferSolid.Reset();
+        compositePipeline.Reset();
+        compositeRootSignature.Reset();
         gbufferTarget.Reset();
+        gbufferTarget2.Reset();
         giAo.Reset();
         giRefl.Reset();
+        colourCopy.Reset();
+        giAoConstants.Reset();
+        giReflConstants.Reset();
+        giAoConstantsMapped = nullptr;
+        giReflConstantsMapped = nullptr;
         giRtvHeap.Reset();
+        giRtvDescriptorSize = 0;
         giWidth = 0;
         giHeight = 0;
+        giAoSrvValid = false;
         gbufferState = giAoState = giReflState = D3D12_RESOURCE_STATE_COMMON;
+        colourCopyState = D3D12_RESOURCE_STATE_COMMON;
         list4.Reset();
         asList.Reset();
         asAllocator.Reset();

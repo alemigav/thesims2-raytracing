@@ -1,10 +1,13 @@
 // M6 native D3D12: the geometry pre-pass pixel shader (ps_6_0, entry main).
-// Drawn over the opaque list into the depth buffer and the screen-sized G-buffer before the ray
-// passes read them: xyz the unit world-space vertex normal (as drawn; the ray generator turns it
-// toward the camera, so winding and inward normals don't flip the hemisphere), w 1 when the
-// material reflects an environment cube (so the ray generator traces a reflection for it), 0
-// otherwise. Discards the same wall-mask holes and alpha-tested texels as the scene shader, so the
-// pre-pass and the scene pass agree on what is where.
+// Drawn over the opaque list into the depth buffer and two screen-sized G-buffer targets before the
+// ray passes read them:
+//   Target0: xyz the unit world-space vertex normal (as drawn; the ray generator turns it toward the
+//            camera, so winding and inward normals don't flip the hemisphere), w 1 when the pixel
+//            reflects (an environment-cube material or a mirror), 0 otherwise.
+//   Target1: rgb the reflection's colour scale: the material's env-cube colour, or white for a
+//            mirror (which the scene shader draws black and the composite fills with its reflection).
+// Discards the same wall-mask holes and alpha-tested texels as the scene shader, so the pre-pass and
+// the scene pass agree on what is where.
 Texture2D<float4> baseTexture : register(t0, space0);
 SamplerState baseSampler : register(s0, space0);
 Texture2D<float4> maskTexture : register(t4, space0);
@@ -23,6 +26,7 @@ cbuffer Material : register(b1) {
     float4 sunWorld;
     float4 wallMask;       // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
     float4 envCube;        // rgb: the environment cube's colour scale, w: 1 when the material reflects it
+    float4 gi;             // x: AO strength, y: reflections drawn, z: 1 for a mirror glass, w: unused
 };
 
 // The same input signature as the scene pixel shader (so the stage registers line up with what
@@ -35,7 +39,12 @@ struct PSInput {
     float alpha : TEXCOORD2;
 };
 
-float4 main(PSInput input) : SV_Target {
+struct PSOut {
+    float4 normal : SV_Target0;
+    float4 reflect : SV_Target1;
+};
+
+PSOut main(PSInput input) {
     const float2 uv = input.uv * uvTile.xy + input.uv.yx * float2(extra.x, extra.y) + uvTile.zw;
     if (wallMask.x > 0.5) {
         const float2 maskUv = float2(wallMask.y > 0.5 ? 1 - uv.x : uv.x, uv.y);
@@ -51,5 +60,10 @@ float4 main(PSInput input) : SV_Target {
     }
     const float length2 = dot(input.normal, input.normal);
     const float3 n = length2 > 1e-12 ? input.normal * rsqrt(length2) : float3(0.0, 0.0, 1.0);
-    return float4(n, envCube.w);
+    const bool mirror = gi.z > 0.5;
+    const bool cube = envCube.w > 0.5;
+    PSOut o;
+    o.normal = float4(n, mirror || cube ? 1.0 : 0.0);
+    o.reflect = float4(mirror ? float3(1.0, 1.0, 1.0) : envCube.rgb, 0.0);
+    return o;
 }
