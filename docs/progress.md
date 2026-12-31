@@ -66,6 +66,16 @@ First interactive play session with the native backend (`--renderer dxr`, isolat
 11. T23 — M10: dynamic and animated geometry (skinned Sims, moving objects, doors/windows, dynamic lights, day/night, terrain/water updates, transitions, cutaway visibility)
 12. T24 — M11: optimization and release hardening (timestamps, AS caching, scaling for 3440x1440 and up, device loss/resize/shutdown, fallback, settings)
 
+## Path-tracing compatibility rules (standing directive from the user)
+
+Every new task is built so that it can evolve into full path tracing (M9) without being rewritten:
+
+- **One ray path.** Surfaces that need ray-traced shading (env-cube reflections, mirrors, water, later specular materials) go through the shared GI ray library (`dxr_gi.hlsl`), the same TLAS / instance draw table / closest-hit opacity test (`GiHit`), not through separate screen-space passes or SDL-style mirrored render targets. Per-hit shading stays a function of surface parameters (material colour now; albedo/roughness/emissive from the M7 metadata later) so the same closest-hit can serve direct rays, bounces and path-traced sampling.
+- **HDR buffers, no destructive filters.** Raw ray visibility and radiance live in float/linear buffers (`giAo`, `giRefl`, colour copy) separate from display composition; there are no spatial-only blurs baked in (a spatial AO blur was prototyped and dropped — denoising/temporal accumulation belongs to M8 with proper guides).
+- **Guides for reconstruction.** Depth, world normals, reflection flags/scale and the colour copy are kept as separate targets: they are the guide inputs M8 (and later path-traced denoising) needs for motion/disocclusion/normal-based filtering.
+- **World-space reconstruction first.** Hit shading reconstructs world position/normal from depth + the G-buffer and traces against the TLAS; the screen-space colour lookup is an explicit fallback/accelerator, not the architecture.
+- **Transparency in the hit test.** Cut-out and wall-mask opacity are already evaluated in the shared closest-hit; blended/water opacity and refraction should join it there (so reflection/refraction rays and later path tracing reuse the same test) rather than only in raster passes.
+
 ## Next smallest task
 
 T14 — water pass: pond/pool/sea surfaces with ray-traced water reflections (the blended-list pass from T15 now draws everything around them; 2 water draws still skipped). Then T19 neighborhood view, T16 terrain in the TLAS, T17 specular category, T18 reflection depth. Denoising stays with M8/T21. See task list T13–T24 and engineering prompt §9.
