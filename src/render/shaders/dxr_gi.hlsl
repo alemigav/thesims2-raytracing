@@ -195,6 +195,15 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
     const float4 c = Draws[inst * 5 + 2];
     const float4 d = Draws[inst * 5 + 3];
     const float4 e = Draws[inst * 5 + 4];
+    if (((uint)c.z & 8u) != 0u) {
+        // T16: the terrain grid (its vertices are the terrain pass's layout, not MeshPack's): always
+        // opaque, an up normal, and its ground colour from row e for the flat fallback.
+        p.t = RayTCurrent();
+        p.opaque = 1u;
+        const float facing = abs(dot(float3(0.0, 0.0, 1.0), normalize(sunDirection.xyz)));
+        p.colour = float4(e.rgb * (ambient.rgb + sunColor.rgb * facing), 1.0);
+        return;
+    }
     const uint tri = PrimitiveIndex();
     const uint base = (uint)a.y + tri * 3;
     const uint i0 = (uint)a.x + Indices[base + 0];

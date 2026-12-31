@@ -101,6 +101,13 @@ void ShadowHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) {
     const float4 b = Draws[inst * 5 + 1];
     const float4 c = Draws[inst * 5 + 2];
     const float4 d = Draws[inst * 5 + 3];
+    const uint hitFlags = (uint)c.z;
+    if ((hitFlags & 8u) != 0u) {
+        // T16: the terrain grid: always opaque, no cut-outs (its vertices are not MeshPack's).
+        p.t = RayTCurrent();
+        p.opaque = 1u;
+        return;
+    }
     const uint tri = PrimitiveIndex();
     const uint base = (uint)a.y + tri * 3;
     const uint i0 = (uint)a.x + Indices[base + 0];
@@ -119,7 +126,7 @@ void ShadowHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) {
     const float alphaIn = alpha0 * w0 + alpha1 * w1 + alpha2 * w2;
     // As sun_caster.frag.hlsl: the texture coordinates times the tile, turned, plus the offset.
     const float2 uv = uvIn * a.zw + uvIn.yx * d.xy + b.xy;
-    const uint flags = (uint)c.z;
+    const uint flags = hitFlags;
     bool opaque = true;
     const int maskSlice = (int)(c.y + 0.5) - 1;
     if ((flags & 2u) != 0u && maskSlice >= 0) {

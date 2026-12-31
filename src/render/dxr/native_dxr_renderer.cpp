@@ -285,6 +285,12 @@ struct NativeDxrRenderer::SceneState {
     D3D12_INDEX_BUFFER_VIEW terrainIndexView{};
     unsigned terrainIndexCount = 0;
     ComPtr<ID3D12Resource> terrainPaintsTex, terrainAlphasTex, terrainCellsTex, terrainLightTex, terrainGradientTex;
+    // T16: the terrain grid in the ray scene: its vertex count and the one BLAS built for it on the
+    // first ray frame (its vertices are the terrain pass's 8-float layout, not MeshPack's).
+    std::uint32_t terrainVertexCount = 0;
+    ComPtr<ID3D12Resource> terrainBlasBuffer;
+    UINT64 terrainBlasAddress = 0;
+    bool terrainBlasTried = false;
 
     // T19: the neighborhood's roads (a quad per road tile, its texture blended over the terrain and
     // multiplied by the terrain's light map) and the lots' imposters (flat models of each lot's
@@ -2622,16 +2628,82 @@ struct NativeDxrRenderer::Impl {
         }
     }
 
+    // T16: builds the terrain grid's BLAS once per scene state. Its vertices are the terrain pass's
+    // 8-float layout (position, normal, grid coordinates), so it has a geometry description of its
+    // own; the hit shaders recognise its instance by the draw table's flag bit 8 and never fetch
+    // MeshPack vertices for it.
+    bool buildTerrainBlas(SceneState& state) {
+        state.terrainBlasTried = true;
+        if (!device5 || !asAllocator || !asList || !state.terrainVertexBuffer || !state.terrainIndexBuffer || !waitForGpu()) {
+            return false;
+        }
+        D3D12_RAYTRACING_GEOMETRY_DESC g{};
+        g.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        g.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        g.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+        g.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        g.Triangles.IndexCount = state.terrainIndexCount;
+        g.Triangles.VertexCount = state.terrainVertexCount;
+        g.Triangles.IndexBuffer = state.terrainIndexBuffer->GetGPUVirtualAddress();
+        g.Triangles.VertexBuffer.StartAddress = state.terrainVertexBuffer->GetGPUVirtualAddress();
+        g.Triangles.VertexBuffer.StrideInBytes = kTerrainFloats * sizeof(float);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in{};
+        in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        in.NumDescs = 1;
+        in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        in.pGeometryDescs = &g;
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+        device5->GetRaytracingAccelerationStructurePrebuildInfo(&in, &info);
+        if (info.ResultDataMaxSizeInBytes == 0) {
+            return false;
+        }
+        ComPtr<ID3D12Resource> result, scratch;
+        if (!makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, result, "terrain BLAS") ||
+            !makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, std::max<std::uint64_t>(info.ScratchDataSizeInBytes, 256), D3D12_RESOURCE_STATE_COMMON,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, scratch, "terrain BLAS scratch")) {
+            return false;
+        }
+        if (FAILED(asAllocator->Reset()) || FAILED(asList->Reset(asAllocator.Get(), nullptr))) {
+            return false;
+        }
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC b{};
+        b.DestAccelerationStructureData = result->GetGPUVirtualAddress();
+        b.Inputs = in;
+        b.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+        asList->BuildRaytracingAccelerationStructure(&b, 0, nullptr);
+        uavBarrier(asList.Get(), result.Get());
+        uavBarrier(asList.Get(), scratch.Get());
+        if (FAILED(asList->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[] = {asList.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        if (!waitForGpu() || !checkRemoved("after the terrain BLAS")) {
+            return false;
+        }
+        state.terrainBlasBuffer = result;
+        state.terrainBlasAddress = result->GetGPUVirtualAddress();
+        state.blasBytes += info.ResultDataMaxSizeInBytes;
+        sunBlasTotal += 1;
+        diag::info(std::format("dxr: rays: terrain BLAS built ({} triangles, {:.2f} MB)", state.terrainIndexCount / 3,
+                               static_cast<double>(info.ResultDataMaxSizeInBytes) / 1.0e6));
+        return true;
+    }
+
     // Everything a ray frame needs before its command list records the passes: the sun mask, the
     // G-buffer/AO/reflection targets, the cut-out array, the TLAS room, the instances' BLASes and the
     // per-instance instance / draw tables. The ray instances are the sun casters when sun shadows are
-    // drawn, otherwise the opaque list's draws (M6: reflections and AO without sun shadows).
+    // drawn, otherwise the opaque list's draws (M6: reflections and AO without sun shadows). T16: the
+    // terrain grid is always one more instance (when the scene has one).
     bool prepareRayScene(NativeDxrRenderer& r, UINT w, UINT h, const std::vector<Draw>& casters) {
         if (casters.empty() || !r.scene_) {
             return false;
         }
         SceneState& state = *r.scene_;
-        if (!ensureSunMask(w, h) || !ensureCutoutArray(state) || !ensureShadowUpload(static_cast<UINT>(casters.size()))) {
+        // T16: one extra slot for the terrain grid's instance.
+        if (!ensureSunMask(w, h) || !ensureCutoutArray(state) || !ensureShadowUpload(static_cast<UINT>(casters.size()) + 1)) {
             return false;
         }
         // GI targets are best effort: without them the rays still run for the sun shadows.
@@ -2651,6 +2723,14 @@ struct NativeDxrRenderer::Impl {
         if (!missing.empty() && !buildBlas(state, missing)) {
             return false;
         }
+        // T16: the terrain grid's BLAS (built once), so hills, the ground and pond beds block sun and
+        // AO rays and show up in reflections as one more TLAS instance.
+        const bool terrainGrid = state.hasTerrain && state.terrainVertexCount > 0 && state.terrainIndexCount > 0 && state.terrainVertexBuffer &&
+                                 state.terrainIndexBuffer;
+        if (terrainGrid && !state.terrainBlasTried && !buildTerrainBlas(state)) {
+            diag::warnOnce("dxr: the terrain grid could not be added to the ray scene");
+        }
+        const bool terrainRay = terrainGrid && state.terrainBlasAddress != 0;
         // The TLAS and the per-caster tables only change when the caster draws do: a static frame
         // reuses the ones already uploaded.
         std::uint64_t signature = 1469598103934665603ull;
@@ -2666,20 +2746,23 @@ struct NativeDxrRenderer::Impl {
         mixValue(sceneBits);
         const std::size_t casterCount = casters.size();
         mixValue(casterCount);
+        const std::uint8_t terrainFlag = terrainRay ? 1 : 0;
+        mixValue(terrainFlag);
         for (const Draw& d : casters) {
             mixValue(d.instance);
             mixValue(d.primitive);
             mixValue(d.material);
             mix(d.instance->transform.m.data(), sizeof(float) * 12);
         }
-        if (tlasValid && signature == tlasSignature && tlasInstances == casters.size() && shadowInstancesMapped != nullptr &&
+        const UINT instanceCount = static_cast<UINT>(casters.size()) + (terrainRay ? 1u : 0u);
+        if (tlasValid && signature == tlasSignature && tlasInstances == instanceCount && shadowInstancesMapped != nullptr &&
             shadowDrawsMapped != nullptr) {
             sunTlasDirty = false;
             return true;
         }
         sunTlasDirty = true;
         tlasSignature = signature;
-        tlasInstances = static_cast<UINT>(casters.size());
+        tlasInstances = instanceCount;
         tlasValid = true;
         for (std::size_t i = 0; i < casters.size(); ++i) {
             const Draw& d = casters[i];
@@ -2734,6 +2817,25 @@ struct NativeDxrRenderer::Impl {
             } else {
                 sd.e[0] = sd.e[1] = sd.e[2] = 1.0f;
             }
+        }
+        // T16: the terrain grid as the last instance: identity transform, an opaque hit with no
+        // cut-outs (flag bit 8 in the draw table) and a grass-ground colour for the flat fallback.
+        if (terrainRay) {
+            const UINT ti = static_cast<UINT>(casters.size());
+            D3D12_RAYTRACING_INSTANCE_DESC& desc = shadowInstancesMapped[ti];
+            std::memset(&desc, 0, sizeof desc);
+            desc.Transform[0][0] = desc.Transform[1][1] = desc.Transform[2][2] = 1.0f;
+            desc.InstanceID = ti;
+            desc.InstanceMask = 0x01;
+            desc.InstanceContributionToHitGroupIndex = 0;
+            desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+            desc.AccelerationStructure = state.terrainBlasAddress;
+            ShadowDraw& sd = shadowDrawsMapped[ti];
+            std::memset(&sd, 0, sizeof sd);
+            sd.c[2] = 8.0f;  // flags bit 3: the terrain grid
+            sd.e[0] = 0.33f;
+            sd.e[1] = 0.40f;
+            sd.e[2] = 0.22f;
         }
         return true;
     }
@@ -3436,6 +3538,7 @@ struct NativeDxrRenderer::Impl {
                 state->hasTerrain = true;
                 state->terrainVertices = grid.vertices;
                 state->terrainIndices = grid.indices;
+                state->terrainVertexCount = static_cast<std::uint32_t>(grid.vertices.size() / kTerrainFloats);
                 state->terrainPaints = static_cast<std::uint32_t>(t.paints());
                 state->terrainAlphaSize = t.alphaSize;
                 state->terrainCellsX = t.cellsX;
