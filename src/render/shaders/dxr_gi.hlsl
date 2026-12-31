@@ -6,19 +6,23 @@
 //    AoOut[pixel] = fraction of rays that saw the sky (1 = open). Any closest hit blocks except a
 //    transparent cut-out texel or wall-mask hole, which the ray passes through (stackless retrace,
 //    closest-hit only: no any-hit shaders anywhere).
-//  - after the scene draws (extra.y > 0.5, params.z == 0): reflections. One mirror ray per pixel the
-//    G-buffer marked reflective; transparent cut-out texels and wall-mask holes are retraced past;
-//    the opaque hit's pixel in the frame's rendered colour (ColourTexture, the screen copy taken
-//    before the pass) is used when the hit lies on the visible surface there, else the hit is shaded
-//    flat (material colour times the sun facing it and an ambient light); a miss samples the sky
-//    cube. Writes ReflOut[pixel] = rgb radiance (the composite pass scales it by the surface's
-//    reflection scale: the material's env-cube colour, or 1 for a mirror).
+//  - after the scene draws (extra.y > 0.5, params.z == 0): reflections. One mirror ray per
+//    reflective pixel (the G-buffer's flag; everything else leaves at once without loading depth).
+//    Transparent cut-out texels and wall-mask holes are retraced past; a mirror glass (flag bit 16)
+//    reflects the ray again from its own normal, up to three bounces inside the same loop (no
+//    recursion, payload only); an opaque hit takes its colour from the frame's rendered colour copy
+//    when it is the visible surface at its projected pixel, otherwise it is shaded here: material
+//    colour times its texture when the cut-out array holds it, times the sun (facing, and the frame's
+//    sun mask where the hit projects on screen) and the ambient light; a miss samples the sky cube.
+//    Writes ReflOut[pixel] = rgb radiance (the composite pass scales it by the surface's reflection
+//    scale: the material's env-cube colour, 1 for a mirror, or the specular weight).
 //
 // Vertex stream: MeshPack's 17 floats per vertex (see dxr_sun.hlsl).
 // Draw table per ray instance (5 float4 rows, written by the renderer):
 //   a = (firstVertex, firstIndex, uvTile.x, uvTile.y)
 //   b = (uvTile.z, uvTile.w, alphaRef, material colour alpha)
-//   c = (cut-out slice + 1, wall-mask slice + 1, flags, hair flag)   flags: 1 texture, 2 wall mask, 4 mask mirrored
+//   c = (cut-out slice + 1, wall-mask slice + 1, flags, hair flag)
+//       flags: 1 texture, 2 wall mask, 4 mask mirrored, 8 terrain grid, 16 mirror glass
 //   d = (turn u, turn v, 0, 0)
 //   e = (material colour rgb, 0)
 
@@ -31,6 +35,7 @@ StructuredBuffer<float4> Draws : register(t5, space0);
 Texture2D<float4> GbufferTexture : register(t6, space0);  // xyz: world normal, w: 1 when reflective
 TextureCube<float4> SkyCube : register(t7, space0);
 Texture2D<float4> ColourTexture : register(t8, space0);   // the frame's rendered colour copy (reflection pass)
+Texture2D<float> SunMaskTexture : register(t9, space0);   // the frame's sun visibility (white when sun rays are off)
 RWTexture2D<unorm float> AoOut : register(u0, space0);
 RWTexture2D<float4> ReflOut : register(u1, space0);
 SamplerState linearWrap : register(s0);   // linear, wrap (cut-out textures, sky cube)
@@ -46,12 +51,13 @@ cbuffer Gi : register(b1, space0) {
     float4 params;        // x: AO rays, y: AO radius, z: 1 when AO is computed, w: most cut-out retraces
     float4 extra;         // x: 1 when the sky cube is bound, y: 1 when reflections are computed, z: the AO pass's downscale (1 or 2)
     float4 screen;        // xy: the full target's size in pixels
+    float4 sunExtra;      // x: 1 when the frame's sun mask holds ray-traced sun visibility
 };
 
 struct GiPayload {
-    float4 colour;  // rgb: the shaded colour of the last opaque hit
-    float t;        // hit distance, 0 on a miss
-    uint opaque;    // 1 when the hit reads as opaque, 0 when the ray passes through a cut-out
+    float4 colour;   // rgb: the shaded colour of the last opaque hit
+    float4 normalT;  // xyz: a mirror hit's world normal; w: hit distance t, 0 on a miss
+    uint opaque;     // 1 shaded opaque hit, 2 mirror surface (bounce), 0 miss or cut-out pass-through
 };
 
 [shader("raygeneration")]
@@ -70,6 +76,10 @@ void RayGen() {
     }
     if (reflPass) {
         ReflOut[id] = float4(0.0, 0.0, 0.0, 1.0);
+        // Cheap exit: a pixel the G-buffer did not mark reflective never loads depth or traces.
+        if (GbufferTexture.Load(int3(id, 0)).w < 0.5) {
+            return;
+        }
     }
     const float depth = DepthTexture.Load(int3(full, 0));
     if (depth <= 0.0) {
@@ -112,16 +122,16 @@ void RayGen() {
                 ray.Direction = dir;
                 ray.TMin = tMin;
                 ray.TMax = params.y;
-                GiPayload p = { float4(0.0, 0.0, 0.0, 0.0), 0.0, 0u };
+                GiPayload p = { float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), 0u };
                 TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 0, 0, 0, ray, p);
-                if (p.t <= 0.0) {
+                if (p.normalT.w <= 0.0) {
                     break;  // nothing more along this sample
                 }
                 if (p.opaque != 0u) {
                     blocked = true;
                     break;
                 }
-                tMin = p.t + 1e-3;  // a cut-out texel or a wall-mask hole: keep going past it
+                tMin = p.normalT.w + 1e-3;  // a cut-out texel or a wall-mask hole: keep going past it
             }
             if (!blocked) {
                 ++open;
@@ -130,51 +140,67 @@ void RayGen() {
         AoOut[id] = (float)open / (float)sampleCount;
     }
 
-    if (extra.y > 0.5 && gb.w > 0.5) {
+    if (reflPass && gb.w > 0.5) {
         const float3 v = normalize(eye.xyz - pos);
-        const float3 dir = normalize(reflect(-v, n));
-        const float3 origin = pos + n * sunDirection.w;
+        float3 dir = normalize(reflect(-v, n));
+        float3 origin = pos + n * sunDirection.w;
         const float3 sky = extra.x > 0.5 ? SkyCube.SampleLevel(linearWrap, dir, 0).rgb : ambient.rgb;
         float3 colour = sky;
         float tMin = 1e-3;
+        int bounces = 0;
         for (int iter = 0; iter < maxRetrace; ++iter) {
             RayDesc ray;
             ray.Origin = origin;
             ray.Direction = dir;
             ray.TMin = tMin;
             ray.TMax = 10000.0;
-            GiPayload p = { float4(0.0, 0.0, 0.0, 0.0), 0.0, 0u };
+            GiPayload p = { float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), 0u };
             TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 0, 0, 0, ray, p);
-            if (p.t <= 0.0) {
-                colour = sky;
+            if (p.normalT.w <= 0.0) {
+                colour = extra.x > 0.5 ? SkyCube.SampleLevel(linearWrap, dir, 0).rgb : ambient.rgb;
                 break;
             }
-            if (p.opaque != 0u) {
-                // The hit's colour from the frame just rendered, when the hit is the visible surface at
-                // its pixel (projected into the view and checked against the depth buffer).
-                bool seen = false;
-                const float3 hitPos = origin + dir * p.t;
-                const float4 clip = mul(viewProjection, float4(hitPos, 1.0));
-                if (clip.w > 1e-4) {
-                    const float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 1.0 - (clip.y / clip.w * 0.5 + 0.5));
-                    if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0) {
-                        const int2 px = int2(uv * screen.xy);
-                        const float hitDepth = clip.z / clip.w;
-                        const float sceneDepth = DepthTexture.Load(int3(px, 0));
-                        // Reversed-Z: the buffer holds the nearest surface, so the hit is visible when
-                        // nothing nearer stands over it.
-                        if (sceneDepth <= hitDepth + 0.002) {
-                            colour = ColourTexture.Load(int3(px, 0)).rgb;
-                            seen = true;
-                        }
+            if (p.opaque == 0u) {
+                tMin = p.normalT.w + 2e-3;  // a cut-out texel or a wall-mask hole: keep going past it
+                continue;
+            }
+            if (p.opaque == 2u) {
+                // A mirror glass: reflect again from its world normal, in this same loop.
+                if (++bounces > 3) {
+                    colour = ambient.rgb;
+                    break;
+                }
+                const float3 hitPos = origin + dir * p.normalT.w;
+                const float3 mirrorN = normalize(p.normalT.xyz);
+                dir = normalize(reflect(dir, mirrorN));
+                origin = hitPos + mirrorN * sunDirection.w;
+                tMin = 1e-3;
+                continue;
+            }
+            // The hit's colour from the frame just rendered, when the hit is the visible surface at
+            // its pixel (projected into the view and checked against the depth buffer).
+            bool seen = false;
+            const float hitT = p.normalT.w;
+            const float3 hitPos = origin + dir * hitT;
+            const float4 clip = mul(viewProjection, float4(hitPos, 1.0));
+            if (clip.w > 1e-4) {
+                const float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 1.0 - (clip.y / clip.w * 0.5 + 0.5));
+                if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0) {
+                    const int2 px = int2(uv * screen.xy);
+                    const float hitDepth = clip.z / clip.w;
+                    const float sceneDepth = DepthTexture.Load(int3(px, 0));
+                    // Reversed-Z: the buffer holds the nearest surface, so the hit is visible when
+                    // nothing nearer stands over it.
+                    if (sceneDepth <= hitDepth + 0.002) {
+                        colour = ColourTexture.Load(int3(px, 0)).rgb;
+                        seen = true;
                     }
                 }
-                if (!seen) {
-                    colour = p.colour.rgb;
-                }
-                break;
             }
-            tMin = p.t + 2e-3;  // a cut-out texel or a wall-mask hole: keep going past it
+            if (!seen) {
+                colour = p.colour.rgb;
+            }
+            break;
         }
         ReflOut[id] = float4(colour, 1.0);
     }
@@ -182,7 +208,7 @@ void RayGen() {
 
 [shader("miss")]
 void Miss(inout GiPayload p) {
-    p.t = 0.0;
+    p.normalT = float4(0.0, 0.0, 0.0, 0.0);
     p.opaque = 0u;
     p.colour = float4(0.0, 0.0, 0.0, 0.0);
 }
@@ -195,10 +221,11 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
     const float4 c = Draws[inst * 5 + 2];
     const float4 d = Draws[inst * 5 + 3];
     const float4 e = Draws[inst * 5 + 4];
-    if (((uint)c.z & 8u) != 0u) {
+    const uint flags = (uint)c.z;
+    if ((flags & 8u) != 0u) {
         // T16: the terrain grid (its vertices are the terrain pass's layout, not MeshPack's): always
         // opaque, an up normal, and its ground colour from row e for the flat fallback.
-        p.t = RayTCurrent();
+        p.normalT = float4(0.0, 0.0, 1.0, RayTCurrent());
         p.opaque = 1u;
         const float facing = abs(dot(float3(0.0, 0.0, 1.0), normalize(sunDirection.xyz)));
         p.colour = float4(e.rgb * (ambient.rgb + sunColor.rgb * facing), 1.0);
@@ -222,7 +249,6 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
     const float alphaIn = alpha0 * w0 + alpha1 * w1 + alpha2 * w2;
     // As sun_caster.frag.hlsl: the texture coordinates times the tile, turned, plus the offset.
     const float2 uv = uvIn * a.zw + uvIn.yx * d.xy + b.xy;
-    const uint flags = (uint)c.z;
     bool opaque = true;
     const int maskSlice = (int)(c.y + 0.5) - 1;
     if ((flags & 2u) != 0u && maskSlice >= 0) {
@@ -230,25 +256,53 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
         opaque = CutoutTextures.SampleLevel(linearClamp, float3(maskUv, (float)maskSlice), 0).a >= 0.5;
     }
     const float least = b.z;  // the least alpha drawn: Material::alphaReference for masked materials
-    if (opaque && least > 0.0) {
-        const int slice = (int)(c.x + 0.5) - 1;
-        const float texAlpha =
-            (flags & 1u) != 0u && slice >= 0 ? CutoutTextures.SampleLevel(linearWrap, float3(uv, (float)slice), 0).a : 1.0;
-        opaque = b.w * alphaIn * texAlpha >= least;
+    const int slice = (int)(c.x + 0.5) - 1;
+    const bool textured = (flags & 1u) != 0u && slice >= 0;
+    float3 texRgb = float3(1.0, 1.0, 1.0);
+    if (textured) {
+        const float4 texel = CutoutTextures.SampleLevel(linearWrap, float3(uv, (float)slice), 0);
+        texRgb = texel.rgb;
+        if (opaque && least > 0.0) {
+            // See-through hair's dither is not ported: the cut applies to every texel of a masked caster.
+            opaque = b.w * alphaIn * texel.a >= least;
+        }
+    } else if (opaque && least > 0.0) {
+        opaque = b.w * alphaIn >= least;
     }
-    p.t = RayTCurrent();
-    p.opaque = opaque ? 1u : 0u;
+    p.normalT = float4(0.0, 0.0, 0.0, RayTCurrent());
     if (!opaque) {
+        p.opaque = 0u;
         p.colour = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    // Flat shading fallback: the surface's material colour times the sun (when it faces it) and the
-    // ambient light. Its vertex normal goes to the world by the instance's rotation.
+    // The hit's world normal (vertex normals through the instance's rotation).
     const float3 n0 = float3(Vertices[i0 * 17 + 3], Vertices[i0 * 17 + 4], Vertices[i0 * 17 + 5]);
     const float3 n1 = float3(Vertices[i1 * 17 + 3], Vertices[i1 * 17 + 4], Vertices[i1 * 17 + 5]);
     const float3 n2 = float3(Vertices[i2 * 17 + 3], Vertices[i2 * 17 + 4], Vertices[i2 * 17 + 5]);
     const float3 nObj = n0 * w0 + n1 * w1 + n2 * w2;
     const float3 nWorld = normalize(mul(ObjectToWorld3x4(), float4(nObj, 0.0)).xyz);
+    if ((flags & 16u) != 0u) {
+        // A mirror glass: the ray generator reflects again from this normal (bounces stay in its loop).
+        p.normalT = float4(nWorld, RayTCurrent());
+        p.opaque = 2u;
+        p.colour = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    // Flat shading fallback for an off-screen or occluded hit: the material's colour times its
+    // texture where the cut-out array carries it, times the sun (facing, and the frame's sun mask
+    // where the hit projects on screen) and the ambient light.
+    const float3 hitPos = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
+    float sunSeen = 1.0;
+    if (sunExtra.x > 0.5) {
+        const float4 clip = mul(viewProjection, float4(hitPos, 1.0));
+        if (clip.w > 1e-4) {
+            const float2 suv = float2(clip.x / clip.w * 0.5 + 0.5, 1.0 - (clip.y / clip.w * 0.5 + 0.5));
+            if (suv.x >= 0.0 && suv.x < 1.0 && suv.y >= 0.0 && suv.y < 1.0) {
+                sunSeen = SunMaskTexture.Load(int3(int2(suv * screen.xy), 0));
+            }
+        }
+    }
     const float facing = abs(dot(nWorld, normalize(sunDirection.xyz)));  // two-sided, as the fallback light is
-    p.colour = float4(e.rgb * (ambient.rgb + sunColor.rgb * facing), 1.0);
+    p.opaque = 1u;
+    p.colour = float4(e.rgb * texRgb * (ambient.rgb + sunColor.rgb * facing * sunSeen), 1.0);
 }

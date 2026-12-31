@@ -194,8 +194,9 @@ struct alignas(16) GiConstants {
     float params[4];           // x: AO rays, y: AO radius in world units, z: 1 when AO is computed, w: most cut-out retraces
     float extra[4];            // x: 1 when the sky cube is bound, y: 1 when reflections are computed
     float screen[4];           // xy: the target's size in pixels
+    float sunExtra[4];         // T18: x: 1 when the frame's sun mask holds ray-traced sun visibility
 };
-static_assert(sizeof(GiConstants) == 240);
+static_assert(sizeof(GiConstants) == 256);
 
 // The debug layer's stored messages, printed to the log and counted. Only made when --gpu-debug
 // asked for the checks and the runtime has the layer.
@@ -516,6 +517,9 @@ struct NativeDxrRenderer::Impl {
         const D3D12_INDEX_BUFFER_VIEW* ib = nullptr;
     };
     std::size_t lastWaterPond = 0, lastWaterPool = 0;
+    // T18 lean: per dynamic descriptor slot, the texture last written there, so unchanged per-draw
+    // descriptors are not rewritten every frame (cleared when the heap is replaced or a scene loads).
+    std::vector<const ID3D12Resource*> srvCache;
 
     // T19: neighborhood roads and lot imposters (the game's road and imposter shaders).
     ComPtr<ID3D12RootSignature> roadRootSignature, imposterRootSignature;
@@ -1849,6 +1853,7 @@ struct NativeDxrRenderer::Impl {
         srvHeap = heap;
         srvCapacity = capacity;
         srvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        srvCache.clear();
         fillStaticSrvs(&r);
         return true;
     }
@@ -2058,9 +2063,10 @@ struct NativeDxrRenderer::Impl {
         ranges[5] = ranges[4];
         ranges[5].BaseShaderRegister = 1;
         D3D12_DESCRIPTOR_RANGE colourRange = srvRange(8, 1);
-        D3D12_ROOT_PARAMETER params[12]{};
-        // The constants are a root CBV (b1) to a small upload buffer (a 240-byte root-constant block
-        // plus four root SRVs and seven tables would exceed the 64-unit root signature limit).
+        D3D12_DESCRIPTOR_RANGE sunRange = srvRange(9, 1);  // T18: the frame's sun visibility for hit shading
+        D3D12_ROOT_PARAMETER params[13]{};
+        // The constants are a root CBV (b1) to a small upload buffer (a 256-byte root-constant block
+        // plus four root SRVs and eight tables would exceed the 64-unit root signature limit).
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor = {1, 0};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -2078,6 +2084,9 @@ struct NativeDxrRenderer::Impl {
         params[11].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[11].DescriptorTable = {1, &colourRange};
         params[11].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[12].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[12].DescriptorTable = {1, &sunRange};
+        params[12].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -2094,7 +2103,7 @@ struct NativeDxrRenderer::Impl {
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samplers[1].ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC rs{};
-        rs.NumParameters = 12;
+        rs.NumParameters = 13;
         rs.pParameters = params;
         rs.NumStaticSamplers = 2;
         rs.pStaticSamplers = samplers;
@@ -2123,7 +2132,7 @@ struct NativeDxrRenderer::Impl {
         hitGroup.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
         hitGroup.ClosestHitShaderImport = L"GiHit";
         D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{};
-        shaderConfig.MaxPayloadSizeInBytes = 24;
+        shaderConfig.MaxPayloadSizeInBytes = 48;  // T18: colour, mirror normal + hit distance, kind
         shaderConfig.MaxAttributeSizeInBytes = 8;
         D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig{};
         pipelineConfig.MaxTraceRecursionDepth = 1;
@@ -2804,7 +2813,7 @@ struct NativeDxrRenderer::Impl {
                 }
             }
             const unsigned flagsBits = (cut.cut[1] > 0.5f && texSlice >= 0 ? 1u : 0u) | (cut.mask[0] > 0.5f && maskSlice >= 0 ? 2u : 0u) |
-                                       (cut.mask[1] > 0.5f ? 4u : 0u);
+                                       (cut.mask[1] > 0.5f ? 4u : 0u) | (mat && mat->mirror ? 16u : 0u);  // 16: T18 mirror glass bounce
             sd.c[0] = static_cast<float>(texSlice + 1);
             sd.c[1] = static_cast<float>(maskSlice + 1);
             sd.c[2] = static_cast<float>(flagsBits);
@@ -3093,6 +3102,7 @@ struct NativeDxrRenderer::Impl {
             c->extra[2] = aoHalf ? 2.0f : 1.0f;  // AO pass downscale (extra.z of dxr_gi.hlsl)
             c->screen[0] = static_cast<float>(w);
             c->screen[1] = static_cast<float>(h);
+            c->sunExtra[0] = sunOn && sun != nullptr && sunState ? 1.0f : 0.0f;
             cmd->SetComputeRootSignature(giRootSignature.Get());
             list4->SetPipelineState1(giState.Get());
             cmd->SetComputeRootConstantBufferView(0, giAoConstants->GetGPUVirtualAddress());
@@ -3107,6 +3117,7 @@ struct NativeDxrRenderer::Impl {
             cmd->SetComputeRootDescriptorTable(9, srvGpu(kSrvAoUav));
             cmd->SetComputeRootDescriptorTable(10, srvGpu(kSrvReflUav));
             cmd->SetComputeRootDescriptorTable(11, srvGpu(kSrvWhite));  // the colour copy: not read in the AO pass
+            cmd->SetComputeRootDescriptorTable(12, srvGpu(c->sunExtra[0] > 0.5f ? kSrvSunMask : kSrvWhite));
             const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
             D3D12_DISPATCH_RAYS_DESC gr{};
             gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -3139,10 +3150,11 @@ struct NativeDxrRenderer::Impl {
     }
 
     // Records the post-scene reflection work: copies the rendered colour, dispatches one mirror ray
-    // per reflective pixel (screen-space hit colours from the copy), and composes the reflection
-    // over the frame with additive blending (mirror pixels are black from the scene shader).
+    // per reflective pixel (screen-space hit colours from the copy; T18: textured/lit fallback and
+    // mirror bounces inside the same dispatch), and composes the reflection over the frame with
+    // additive blending (mirror pixels are black from the scene shader).
     void recordReflectionPass(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection, const Vec3& eye, UINT w, UINT h,
-                              ID3D12Resource* depth, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                              bool sunOn, ID3D12Resource* depth, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
                               D3D12_CPU_DESCRIPTOR_HANDLE dsv) {
         SceneState& state = *r.scene_;
         if (!colourCopy || !colour) {
@@ -3228,6 +3240,7 @@ struct NativeDxrRenderer::Impl {
         c->extra[2] = 1.0f;  // reflections run at the full target size
         c->screen[0] = static_cast<float>(w);
         c->screen[1] = static_cast<float>(h);
+        c->sunExtra[0] = sunOn ? 1.0f : 0.0f;
         cmd->SetComputeRootSignature(giRootSignature.Get());
         list4->SetPipelineState1(giState.Get());
         cmd->SetComputeRootConstantBufferView(0, giReflConstants->GetGPUVirtualAddress());
@@ -3242,6 +3255,7 @@ struct NativeDxrRenderer::Impl {
         cmd->SetComputeRootDescriptorTable(9, srvGpu(kSrvAoUav));
         cmd->SetComputeRootDescriptorTable(10, srvGpu(kSrvReflUav));
         cmd->SetComputeRootDescriptorTable(11, srvGpu(kSrvColour));
+        cmd->SetComputeRootDescriptorTable(12, srvGpu(sunOn ? kSrvSunMask : kSrvWhite));
         const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
         D3D12_DISPATCH_RAYS_DESC gr{};
         gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -3685,6 +3699,7 @@ struct NativeDxrRenderer::Impl {
         if (!state || state->uploaded) {
             return;
         }
+        srvCache.clear();  // new textures mean new descriptor resources
         // The shadow cut-out array is rebuilt from the new scene's images on its first shadow frame.
         cutoutArray.Reset();
         cutoutSliceOf.clear();
@@ -4306,6 +4321,17 @@ struct NativeDxrRenderer::Impl {
             drawSamplers.clear();
             thread_local std::vector<WaterDraw> waterDraws;
             waterDraws.clear();
+            // T18 lean: writes a dynamic descriptor slot only when its texture changed since the last
+            // frame (on a static scene the per-draw descriptors are written once).
+            const auto writeSrv = [&](UINT slot, ID3D12Resource* tex) {
+                if (srvCache.size() <= slot) {
+                    srvCache.resize(static_cast<std::size_t>(slot) + 1, nullptr);
+                }
+                if (srvCache[slot] != tex) {
+                    device->CreateShaderResourceView(tex, nullptr, srvCpu(slot));
+                    srvCache[slot] = tex;
+                }
+            };
             const auto writeList = [&](const std::vector<Draw>& list) {
                 for (const Draw& d : list) {
                     if (skipped(d)) {
@@ -4390,12 +4416,10 @@ struct NativeDxrRenderer::Impl {
                         // rest white, the repeat sampler pair.
                         const int first = water == 1 ? d.material->ripples[0] : -1;
                         const int bump = water == 1 ? d.material->ripples[1] : d.material->normalMap;
-                        device->CreateShaderResourceView(first >= 0 ? textureFor({TextureRef::Kind::Image, first}, r) : whiteTexture.Get(),
-                                                         nullptr, srvCpu(slot));
-                        device->CreateShaderResourceView(whiteTexture.Get(), nullptr, srvCpu(slot + 1));
-                        device->CreateShaderResourceView(bump >= 0 ? textureFor({TextureRef::Kind::Image, bump}, r) : whiteTexture.Get(),
-                                                         nullptr, srvCpu(slot + 2));
-                        device->CreateShaderResourceView(whiteTexture.Get(), nullptr, srvCpu(slot + 3));
+                        writeSrv(slot, first >= 0 ? textureFor({TextureRef::Kind::Image, first}, r) : whiteTexture.Get());
+                        writeSrv(slot + 1, whiteTexture.Get());
+                        writeSrv(slot + 2, bump >= 0 ? textureFor({TextureRef::Kind::Image, bump}, r) : whiteTexture.Get());
+                        writeSrv(slot + 3, whiteTexture.Get());
                         drawSamplers.push_back(kSamplerPairRepeat);
                         waterDraws.push_back({static_cast<UINT>(idx), d.count(), d.firstIndex(), static_cast<INT>(d.primitive->firstVertex), nullptr,
                                               nullptr});
@@ -4405,10 +4429,10 @@ struct NativeDxrRenderer::Impl {
                             ++waterPool;
                         }
                     } else {
-                        device->CreateShaderResourceView(textureFor(u.samplers[0].texture, r), nullptr, srvCpu(slot));
-                        device->CreateShaderResourceView(textureFor(u.samplers[1].texture, r), nullptr, srvCpu(slot + 1));
-                        device->CreateShaderResourceView(textureFor(u.samplers[2].texture, r), nullptr, srvCpu(slot + 2));
-                        device->CreateShaderResourceView(textureFor(u.samplers[6].texture, r), nullptr, srvCpu(slot + 3));
+                        writeSrv(slot, textureFor(u.samplers[0].texture, r));
+                        writeSrv(slot + 1, textureFor(u.samplers[1].texture, r));
+                        writeSrv(slot + 2, textureFor(u.samplers[2].texture, r));
+                        writeSrv(slot + 3, textureFor(u.samplers[6].texture, r));
                         drawSamplers.push_back(samplerPair(u.samplers[0].sampler));
                     }
                 }
@@ -4562,7 +4586,7 @@ struct NativeDxrRenderer::Impl {
                 drawList(blended, -1);
                 draws = index;
                 if (raysOk && giOn) {
-                    recordReflectionPass(r, cmd, view.viewProjection, camera.eye, w, h, depth, colour, rtv, dsv);
+                    recordReflectionPass(r, cmd, view.viewProjection, camera.eye, w, h, sunOn, depth, colour, rtv, dsv);
                     drewGi = true;
                 }
             }

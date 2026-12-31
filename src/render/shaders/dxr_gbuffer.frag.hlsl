@@ -69,7 +69,9 @@ PSOut main(PSInput input) {
     // restrained Fresnel-less weight, kept well below a mirror's so the raster highlight still leads.
     const float specMax = max(specular.r, max(specular.g, specular.b));
     const float specSmooth = saturate((specular.w - 2.0) / 22.0);
-    const bool spec = specular.w >= 8.0 && specMax > 0.0;
+    // Alpha-tested (cut-out) surfaces such as foliage stay out: their leaves are matte in nature and
+    // they would add a ray per leaf pixel for little visible gain (T18 lean).
+    const bool spec = specular.w >= 8.0 && specMax > 0.0 && extra.w <= 0.0;
     const float3 specWeight = saturate(specular.rgb * (specSmooth * 0.8));
     PSOut o;
     o.normal = float4(n, mirror || cube || spec ? 1.0 : 0.0);

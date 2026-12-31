@@ -43,7 +43,7 @@ PSOut main(PSInput input) {
     // at a weight from its specular coefficient and highlight tightness (power 8 and up).
     const float specMax = max(specular.r, max(specular.g, specular.b));
     const float specSmooth = saturate((specular.w - 2.0) / 22.0);
-    const bool spec = specular.w >= 8.0 && specMax > 0.0;
+    const bool spec = specular.w >= 8.0 && specMax > 0.0 && extra.w <= 0.0;  // T18 lean: no cut-out foliage rays
     const float3 specWeight = saturate(specular.rgb * (specSmooth * 0.8));
     PSOut o;
     o.normal = float4(n, mirror || cube || spec ? 1.0 : 0.0);
