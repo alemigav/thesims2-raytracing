@@ -41,6 +41,31 @@ Status labels: `NOT STARTED` · `IN PROGRESS` · `BLOCKED` · `IMPLEMENTED — N
 - No renderer source code was modified. The only non-doc artifact is the probe under `tools/dxr_probe/` (untracked, outside the clone).
 - No commits were pushed.
 
+## Playtest feedback (2026-12-31, fullscreen 3440x1440, menu → lot 82, DXR)
+
+First interactive play session with the native backend (`--renderer dxr`, isolated `baseline-save`): fullscreen 3440x1440, sun shadows + reflections + AO live, options changed in-game (Sun Shadows → Classic, Ambient Occlusion → top step, fullscreen kept); saved and exited cleanly; only `neots2Props.xml` and `NeighborhoodManager.package` changed in the save folder.
+
+- Overall look: "looks great"; works well, but heavy at 3440x1440 (4.8x the pixels of the 1280x800 bench) — resolution/sample scaling is a priority in M11; the game's existing "AO Half Size" option is currently ignored.
+- Reflections/water: reflections work on env-cube materials and mirrors, but **water (pond/pool/sea) is still skipped** — reflections missing there.
+- AO: too grainy at high strength — individual sample dots clearly visible; wants smoothing/denoise ("some blur/areola around it") or another cheap option.
+- Sun shadows: prefers Classic shadows (no realistic sun pass) because AO + reflections already give the look; keep realistic sun optional (already the default in the CLI; the game option defaults off too).
+- Neighborhood view: entering the game shows trees/objects but no city — expected current gap: the neighborhood draws only terrain, plants and UI sprites; roads, lot imposters, cars, street objects and sea are not ported yet.
+
+## Backlog (task list, in proposed order)
+
+1. T13 — AO denoise / grain reduction + Half Size option (playtest grain feedback)
+2. T14 — water pass: pond/pool/sea surfaces + ray-traced water reflections
+3. T15 — blended list (glass panes, decals, additive layers; 956 skipped draws in the lot shot)
+4. T19 — neighborhood view: roads, lot imposters, cars, street objects, sea ("no city" playtest note)
+5. T16 — terrain / neighbourhood ground in the ray TLAS
+6. T17 — ray-traced reflections for non-env-cube specular materials (`specCoef`/`specPower`)
+7. T18 — reflections beyond screen-space (multi-bounce, mirrors in reflections, textured fallback)
+8. T20 — M7: faithful material layer and optional PBR metadata
+9. T21 — M8: temporal reconstruction and denoising (NRD/DLSS optional, no-upscaler fallback)
+10. T22 — M9: indirect lighting and path tracing research
+11. T23 — M10: dynamic and animated geometry (skinned Sims, moving objects, doors/windows, dynamic lights, day/night, terrain/water updates, transitions, cutaway visibility)
+12. T24 — M11: optimization and release hardening (timestamps, AS caching, scaling for 3440x1440 and up, device loss/resize/shutdown, fallback, settings)
+
 ## Next smallest task
 
-M6 follow-ups (optional) or M7 — PBR/material layer in the native backend: reflection hit shading with real surface colour/texture (or screen-projected frame colour) is the natural first M6 follow-up because it also feeds M7; mirrors and water after that. See engineering prompt §9 Milestones 6–7 and `docs/native-reflections-ao-m6.md` §8.
+T13 — AO denoise / grain reduction and the Half Size option: the cheapest visible win from the playtest (depth-aware spatial blur or more/stratified samples, and honour `setAmbientOcclusionHalfSize` by tracing AO at half resolution and upsampling). Then T14 (water) and T15 (blended list). See task list T13–T24 and engineering prompt §9.
