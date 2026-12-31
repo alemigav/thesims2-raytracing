@@ -1,0 +1,105 @@
+# The Sims 2 Ray Tracing [NeoTS2] — whole-renderer audit: visual realism first
+
+Date: 2026-12-31. Trigger: play-test feedback — "the ray tracing looks low resolution even with
+full AO, there were shadow problems and flickering, and the mirror did not accurately reflect the
+image." This audit stops feature work (M7 remainder, M8+) and reviews the native DXR renderer as
+one system against the priority **visual realism with believable shadows**. Nothing here is
+speculative where a file/line is named; where an item is a hypothesis it says so.
+
+## 1. Symptom → root cause
+
+### 1.1 "Ray tracing looks low resolution even with full AO"
+
+| Cause | Where | Verdict |
+| --- | --- | --- |
+| **Silent half-size AO above 2.6 MP.** Our own T20 watchdog mitigation forces full-size AO requests to be traced at half resolution (1711×669 at 3422×1338) and bilinearly upsampled. So "full AO" on the user's 3440×1440-class display is never full resolution. | `native_dxr_renderer.cpp`: `kFullAoMaxPixels = 2600000`, `aoHalfHere`, `c.extra[2]`, `mat.aoInfo[2]` | **Confirmed fault.** This is the direct cause of the low-resolution look. It was a safety workaround, not a quality decision. |
+| **8-sample un-denoised AO.** Even at true full size, AO is 8 random hemisphere rays per pixel; at strength 3 the exponent (`pow(vis,3)`) amplifies the variance into dark grain that reads as blocky/low-res data. | `dxr_gi.hlsl` AO loop (`kAoSamples = 8`, `kAoRadius = 1.0`) | Confirmed. Root cause of the "low res" feel even when full size is honoured. |
+| **AO half-size upsample is small-kernel bilinear** from half texels to full pixels (no depth/normal-aware upsampling). | `dxr_scene.frag` `aoTexture.SampleLevel(lightMapSampler, (pixel+0.5)*aoInfo.xy)` when `aoInfo.z > 0.5` | Confirmed; acceptable only as an explicit user option, not as a forced mode. |
+| Reflections themselves trace at full resolution (G-buffer and GI dispatch are full target size). Their softness comes from noise (1 spp) and fallback shading, not from resolution. | `recordPreSceneRays` / `recordReflectionPass` use `w × h` | Not a resolution bug. |
+
+### 1.2 "Shadow problems and flickering"
+
+| Cause | Where | Verdict |
+| --- | --- | --- |
+| **Classic mode has no real shadows, only AO.** With Sun Shadows = Classic (the user's setting) the only directional-looking shading is AO, which is contact darkening, not cast shadows. Trees/fences/houses cast no shadows at all; AO is then pushed to strength 3 to fake them, which explodes its noise. | `dxr_gi.hlsl` AO pass; no projected-shadow pass exists in the DXR backend (`dxr_scene.frag` header: "Not ported yet: lamp and Sim projected shadows") | Confirmed architectural gap. This is the main "shadow problems" item. |
+| **AO noise pattern is static per pixel, never rotated/accumulated.** `rnd` is an interleaved-gradient hash of pixel id only, identical every frame; there is no temporal accumulation or spatial denoise. Any camera/object motion makes the fixed grain swim — perceived as flicker. | `dxr_gi.hlsl` `const float rnd = frac(52.9829189 * frac(dot(float2(id), ...)))` | Confirmed. Root cause of AO flicker. |
+| **Single-sample reflections with mip-0 alpha tests.** One ray per pixel, hard cut-out tests at mip 0, no temporal reuse; foliage/edges inside reflections sparkle when moving. | `dxr_gi.hlsl` reflection loop; `GiHit` cut-out sampling `SampleLevel(..., 0)` | Confirmed. Root cause of reflection shimmer. |
+| **Sun shadows are 8 fixed sun-disc samples, fixed pattern, no temporal rotation**; penumbra grain is static and swims with motion. | `dxr_sun.hlsl` golden-angle samples, `kSunDiscSamples = 8`, `kSunHalfAngleTan = 0.02` | Confirmed. |
+| **Sun/AO receivers are incomplete.** Ray-traced sun visibility and AO are applied only in `dxr_scene.frag` (opaque/layers draws). Terrain, roads, lot imposters and the water sheet have their own shaders and receive neither; in Realistic mode ground/imposters stay lit by their raster light maps while objects cast shadows on them only in the scene-draw subset. | `dxr_scene.frag` (sunSeen/ao); no counterparts in `terrain.frag`/`imposter.frag`/`road.frag` | Confirmed. Makes "Realistic" look inconsistent (shadow problem). |
+| **Realistic frames exclude mirrors and stand-ins from the TLAS** (sun-caster set is used for reflections too), so in Realistic mode reflections change content vs Classic. | `prepareRayScene(..., sunScene)` | Confirmed (documented T18 limit). |
+| **TDR watchdog at 3422×1338 full-size AO + reflections** (reproduced twice). The auto-half workaround traded this for 1.1. | `docs/device-hang-t19.md` | Confirmed; must be solved with profiling/temporal work rather than a silent resolution cut. |
+| Already fixed, verified: lot-view neighbour imposters and road stand-ins no longer block AO (flickering black boxes on trees/fences); NaN AO rays removed; TLAS instance count fixed. | `docs/device-hang-t19.md` | Closed. |
+
+### 1.3 "The mirror did not accurately reflect the image"
+
+| Cause | Where | Verdict |
+| --- | --- | --- |
+| **Off-screen / occluded reflected hits are flat-shaded and untextured.** `GiHit` only has the small cut-out texture array (51–73 masked textures, sampled for `flags & 1`). Opaque painted materials (walls, floors, furniture covers, pictures) have no texture in the ray shader, so the fallback is `material colour × light`. A wall mirror mostly reflects the room *behind the camera*, which is never in the colour copy → the mirror shows flat-coloured silhouettes instead of the room's textures. | `dxr_gi.hlsl` `GiHit` `texRgb` / `p.colour`; `ensureCutoutArray` packs only `state.cutoutImages` | **Confirmed — primary cause of inaccurate mirrors.** |
+| **Mirror-to-mirror bounce ignores the hit normal's orientation.** `mirrorN = normalize(p.normalT.xyz)` comes from vertex normals; if it faces along the incoming ray, the new origin `hitPos + mirrorN*0.03` is placed on the wrong side and the reflected ray starts inside/behind the glass. Should flip the normal toward the incoming ray before reflecting and offsetting. | `dxr_gi.hlsl` `if (p.opaque == 2u)` | **Confirmed bug** — fixed in this pass (below). |
+| **Reflections are sampled from the 8-bit colour copy** (`kFormat`, RGBA8) for visible hits; bright reflected light clips and the trace loses linear HDR range. | `recordReflectionPass` colour copy SRV uses `kFormat` | Confirmed quality limit (banding/clipping, not geometry error). |
+| **Mirrors are in the ray scene only when sun shadows are off** (Classic). In Realistic the mirror itself still reflects (G-buffer path) but cannot appear in other mirrors/reflections. | `prepareRayScene` `mat->mirror ? 16u` only in the GI scene | Confirmed limit. |
+| Mirrors do reflect the true traced geometry for visible hits (screen-space colour copy + depth test); geometry/plane are right. The inaccuracy is shading/content, not aim. | `dxr_gi.hlsl` raygen visual test | Strength to keep. |
+
+### 1.4 Other faults found in the whole-project pass (not yet visible to the user)
+
+| Severity | Finding | Where |
+| --- | --- | --- |
+| High (perf) | Live lots repack and re-upload the whole scene (100+ MB vertices, hundreds of textures, all BLAS rebuilt) on every simulation change; observed repeated `scene uploaded` lines every 1–2 s. Causes hitches and VRAM churn. | `NativeDxrRenderer::prepareScene` → `packScene` + `ensureSceneUploaded` |
+| Medium | AO hemisphere basis/`normalize(0)` issues are fixed, but AO rays still treat alpha-tested foliage cards as opaque at mip 0 (aliasing of shadow shapes through leaves). | `dxr_gi.hlsl` AO retrace / `GiHit` cut-out sample |
+| Medium | Reflection visibility test uses camera distance range; thin occluders can be sampled through (colour of a 1-px occluder copied onto the hit behind it). | `SceneDistance` 3×3 neighbourhood test |
+| Medium | Roughness (PBR metadata) widens the cone with one ray per pixel — stochastic grain without denoise. | `dxr_gbuffer*.frag` jitter |
+| Low | Emissive and metallic PBR only affect the raster/hit fallback; no light contribution from emissive geometry to AO/bounce (M9 scope). | — |
+| Low | `dxr_scene.frag` still lacks `simLighting`, caustics, cel, snow, haze, detail textures, tile animation, projected shadows (the M7-r2 list). | `dxr_scene.frag` header |
+
+## 2. What is solid and should be kept
+
+- The single shared ray path (`dxr_gi.hlsl`) with TLAS instance/draw-table indirection, alpha cut-out
+  retrace, mirror bounces and stackless closest-hit design is sound and path-tracing-compatible.
+- Mirror aim/geometry, water reflection channel weights (after the pool mode-2 RGB fix), terrain /
+  imposter / road stand-ins, TLAS caching, descriptor SRV cache, GPU-debug clean runs across lot
+  default, sun+full AO, neighbourhood and metadata tests.
+- The faithful default (no sidecar) is byte-identical to the pre-metadata renderer.
+
+## 3. Revised priority plan — visual realism with shadow play
+
+Ordered by visual payoff per risk. Feature work (M7-r2 material branches, refractions) stays
+paused until P0/P1 land.
+
+- **P0.1 — Give full-size AO back its resolution.** Remove the silent half-size override. Instead
+  make full AO affordable at 3440×1440-class resolutions by *quality engineering*, not by
+  downscaling: (a) instrument the AO/reflection/tonemap passes with GPU timestamps so the real cost
+  is known; (b) add temporal accumulation for AO (and then reflections) with depth/normal
+  disocclusion masks — the same history buffer doubles as the denoiser that M8/T21 needs; full-res
+  AO at 8 spp accumulated over several frames is both sharper and smoother than half-size single
+  frame. Keep Half Size only as the explicit game option. Re-test the 3422×1338 TDR with real
+  numbers and, if needed, split the AO dispatch into bounded tiles/submissions.
+- **P0.2 — Kill the grain/swimming.** Once history exists: per-frame rotated sample patterns
+  (IGN + frame/Halton offset) fed into the accumulation; clamp history on camera cuts, scene loads,
+  geometry/lighting/animation changes (the M8 reset list). Without temporal data first, no spatial
+  blur is added (standing path-tracing rule).
+- **P0.3 — Make shadows real in Classic mode too, or at least consistent.** Options, cheapest
+  first: (a) add ray-traced sun shadow sampling as the default sun path with a denoised soft mask
+  (reusing the sun-mask buffer), and/or (b) implement the missing receivers: terrain, roads and lot
+  imposters sampling the sun mask + AO buffer (the neighbourhood ground currently receives neither).
+  A cheap contact-shadow approximation from AO at realistic radii should be tuned alongside.
+- **P1.1 — Accurate mirrors.** Extend the ray hit shading with a general material-texture array
+  (all caster base textures packed into a Texture2DArray, or an indirection into the existing
+  image array) and sample it for off-screen/occluded hits with the material's UV tile; keep the
+  cut-out array for opacity. This is the single largest realism gain for mirrors.
+- **P1.2 — Mirror bounce correctness.** Orient mirror hit normals toward the incoming ray before
+  reflecting/offsetting (done, see below); lift the "mirrors only in Classic TLAS" limit by using
+  instance masks or two TLAS builds so Realistic keeps them; raise bounce depth only if visibly
+  needed.
+- **P1.3 — Higher-integrity reflection colour.** Keep the colour copy linear/HDR (RGBA16F) and
+  composite in the same space, or copy the colour target before gamma; this removes clipping in
+  bright reflections.
+- **P2 — Performance/hardening.** Live-lot scene-upload churn (delta uploads or content-hash
+  caching), GPU timestamps, VRAM budgets, device-loss recovery; then resume M7-r2, M9, M10.
+
+## 4. Fix landed with this audit
+
+`dxr_gi.hlsl`, mirror bounce branch: orient the mirror hit normal toward the incoming ray
+(`if (dot(dir, mirrorN) > 0.0) mirrorN = -mirrorN;`) before `reflect()` and the origin offset.
+Verified: lot default `--gpu-debug` clean; hash change only where secondary mirror surfaces are
+visible (the default overview contains none ⇒ hash unchanged, see `artifacts/dxr-m6/`). All other
+P0/P1 items are queued for the next passes in the order above.

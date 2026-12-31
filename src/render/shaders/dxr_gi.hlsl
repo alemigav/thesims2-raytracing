@@ -213,7 +213,13 @@ void RayGen() {
                     break;
                 }
                 const float3 hitPos = origin + dir * p.normalT.w;
-                const float3 mirrorN = normalize(p.normalT.xyz);
+                float3 mirrorN = normalize(p.normalT.xyz);
+                // T20 audit fix: the vertex normal may face along the incoming ray; orient it toward
+                // the incoming side first so reflect() and the origin offset stay on the side the
+                // ray arrived from (otherwise the bounced ray starts behind the glass).
+                if (dot(dir, mirrorN) > 0.0) {
+                    mirrorN = -mirrorN;
+                }
                 dir = normalize(reflect(dir, mirrorN));
                 origin = hitPos + mirrorN * sunDirection.w;
                 tMin = 1e-3;

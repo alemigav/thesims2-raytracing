@@ -1,4 +1,4 @@
-# The Sims 2 Ray Tracing [NeoTS2] — Progress
+﻿# The Sims 2 Ray Tracing [NeoTS2] — Progress
 
 Snapshot: 2026-12-30 audit pass against upstream `main` @ `1b67a931c3cab7180922a30505b5bc3db409cb8b`.
 Branch: `feature/native-dxr-renderer` (local only; nothing pushed).
@@ -93,4 +93,4 @@ Every new task is built so that it can evolve into full path tracing (M9) withou
 
 ## Next smallest task
 
-T20-r1 (pool reflection channel fix) is done: the red/mauve pool cast was mode 2 writing its reflection weight to the red channel only — `docs/pool-reflection-fix.md`; lot default baseline is now `83C04A28…` (`--gpu-debug` clean). Next per the revised task board: **T20-r2 — the faithful `dxr_scene.frag` branches** (`simLighting` core first, then projected lamp/Sim shadows, caustics, cel, snow, haze, detail textures, tile animation), then T20-r3 (IOR refraction/transparency in the hit test, normal maps for reflections, Fresnel/energy), then **T21/M8 denoising**, T22/M9 path tracing, T23/M10 dynamic geometry + skinned Sims + effect playback, T24/M11 optimisation and hardening. The alpha source drop (`NATIVE_DXR_ALPHA.md`, `The Sims 2 Ray Tracing [NeoTS2] - Alpha source 2026-12-31.zip`) was refreshed with this fix.
+Feature work is paused. The whole-renderer audit in `docs/audit-visual-fidelity.md` is the active plan: visual realism with believable shadows first. Immediate order: **P0.1** remove the silent half-size AO override and give full-resolution AO back at 3440×1440-class resolutions through GPU timestamps + temporal accumulation (the same history buffer becomes the M8 denoiser) while keeping the TDR risk closed; **P0.2** per-frame rotated sample patterns + history clamps to kill AO/reflection grain and swimming; **P0.3** real sun shadows / complete receivers (terrain, roads, imposters, water sheet receive neither sun nor AO today) and a Classic-mode shadow story; **P1.1** general material-texture array for off-screen/occluded ray hits (the main reason mirrors look flat); **P1.2** mirror bounce normal orientation (fixed in this pass, `dxr_gi.hlsl`) and mirrors in the Realistic TLAS; **P1.3** HDR/linear reflection colour copy; **P2** live-lot re-upload churn, budgets, then resume M7-r2 / M8 / M9 / M10. Audit commit: `docs/audit-visual-fidelity.md` + the mirror fix.
