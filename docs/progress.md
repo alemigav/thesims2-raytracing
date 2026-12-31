@@ -55,7 +55,7 @@ First interactive play session with the native backend (`--renderer dxr`, isolat
 
 1. T13 — AO denoise / grain reduction + Half Size option — **Half Size option done** (follow-up §9 of the M6 report: full-size behaviour unchanged, half-size AO traced at ceil(w/2)×ceil(h/2) and bilinearly upsampled; `--gpu-debug` clean); **denoise deferred to M8/T21** by decision (spatial-only blur is not the path for path tracing)
 2. T14 — water pass: pond/pool/sea surfaces + ray-traced water reflections
-3. T15 — blended list (glass panes, decals, additive layers; 956 skipped draws in the lot shot)
+3. T15 — blended list (glass panes, decals, additive layers) — **done first slice** (6 blend kinds: alpha blend/add/sum/brighten/depth-writing alpha; drawn before the reflection pass; default `6DBAEE41…`, 4595 draws with 2 water draws still skipped, `--gpu-debug` clean, SDL diff 7.49→7.37; special depth/cel/wireframe rules not ported)
 4. T19 — neighborhood view: roads, lot imposters, cars, street objects, sea ("no city" playtest note)
 5. T16 — terrain / neighbourhood ground in the ray TLAS
 6. T17 — ray-traced reflections for non-env-cube specular materials (`specCoef`/`specPower`)
@@ -68,4 +68,4 @@ First interactive play session with the native backend (`--renderer dxr`, isolat
 
 ## Next smallest task
 
-T14 — water pass: pond/pool/sea surfaces with ray-traced water reflections (then T15 blended list, T19 neighborhood view). Denoising stays with M8/T21. See task list T13–T24 and engineering prompt §9.
+T14 — water pass: pond/pool/sea surfaces with ray-traced water reflections (the blended-list pass from T15 now draws everything around them; 2 water draws still skipped). Then T19 neighborhood view, T16 terrain in the TLAS, T17 specular category, T18 reflection depth. Denoising stays with M8/T21. See task list T13–T24 and engineering prompt §9.

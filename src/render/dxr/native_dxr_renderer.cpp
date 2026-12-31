@@ -349,7 +349,9 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12RootSignature> rootSignature;
     ComPtr<ID3D12PipelineState> pipeline;
     ComPtr<ID3D12RootSignature> sceneRootSignature;
-    ComPtr<ID3D12PipelineState> scenePipelines[2][2];  // [two-sided][blended] (layers blend)
+    // [two-sided][blend kind]: 0 opaque, 1 alpha blend, 2 additive (Add), 3 sum, 4 brighten,
+    // 5 alpha blend writing depth (see the blend kind table in the PSO creation).
+    ComPtr<ID3D12PipelineState> scenePipelines[2][6];
     ComPtr<ID3D12Resource> windowDepth;            // the swapchain-sized depth buffer (reversed-Z, D32)
     UINT windowDepthWidth = 0, windowDepthHeight = 0;
     ComPtr<ID3D12Resource> drawConstants;          // mapped upload buffer: one stride of constants per draw
@@ -905,23 +907,39 @@ struct NativeDxrRenderer::Impl {
         scenePsoDesc.RTVFormats[0] = kFormat;
         scenePsoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         scenePsoDesc.SampleDesc = {1, 0};
-        // Four variants as the SDL renderer builds them: single-sided (cull back) or double-sided
-        // (no cull) by the material's flag, opaque or alpha-blended (the layered list); front face
-        // counter-clockwise as SDL sets it; the layered pass keeps the depth test but not the write.
+        // Six blend kinds as the SDL renderer builds them, each single- or double-sided (cull is
+        // NONE for both for now, see below): 0 opaque; 1 alpha blend (SRC_ALPHA / 1-SRC_ALPHA, alpha
+        // 1 / 1-SRC_ALPHA); 2 Add (SRC_ALPHA / ONE, alpha 0 / 1); 3 Sum (ONE / ONE, alpha 0 / 1);
+        // 4 Brighten (ONE / SRC_ALPHA, alpha 0 / 1); 5 alpha blend that writes depth (blended hair /
+        // blendWritesDepth). Kinds 1-4 keep the depth test but not the write, like the layers pass.
+        struct BlendKind {
+            bool enable;
+            D3D12_BLEND src, dst, srcAlpha, dstAlpha;
+            bool depthWrite;
+        };
+        const BlendKind blendKinds[6] = {
+            {false, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, true},
+            {true, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, false},
+            {true, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_ONE, false},
+            {true, D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_ONE, false},
+            {true, D3D12_BLEND_ONE, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_ONE, false},
+            {true, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, true},
+        };
         for (int twoSided = 0; twoSided < 2; ++twoSided) {
-            for (int blend = 0; blend < 2; ++blend) {
+            for (int blend = 0; blend < 6; ++blend) {
                 // Both-sided rasterising for every scene draw for now: the scene's assets disagree on
                 // winding (authored meshes wind clockwise-front, the procedural ground the other way),
                 // and depth testing hides the back faces of closed geometry anyway. Back-face culling
                 // per material is a later optimisation once a per-primitive winding rule is established.
                 scenePsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
                 scenePsoDesc.RasterizerState.FrontCounterClockwise = FALSE;
-                scenePsoDesc.DepthStencilState.DepthWriteMask = blend == 0 ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-                scenePsoDesc.BlendState.RenderTarget[0].BlendEnable = blend ? TRUE : FALSE;
-                scenePsoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
-                scenePsoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-                scenePsoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-                scenePsoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                const BlendKind& bk = blendKinds[blend];
+                scenePsoDesc.DepthStencilState.DepthWriteMask = bk.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+                scenePsoDesc.BlendState.RenderTarget[0].BlendEnable = bk.enable ? TRUE : FALSE;
+                scenePsoDesc.BlendState.RenderTarget[0].SrcBlend = bk.src;
+                scenePsoDesc.BlendState.RenderTarget[0].DestBlend = bk.dst;
+                scenePsoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = bk.srcAlpha;
+                scenePsoDesc.BlendState.RenderTarget[0].DestBlendAlpha = bk.dstAlpha;
                 hr = device->CreateGraphicsPipelineState(&scenePsoDesc, IID_PPV_ARGS(&scenePipelines[twoSided][blend]));
                 if (FAILED(hr)) {
                     throw std::runtime_error("native dxr: creating a scene raster pipeline failed (" + hrText(hr) + ")");
@@ -3498,17 +3516,22 @@ struct NativeDxrRenderer::Impl {
             layers.clear();
             blended.clear();
             FramePlan::collectDraws(r, r, view, opaque, layers, blended);
-            skippedBlended = blended.size();
-            const std::size_t total = opaque.size() + layers.size();
-            const bool constantsOk = total == 0 || ensureDrawConstants(total);
-            const UINT spriteRuns = haveSprites ? static_cast<UINT>(r.sprites_.size()) : 0;
-            const UINT dynamicNeeded = kSrvDynamicBase + static_cast<UINT>(kSrvPerDraw * total) + spriteRuns + 2;
-            const bool srvOk = ensureSrvCapacity(r, dynamicNeeded);
             const auto skipped = [](const Draw& d) {
                 // Pond, pool and sea surfaces use their own shaders in the SDL renderer (water,
                 // reflections, ripples); they are skipped here until that pass is ported.
                 return d.material && (d.material->pondWater || d.material->poolSurface || d.material->skirtSea);
             };
+            skippedBlended = 0;
+            for (const Draw& d : blended) {
+                if (skipped(d)) {
+                    ++skippedBlended;
+                }
+            }
+            const std::size_t total = opaque.size() + layers.size() + blended.size();
+            const bool constantsOk = total == 0 || ensureDrawConstants(total);
+            const UINT spriteRuns = haveSprites ? static_cast<UINT>(r.sprites_.size()) : 0;
+            const UINT dynamicNeeded = kSrvDynamicBase + static_cast<UINT>(kSrvPerDraw * total) + spriteRuns + 2;
+            const bool srvOk = ensureSrvCapacity(r, dynamicNeeded);
             // The ray passes' resources are readied before the draw constants, so the material constants
             // say truthfully whether this frame's mask, AO and reflection textures are there. M6: when
             // sun shadows are off the ray instances are the opaque list's casts (for reflections/AO).
@@ -3585,6 +3608,20 @@ struct NativeDxrRenderer::Impl {
                     drawSamplers.push_back(samplerPair(u.samplers[0].sampler));
                 }
             };
+            // The blend kind of a blended-list draw (see the PSO blend kinds): the material's alpha mode.
+            const auto blendKind = [](const Draw& d) {
+                const scene::Material* m = d.material;
+                if (!m) {
+                    return 1;
+                }
+                switch (m->alpha) {
+                case scene::AlphaMode::Add: return 2;
+                case scene::AlphaMode::Sum: return 3;
+                case scene::AlphaMode::Brighten: return 4;
+                default: break;
+                }
+                return (m->blendedHair || m->blendWritesDepth) ? 5 : 1;
+            };
             std::size_t index = 0;
             const auto drawList = [&](const std::vector<Draw>& list, int blend) {
                 if (list.empty()) {
@@ -3602,7 +3639,8 @@ struct NativeDxrRenderer::Impl {
                     if (skipped(d)) {
                         continue;
                     }
-                    cmd->SetPipelineState(scenePipelines[d.material && d.material->doubleSided ? 1 : 0][blend].Get());
+                    const int kind = blend >= 0 ? blend : blendKind(d);
+                    cmd->SetPipelineState(scenePipelines[d.material && d.material->doubleSided ? 1 : 0][kind].Get());
                     const UINT64 base = drawConstants->GetGPUVirtualAddress() + static_cast<UINT64>(index) * kDrawConstantStride;
                     cmd->SetGraphicsRootConstantBufferView(0, base);
                     cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
@@ -3619,6 +3657,7 @@ struct NativeDxrRenderer::Impl {
             if (constantsOk && srvOk) {
                 writeList(opaque);
                 writeList(layers);
+                writeList(blended);
                 if (raysOk) {
                     recordPreSceneRays(r, cmd, view.viewProjection, camera.eye, w, h, sunView ? &*sunView : nullptr, sunOn, giOn, casters.size(),
                                        opaque, drawSamplers, depth, dsv, rtv);
@@ -3647,6 +3686,7 @@ struct NativeDxrRenderer::Impl {
                     drewTerrain = true;
                 }
                 drawList(layers, 1);
+                drawList(blended, -1);
                 draws = index;
                 if (raysOk && giOn) {
                     recordReflectionPass(r, cmd, view.viewProjection, camera.eye, w, h, depth, colour, rtv, dsv);
