@@ -54,3 +54,14 @@ Fix the glass/alpha discrepancy per §3, get all three phases to 0 mismatches wi
 - Mismatch remained (774 in phase A): same cell, same hit — but GPU `occ=1` while CPU treats odd cells as transparent (`(cell & 1) == 0` = opaque). So the GPU's shadow any-hit is accepting hits it should `IgnoreHit()` (or the any-hit is not running at all and `ShadowClosestHit` alone sets the flag), while the CPU parity rule is the intended one.
 
 Next experiment (smallest): in `ShadowAnyHit`, temporarily replace the alpha test with an unconditional `IgnoreHit()` and see whether occlusions at the fence vanish (proves the any-hit runs and honours IgnoreHit), then restore the checker and inspect the `masked` branch (suspect: `masked` read from `InstanceRows[inst*4+3].y` — e.g. row3.y for instance 8 is 0 because `gpu.masked[kFence]`/slot index mismatch, making the alpha test skipped). Fix `masked`/slot wiring and expect 0 mismatches with `alphaPass > 0`.
+
+## 8. Follow-up experiment 3 (does the any-hit run?)
+
+Two experiments on `HostGroupShadow` (record 1):
+1. Force the masked branch for instance 8 (`masked = (inst == 8) ? 1 : rows flag`): identical results (mismatches 774 / 881 / 697 unchanged) — the `masked` row flag is not the cause.
+2. Unconditional `if (InstanceIndex() == 8u) { IgnoreHit(); return; }` at the top of `ShadowAnyHit`: **identical results again** — the fence still occludes, `ShadowClosestHit` still runs (debug record shows inst=8, cell 1/3/5 which should be rejected). Both experiments reverted.
+
+Conclusion: **the shadow any-hit shader (`ShadowAnyHit` in hit group record 1) is not taking effect on this runtime/driver combination** (OS D3D12 runtime 10.0.19041.5794, NVIDIA driver 32.0.16.1062, lib_6_3, rayContribution-indexed second hit group record). Either the any-hit export is silently not linked into `HitGroupShadow`, or `IgnoreHit()` is not honoured for this configuration. This is the remaining M5 blocker; UV mapping, caster masks, transforms, room seal and opaque shadows are all verified.
+
+**Next experiment (workaround that avoids any-hit completely):** do the alpha test stacklessly in the ray generator: trace the shadow ray with the closest-hit-only hit group from the hit point; for each returned closest hit, if it is an alpha-masked caster, evaluate the checker at the returned UV (write uv into payload from `ShadowClosestHit`); if transparent, retrace from `hit + dir * (t + 1e-3)` (TMin 0, TMax = 1000 - offset), up to e.g. 8 iterations; first opaque hit or a miss ends the loop. CPU reference already computes "any opaque hit along the ray", which is order-independent, so the same predicate applies. Acceptance: 0 mismatches, `alphaPass > 0`, `glassPass > 0` in all three phases.
+
