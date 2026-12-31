@@ -1,4 +1,4 @@
-// Milestone 5.5: the native Direct3D 12 / DXR backend running as the game's own renderer.
+﻿// Milestone 5.5: the native Direct3D 12 / DXR backend running as the game's own renderer.
 //
 // This first in-game step owns the device, direct queue and DXGI flip-model swapchain on the HWND
 // of the SDL window the game already made (SDL GPU is never created), verifies DXR tier 1.0 at
@@ -155,7 +155,7 @@ constexpr UINT kSrvPerDraw = 4;      // base texture, light map, normal map, wal
 constexpr UINT kDrawBaseCount = 3;   // the base, light map and normal map share a table and the sampler pair
 constexpr UINT kSrvInitialCapacity = kSrvDynamicBase + kSrvPerDraw * 8192;
 constexpr UINT kVertexStride = 68;  // MeshPack's 17 floats
-// Sun-disc samples for soft shadow edges and the tangent of its half-angle (â‰ˆ1.15Â°): enough to
+// Sun-disc samples for soft shadow edges and the tangent of its half-angle (Ã¢â€°Ë†1.15Ã‚Â°): enough to
 // soften silhouettes like SDL's 4-texel-filtered sun map without a visible sample banding.
 constexpr float kSunDiscSamples = 8.0f;
 constexpr float kSunHalfAngleTan = 0.02f;
@@ -164,11 +164,6 @@ constexpr float kSunHalfAngleTan = 0.02f;
 constexpr UINT kAoSamples = 8;
 constexpr float kAoRadius = 1.0f;
 constexpr UINT kGiMaxRetrace = 8;
-// T20 hardening: above this many pixels a requested full-size AO pass is traced at half size instead.
-// Full-size 8-sample AO plus reflections in one submission at 1440p-class resolutions (>= 3.6 MP)
-// exceeded the GPU watchdog on the RTX 2070 in the neighbourhood (DXGI_ERROR_DEVICE_HUNG, see
-// docs/device-hang-t19.md); 1080p and below keep full-size AO exactly as before.
-constexpr std::uint64_t kFullAoMaxPixels = 2600000;
 constexpr UINT kSamplerSprite = 3, kSamplerTerrain = 4;
 constexpr UINT kSamplerPairRepeat = 9, kSamplerPairClamped = 12, kSamplerPairPoint = 15;
 
@@ -180,7 +175,7 @@ struct ImageBytes {
 
 // One ray instance's record for dxr_sun.hlsl and dxr_gi.hlsl (7 float4 rows, see the shaders'
 // comments; rows e..g are only read by the GI pass: e the material colour, f/g the T20 per-hit PBR
-// metadata â€” albedo multiplier + metallic, emission coefficient + roughness).
+// metadata Ã¢â‚¬â€ albedo multiplier + metallic, emission coefficient + roughness).
 struct alignas(16) ShadowDraw {
     float a[4];  // firstVertex, firstIndex, uvTile.x, uvTile.y
     float b[4];  // uvTile.z, uvTile.w, alphaReference, material colour alpha
@@ -188,7 +183,7 @@ struct alignas(16) ShadowDraw {
     float d[4];  // turning uv: add v to u, add u to v
     float e[4];  // material colour rgb, 0
     float f[4];  // T20: PBR albedo multiplier rgb, metallic
-    float g[4];  // T20: emission coefficient rgb (material emissive Ã— emission scale), roughness
+    float g[4];  // T20: emission coefficient rgb (material emissive Ãƒâ€” emission scale), roughness
 };
 static_assert(sizeof(ShadowDraw) == 112);
 
@@ -574,6 +569,15 @@ struct NativeDxrRenderer::Impl {
     std::size_t lastFrameTriangles = 0;
     bool debugActive = false;
     bool lost = false;
+    // P0.1 (docs/audit-visual-fidelity.md): GPU timestamps per pass. Slots: 0 frame start, 1 geometry
+    // and water G-buffer pre-pass done, 2 TLAS built, 3 sun rays done, 4 AO rays done, 5 scene draws
+    // done, 6 reflection rays and composite done, 7 frame end (after sprites).
+    static constexpr UINT kStampSlots = 8;
+    ComPtr<ID3D12QueryHeap> stampHeap;
+    ComPtr<ID3D12Resource> stampReadback;
+    std::uint64_t stampFrequency = 0;
+    std::uint64_t stampFrames = 0;
+    bool stampLoggedOnce = false;
 
     // T20 (M7): optional PBR material metadata (docs/materials-m7.md), keyed by material name
     // (lower-case) or "*" for every material without its own entry. The sidecar is an external text
@@ -762,7 +766,7 @@ struct NativeDxrRenderer::Impl {
             throw std::runtime_error("native dxr: CreateDXGIFactory2 failed (" + hrText(hr) + ")");
         }
 
-        // The adapter must be the one that drives the monitor the game's window is on (decision Â§5).
+        // The adapter must be the one that drives the monitor the game's window is on (decision Ã‚Â§5).
         const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
         for (UINT i = 0;; ++i) {
             ComPtr<IDXGIAdapter1> candidate;
@@ -875,6 +879,33 @@ struct NativeDxrRenderer::Impl {
         fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (fenceEvent == nullptr) {
             throw std::runtime_error("native dxr: CreateEventW failed");
+        }
+        // P0.1: GPU timestamp query heap and its read-back buffer (best effort: no timestamps if it fails).
+        {
+            D3D12_QUERY_HEAP_DESC qh{};
+            qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            qh.Count = kStampSlots;
+            if (SUCCEEDED(device->CreateQueryHeap(&qh, IID_PPV_ARGS(&stampHeap)))) {
+                D3D12_HEAP_PROPERTIES rbHeap{};
+                rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC rbDesc{};
+                rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rbDesc.Width = kStampSlots * sizeof(std::uint64_t);
+                rbDesc.Height = 1;
+                rbDesc.DepthOrArraySize = 1;
+                rbDesc.MipLevels = 1;
+                rbDesc.Format = DXGI_FORMAT_UNKNOWN;
+                rbDesc.SampleDesc = {1, 0};
+                rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (SUCCEEDED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                              IID_PPV_ARGS(&stampReadback))) &&
+                    SUCCEEDED(queue->GetTimestampFrequency(&stampFrequency)) && stampFrequency > 0) {
+                    diag::info(std::format("dxr: GPU timestamps on ({} slots, {} ticks/s)", kStampSlots, stampFrequency));
+                } else {
+                    stampHeap.Reset();
+                    stampReadback.Reset();
+                }
+            }
         }
 
         // Swapchain on the SDL window's HWND. Tearing is asked for only when DXGI says it can.
@@ -2828,7 +2859,7 @@ struct NativeDxrRenderer::Impl {
     }
 
     // T16/T19: builds one BLAS over a single mesh buffer whose vertices start with the position and
-    // have a fixed stride â€” the terrain grid (8 floats: position, normal, grid coordinates), the lot
+    // have a fixed stride Ã¢â‚¬â€ the terrain grid (8 floats: position, normal, grid coordinates), the lot
     // imposters' mesh (7 floats) and the road quads (6 floats). Their vertices are not MeshPack's, so
     // each gets a geometry description of its own; the hit shaders recognise the instances by their
     // draw table's flag bits (8 terrain, 32 lot imposters, 64 roads) and never fetch MeshPack
@@ -2934,18 +2965,10 @@ struct NativeDxrRenderer::Impl {
             return false;
         }
         // GI targets are best effort: without them the rays still run for the sun shadows.
-        // T20 hardening: above kFullAoMaxPixels a requested full-size AO pass is traced at half size
-        // (bilinearly upsampled as the game's Half Size option does) so a single submission stays
-        // inside the GPU watchdog; see docs/device-hang-t19.md.
-        const bool aoHalfHere = aoHalf || static_cast<std::uint64_t>(w) * h > kFullAoMaxPixels;
-        if (aoHalfHere && !aoHalf) {
-            diag::warnOnce("dxr: full-size AO above ~2.6 megapixels is traced at half size automatically to stay inside the GPU watchdog (choose AO Half Size explicitly to make it a setting)");
-        }
         // GI targets are best effort: without them the rays still run for the sun shadows.
-        if (giState && sceneGbuffer && !ensureGiTargets(w, h, aoHalfHere)) {
+        if (giState && sceneGbuffer && !ensureGiTargets(w, h, aoHalf)) {
             diag::warnOnce("reflections/AO: no video memory for its targets, so they are left out");
         }
-
         std::vector<const GpuPrimitive*> missing;
         for (const Draw& d : casters) {
             if (d.primitive == nullptr || d.primitive->count < 3 || d.primitive->vertices == 0) {
@@ -3256,9 +3279,10 @@ struct NativeDxrRenderer::Impl {
             transition(cmd, gbufferTarget2.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             gbufferState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         }
+        stamp(cmd, 1);
         // The TLAS, built only when this frame's ray instances changed. It holds every instance
-        // prepareRayScene wrote this frame â€” the casters' draws plus the terrain grid and, in the GI
-        // scene, the lot imposters and roads â€” not just the casters' draws: building with only
+        // prepareRayScene wrote this frame Ã¢â‚¬â€ the casters' draws plus the terrain grid and, in the GI
+        // scene, the lot imposters and roads Ã¢â‚¬â€ not just the casters' draws: building with only
         // `casterCount` descriptors silently left the extra instances out of the TLAS (T16/T19).
         (void)casterCount;
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS ti{};
@@ -3277,6 +3301,7 @@ struct NativeDxrRenderer::Impl {
             ++sunTlasBuilds;
             sunTlasDirty = false;
         }
+        stamp(cmd, 2);
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
             srv.Format = DXGI_FORMAT_R32_FLOAT;
@@ -3346,6 +3371,7 @@ struct NativeDxrRenderer::Impl {
                 device->CreateShaderResourceView(sunMask.Get(), &s, srvCpu(kSrvSunMask));
             }
         }
+        stamp(cmd, 3);
         giAoSrvValid = false;
         if (gbuffer && aoStrength > 0.0f) {
             if (giAoState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
@@ -3395,8 +3421,7 @@ struct NativeDxrRenderer::Impl {
             c->params[3] = static_cast<float>(kGiMaxRetrace);
             c->extra[0] = hasSky && skyCube ? 1.0f : 0.0f;
             c->extra[1] = 0.0f;
-            // AO pass downscale (extra.z of dxr_gi.hlsl); T20: half size is forced above kFullAoMaxPixels.
-            c->extra[2] = (aoHalf || static_cast<std::uint64_t>(w) * h > kFullAoMaxPixels) ? 2.0f : 1.0f;
+            c->extra[2] = aoHalf ? 2.0f : 1.0f;  // AO pass downscale (extra.z of dxr_gi.hlsl)
             c->screen[0] = static_cast<float>(w);
             c->screen[1] = static_cast<float>(h);
             c->sunExtra[0] = sunOn && sun != nullptr && sunState ? 1.0f : 0.0f;
@@ -3442,6 +3467,7 @@ struct NativeDxrRenderer::Impl {
                 giAoSrvValid = true;
             }
         }
+        stamp(cmd, 4);
         transition(cmd, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
     }
@@ -3979,7 +4005,7 @@ struct NativeDxrRenderer::Impl {
                 }
             }
             // T19: the neighborhood water sheet (one quad per wet tile at the water level), when the
-            // scene has its six sky faces and its ripple map â€” the SDL renderer's uploadWater checks.
+            // scene has its six sky faces and its ripple map Ã¢â‚¬â€ the SDL renderer's uploadWater checks.
             // Repacked into MeshPack's 17-float vertex layout (position, normal up, tile uv, alpha 1,
             // white colour) so the scene vertex shader draws it into the water shaders' sheet mode.
             if (!t.poolStyleSea && t.sky.size() == 6 && t.ripples.width) {
@@ -4528,6 +4554,7 @@ struct NativeDxrRenderer::Impl {
         cmd->RSSetScissorRects(1, &scissor);
 
         const bool hasScene = scenePipelines[0][0] && r.scene_ && !r.scene_->meshes.empty() && r.scene_->indexBuffer != nullptr;
+        stamp(cmd, 0);
         const bool drawScene3D = hasScene && r.drawScene_ && !r.instancesOnly_;
         const bool haveSprites = !r.sprites_.empty();
         if (!drawScene3D && !haveSprites) {
@@ -4693,7 +4720,7 @@ struct NativeDxrRenderer::Impl {
                     std::memcpy(mat.specular, u.vertex.frame.specular, sizeof mat.specular);
                     mat.aoInfo[0] = giWidth > 0 ? 1.0f / static_cast<float>(giWidth) : 0.0f;
                     mat.aoInfo[1] = giHeight > 0 ? 1.0f / static_cast<float>(giHeight) : 0.0f;
-                    mat.aoInfo[2] = (aoHalf || static_cast<std::uint64_t>(w) * h > kFullAoMaxPixels) ? 1.0f : 0.0f;  // T20: auto half above the pixel budget
+                    mat.aoInfo[2] = aoHalf ? 1.0f : 0.0f;
                     // T14: water surfaces pass the shared pond / pool uniforms to the water shaders
                     // (the material's raw colour is the pool's tint and murk; the pond takes the
                     // outdoors' texture light and moonlight, the pool the sun's colour and night scale,
@@ -4922,6 +4949,13 @@ struct NativeDxrRenderer::Impl {
                                        opaque, drawSamplers, waterDraws, depth, dsv, rtv);
                     drewSun = sunOn;
                     drewAo = giOn && aoStrength > 0.0f;
+                } else {
+                    // No ray work this frame (nothing to trace or targets unavailable): keep the
+                    // timestamp slots monotonic so the pass deltas read zero instead of leaking.
+                    stamp(cmd, 1);
+                    stamp(cmd, 2);
+                    stamp(cmd, 3);
+                    stamp(cmd, 4);
                 }
                 drawList(opaque, 0);
                 draws = index;
@@ -4981,10 +5015,12 @@ struct NativeDxrRenderer::Impl {
                 }
                 drawList(blended, -1);
                 draws = index;
+                stamp(cmd, 5);
                 if (raysOk && giOn) {
                     recordReflectionPass(r, cmd, view.viewProjection, camera.eye, w, h, sunOn, depth, colour, rtv, dsv);
                     drewGi = true;
                 }
+                stamp(cmd, 6);
             }
         }
         if (haveSprites) {
@@ -5043,6 +5079,8 @@ struct NativeDxrRenderer::Impl {
                 }
             }
         }
+        stamp(cmd, 7);
+        resolveStamps(cmd);
         if (lastFrameDraws != draws || lastFrameTriangles != triangles || lastSpriteCount != r.sprites_.size() ||
             lastHadSky != drewSky || lastHadTerrain != drewTerrain || lastHadSun != drewSun || lastHadGi != drewGi || lastHadAo != drewAo ||
             lastWaterPond != waterPond || lastWaterPool != waterPool || lastWaterSea != waterSea) {
@@ -5072,6 +5110,49 @@ struct NativeDxrRenderer::Impl {
                                    w, h, draws, skippedBlended, waterPond + waterPool + waterSea, waterPond, waterPool, waterSea, triangles,
                                    r.sprites_.size(), drewSky ? "yes" : "no", drewTerrain ? "yes" : "no", rays));
         }
+    }
+
+    // P0.1: records a timestamp into the frame's list (no-op when the query heap is unavailable).
+    void stamp(ID3D12GraphicsCommandList* cmd, UINT slot) {
+        if (stampHeap && slot < kStampSlots) {
+            cmd->EndQuery(stampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot);
+        }
+    }
+
+    void resolveStamps(ID3D12GraphicsCommandList* cmd) {
+        if (stampHeap && stampReadback) {
+            cmd->ResolveQueryData(stampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, kStampSlots, stampReadback.Get(), 0);
+        }
+    }
+
+    // Called once the GPU has finished the frame: reads the timestamp read-back and logs the GPU
+    // milliseconds per pass on the first complete timed frame and every 180 frames after.
+    void readStamps() {
+        if (!stampHeap || !stampReadback || stampFrequency == 0) {
+            return;
+        }
+        void* mapped = nullptr;
+        D3D12_RANGE readRange{0, kStampSlots * sizeof(std::uint64_t)};
+        if (FAILED(stampReadback->Map(0, &readRange, &mapped)) || mapped == nullptr) {
+            return;
+        }
+        std::uint64_t v[kStampSlots] = {};
+        std::memcpy(v, mapped, sizeof v);
+        D3D12_RANGE noWrite{0, 0};
+        stampReadback->Unmap(0, &noWrite);
+        if (v[0] == 0 || v[1] == 0 || v[4] == 0 || v[5] == 0 || v[6] == 0 || v[7] == 0 || v[7] <= v[0]) {
+            return;
+        }
+        ++stampFrames;
+        if (stampLoggedOnce && (stampFrames % 180) != 0) {
+            return;
+        }
+        stampLoggedOnce = true;
+        const double toMs = 1000.0 / static_cast<double>(stampFrequency);
+        const auto ms = [&v, toMs](int a, int b) { return v[b] > v[a] ? static_cast<double>(v[b] - v[a]) * toMs : 0.0; };
+        diag::info(std::format("dxr: gpu passes (frame {}): geometry {:.2f} ms, TLAS {:.2f} ms, sun {:.2f} ms, AO {:.2f} ms, scene {:.2f} ms, "
+                               "reflections {:.2f} ms, total {:.2f} ms",
+                               stampFrames, ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(0, 7)));
     }
 
     bool waitForGpu() {
@@ -5191,6 +5272,7 @@ struct NativeDxrRenderer::Impl {
         if (!checkRemoved("after Present")) {
             return false;
         }
+        readStamps();
         presentEndNs = platform::ticksNs();
         ++framesPresented;
         return true;
@@ -5304,6 +5386,7 @@ struct NativeDxrRenderer::Impl {
         if (!waitForGpu() || !checkRemoved("after an off-screen picture")) {
             return std::nullopt;
         }
+        readStamps();
 
         std::uint8_t* data = nullptr;
         D3D12_RANGE readRange{0, static_cast<SIZE_T>(totalBytes)};

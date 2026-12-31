@@ -117,3 +117,13 @@ Verification: lot default `--gpu-debug` `3DC18A64…` and lot sun+full AO `C0998
 are unchanged; a 3422×1338 `--full-size-occlusion --ambient-occlusion 3 --gpu-debug` neighbourhood
 capture logs the note and completes in 12.2 s with no device loss and no validation messages
 (`artifacts/dxr-t19/t20_opt_hood_big_ao3.png`). At 3422×1338 the AO buffer is now 1711×669.
+
+## Correction (P0.1): the automatic half-size AO was removed
+
+GPU timestamp instrumentation showed full-size 8-sample AO at 3422×1338 costs about 22.8 ms of a
+53.3 ms frame on the RTX 2070 (release build; geometry 9.0, TLAS 0.9, scene 12.6, reflections 8.0),
+so ordinary AO cost is not what tripped the watchdog. The silent auto-half override added above
+(`kFullAoMaxPixels`) was therefore removed again; full-size AO is honoured at full target
+resolution and Half Size remains the player's explicit option. The TDR trigger is still under
+investigation (long-session soak with the per-pass log; suspects: live-lot scene repack/upload
+bursts and same-submission BLAS work). See `docs/audit-visual-fidelity.md` §5.

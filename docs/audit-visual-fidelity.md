@@ -103,3 +103,24 @@ paused until P0/P1 land.
 Verified: lot default `--gpu-debug` clean; hash change only where secondary mirror surfaces are
 visible (the default overview contains none ⇒ hash unchanged, see `artifacts/dxr-m6/`). All other
 P0/P1 items are queued for the next passes in the order above.
+
+## 5. P0.1 first increment (landed): GPU timestamps + silent half-size AO removed
+
+- **GPU timestamps per pass** are now recorded on the frame's command list (`stamp`/`resolveStamps`/
+  `readStamps` in `native_dxr_renderer.cpp`; 8-slot timestamp query heap + read-back buffer; logged as
+  `dxr: gpu passes (frame N): geometry … ms, TLAS … ms, sun … ms, AO … ms, scene … ms, reflections …
+  ms, total … ms` on the first complete timed frame and every 180 frames after).
+- **The silent half-size AO override is gone.** `kFullAoMaxPixels` / the forced `aoHalfHere` are
+  removed; full-size AO is traced at full target resolution again and Half Size is only the game's
+  own explicit option.
+- **Measured on the RTX 2070, neighbourhood F001 capture at 3422×1338, full-size AO 8 samples,
+  reflections on (release build):** geometry + water G-buffer pre-pass 9.0 ms, TLAS build 0.9 ms,
+  sun 0 ms (Classic), **full-size AO 22.8 ms**, scene draws 12.6 ms, reflection rays + composite
+  8.0 ms, **total 53.3 ms**. Under `--gpu-debug` the same frame reports AO 18.4 ms, total 394 ms
+  (debug-layer overhead). 1280×800 lot default hash unchanged `83C04A28…`, `--gpu-debug` clean.
+- **Consequence for the watchdog:** steady-state full AO is ~23 ms of the ~53 ms frame, so the
+  3422×1338 device-hang was not caused by ordinary frame cost. The TDR remains open; the next
+  action is a long-session soak with the 180-frame pass log (and logging any frame whose total
+  spikes) to catch the event — prime suspects are the live scene repack/upload bursts and BLAS/TLAS
+  work in the same submission, not the AO ray count. Until it is found, the alpha note tells users
+  to pick Half Size / lower resolution if a timeout occurs.
