@@ -65,22 +65,35 @@ void RayGen() {
         const float3 hitPos = ray.Origin + dir * p.a.x;
         const float3 n = p.a.yzw;
         const float3 toSun = normalize(sunDir.xyz);
-        // Two-sided geometry: offset to the side the light is on, or back-facing surfaces self-shadow.
         const float side = dot(n, toSun) >= 0.0 ? 1.0 : -1.0;
-        RayDesc shadow;
-        shadow.Origin = hitPos + n * (1e-3 * side);
-        shadow.Direction = toSun;
-        shadow.TMin = 1e-4;
-        shadow.TMax = 1000.0;
-        Payload s;
-        s.a = float4(0.0, 0.0, 0.0, 0.0);
-        s.b = float4(0.0, 0.0, 0.0, 0.0);
-        // Mask 0x01 = shadow casters only; hit group record 1 = shadow any-hit group.
-        TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 1, 0, 1, shadow, s);
-        occluded = asuint(s.b.w) != 0u ? 1u : 0u;
-        shadowInst = asuint(s.b.x);  // debug: instance, shadow t bits, checker cell
-        shadowPrim = asuint(s.a.x);
-        shadowCell = asuint(s.b.z);
+        const float3 shadowOrigin = hitPos + n * (1e-3 * side);
+        // Stackless alpha traversal: the shadow hit group returns the nearest caster hit; if it is an
+        // alpha-masked caster in a transparent checker cell, retrace from just past that hit.
+        float tMin = 1e-4;
+        for (int iter = 0; iter < 8 && occluded == 0; ++iter) {
+            RayDesc shadow;
+            shadow.Origin = shadowOrigin;
+            shadow.Direction = toSun;
+            shadow.TMin = tMin;
+            shadow.TMax = 1000.0;
+            Payload s;
+            s.a = float4(0.0, 0.0, 0.0, 0.0);
+            s.b = float4(0.0, 0.0, 0.0, 0.0);
+            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 1, 0, 1, shadow, s);
+            if (asuint(s.b.w) == 0u) {
+                break;  // no more casters along the ray: the sun is visible
+            }
+            const uint inst = asuint(s.b.x);
+            shadowInst = inst;
+            shadowPrim = asuint(s.a.x);
+            shadowCell = asuint(s.b.z);
+            const uint masked = (uint)InstanceRows[inst * 4 + 3].y;
+            if (masked == 1u && (shadowCell & 1u) != 0u) {
+                tMin = s.a.x + 1e-3;  // transparent checker cell: continue past it
+                continue;
+            }
+            occluded = 1u;  // opaque caster or opaque alpha cell blocks the sun
+        }
     }
     OutV[idx] = uint4(occluded, shadowInst, shadowPrim, shadowCell);
 }
@@ -122,30 +135,6 @@ void ClosestHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) 
 bool alphaOpaque(float2 uv) {
     const int s = (int)floor(uv.x * 8.0) + (int)floor(uv.y * 8.0);
     return (s & 1) == 0;
-}
-
-[shader("anyhit")]
-void ShadowAnyHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) {
-    const uint tri = PrimitiveIndex();
-    const uint inst = InstanceIndex();
-    const uint masked = (uint)InstanceRows[inst * 4 + 3].y;
-    if (masked == 1u) {
-        const uint geom = (uint)InstanceRows[inst * 4 + 3].x;
-        const uint4 g = Geoms[geom];
-        const uint base = g.z + tri * 3;
-        const uint i0 = g.x + Indices[base + 0];
-        const uint i1 = g.x + Indices[base + 1];
-        const uint i2 = g.x + Indices[base + 2];
-        const float2 uv0 = float2(Vertices[i0 * 17 + 8], Vertices[i0 * 17 + 9]);
-        const float2 uv1 = float2(Vertices[i1 * 17 + 8], Vertices[i1 * 17 + 9]);
-        const float2 uv2 = float2(Vertices[i2 * 17 + 8], Vertices[i2 * 17 + 9]);
-        // D3D12 barycentrics = weights of vertices 1 and 2 (vertex 0 gets the remainder).
-        const float2 uv = uv0 * (1.0 - attr.barycentrics.x - attr.barycentrics.y) + uv1 * attr.barycentrics.x +
-                          uv2 * attr.barycentrics.y;
-        if (!alphaOpaque(uv)) {
-            IgnoreHit();  // transparent checker cell: the sun ray passes through
-        }
-    }
 }
 
 [shader("closesthit")]

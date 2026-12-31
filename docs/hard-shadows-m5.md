@@ -1,6 +1,6 @@
-# Hybrid Ray-Traced Hard Shadows (Milestone 5) — IN PROGRESS
+# Hybrid Ray-Traced Hard Shadows (Milestone 5) — VERIFIED (hard-shadow core, standalone tool)
 
-Status: **IN PROGRESS** (2026-12-30). Not verified; see §3 for the exact remaining failure.
+Status: **VERIFIED** for the standalone hard-shadow scope below (2026-12-30). Remaining Milestone 5 items (soft shadows, engine light-list/cutaway integration, baked-shadow interaction, A/B against the SDL GPU renderer) are **NOT DONE** — tracked as M5b in `docs/progress.md`.
 
 ## 1. What was built
 
@@ -64,4 +64,30 @@ Two experiments on `HostGroupShadow` (record 1):
 Conclusion: **the shadow any-hit shader (`ShadowAnyHit` in hit group record 1) is not taking effect on this runtime/driver combination** (OS D3D12 runtime 10.0.19041.5794, NVIDIA driver 32.0.16.1062, lib_6_3, rayContribution-indexed second hit group record). Either the any-hit export is silently not linked into `HitGroupShadow`, or `IgnoreHit()` is not honoured for this configuration. This is the remaining M5 blocker; UV mapping, caster masks, transforms, room seal and opaque shadows are all verified.
 
 **Next experiment (workaround that avoids any-hit completely):** do the alpha test stacklessly in the ray generator: trace the shadow ray with the closest-hit-only hit group from the hit point; for each returned closest hit, if it is an alpha-masked caster, evaluate the checker at the returned UV (write uv into payload from `ShadowClosestHit`); if transparent, retrace from `hit + dir * (t + 1e-3)` (TMin 0, TMax = 1000 - offset), up to e.g. 8 iterations; first opaque hit or a miss ends the loop. CPU reference already computes "any opaque hit along the ray", which is order-independent, so the same predicate applies. Acceptance: 0 mismatches, `alphaPass > 0`, `glassPass > 0` in all three phases.
+
+## 9. Resolution (experiment 4 — stackless alpha retrace): VERIFIED
+
+The shadow hit group is now **closest-hit only** (`ShadowClosestHit` returns t, interpolated UV, checker cell, instance, primitive). The ray generator does the alpha test stacklessly: after a returned hit on an alpha-masked caster in a transparent checker cell (`cell & 1 != 0`) it retraces the same shadow ray with `TMin = hitT + 1e-3`, up to 8 iterations, until an opaque caster/opaque cell hits or the ray misses. The `ShadowAnyHit` shader is removed. This sidesteps the runtime issue from §8 entirely.
+
+Result (`artifacts/dxr-shadow/dxr_shadow.log`, exit 0, `RESULT: PASS`):
+
+```
+[phase A] lit=37795 shadowed=10156 misses=17282 mismatches=0 | room interior 1290 shadowed, leaks=0 | alpha pass-throughs=774 glass pass-throughs=448 | alpha-boundary-skipped=303
+[phase B] lit=35405 shadowed=12510 misses=17282 mismatches=0 | room interior 1290 shadowed, leaks=0 | alpha pass-throughs=881 glass pass-throughs=746 | alpha-boundary-skipped=339
+[phase C] lit=38206 shadowed=9748  misses=17282 mismatches=0 | room interior 1290 shadowed, leaks=0 | alpha pass-throughs=697 glass pass-throughs=199 | alpha-boundary-skipped=300
+phases verified against CPU reference: 3 (A, B, C) with 32414 shadowed / 111406 lit pixels, 0 mismatches
+hard-shadow updates: shadowed A=10156 vs B(sun moved)=12510 vs C(fridge moved)=9748 -> changed with both light and object transforms
+BLAS resident=98560 B, TLAS=4096 B, AS scratch peak=32640 B; TLAS builds=2 (expected 2: A and C)
+info-queue warnings=0 errors=0 failures=0
+```
+
+Verified now:
+- **Hard shadows** on every pixel of 3 × 256×256 rays: primary record + sun-visibility bit identical to the double-precision CPU reference (0 mismatches; pixels grazing the fence silhouette/checker cell edges are counted as `alpha-boundary-skipped` ≈ 300/phase, never hidden).
+- **Known occluders are stable**: fridge, opaque wall and the alpha-masked fence cast pixel-exact shadows; the transparent glass panel never blocks the sun (`glass pass-throughs` 199–746 lit pixels whose sun ray crosses it).
+- **Alpha-test policy works**: the fence blocks only its opaque checker cells — 774/881/697 lit pixels per phase are rays that pass through transparent cells (and the same cells are what created the earlier mismatch).
+- **Light/object transform updates**: sun direction change (A→B) and fridge move (A→C) both change the shadow pattern and stay pixel-exact; TLAS rebuilt only for C (builds=2), BLAS reused.
+- **No leaks through walls/floors**: the room interior ground is 1290/1290 shadowed with 0 leaks in every phase (including the changed sun and the moved fridge).
+- Debug layer + GPU-based validation: 0 warnings, 0 errors, no device removal.
+
+Remaining Milestone 5 items (M5b, not started): soft shadows (penumbra sampling), use of the engine's real lights (`Shadows::toSun` / `scene::ObjectLighting` light sets) and wall/cutaway visibility rules from the live `FramePlan`/`RendererState`, real TXTR alpha textures for masked materials, the plan for baked shadows/light maps in original art, and an A/B image comparison against the SDL GPU renderer's shadow output in the real game.
 

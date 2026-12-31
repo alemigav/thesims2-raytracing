@@ -540,14 +540,14 @@ bool initGpu(Gpu& gpu, Dump& d) {
         fail("missing raytrace_shadow.dxil next to the exe");
         return false;
     }
-    const wchar_t* names[6] = {L"RayGen", L"MissPrimary", L"MissShadow", L"ClosestHit", L"ShadowAnyHit", L"ShadowClosestHit"};
-    D3D12_EXPORT_DESC exports[6] = {};
-    for (int i = 0; i < 6; ++i) {
+    const wchar_t* names[5] = {L"RayGen", L"MissPrimary", L"MissShadow", L"ClosestHit", L"ShadowClosestHit"};
+    D3D12_EXPORT_DESC exports[5] = {};
+    for (int i = 0; i < 5; ++i) {
         exports[i].Name = names[i];
     }
     D3D12_DXIL_LIBRARY_DESC lib{};
     lib.DXILLibrary = {dxil.data(), dxil.size()};
-    lib.NumExports = 6;
+    lib.NumExports = 5;
     lib.pExports = exports;
     D3D12_HIT_GROUP_DESC hgPrimary{}, hgShadow{};
     hgPrimary.HitGroupExport = L"HitGroupPrimary";
@@ -555,8 +555,7 @@ bool initGpu(Gpu& gpu, Dump& d) {
     hgPrimary.ClosestHitShaderImport = L"ClosestHit";
     hgShadow.HitGroupExport = L"HitGroupShadow";
     hgShadow.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
-    hgShadow.AnyHitShaderImport = L"ShadowAnyHit";
-    hgShadow.ClosestHitShaderImport = L"ShadowClosestHit";
+    hgShadow.ClosestHitShaderImport = L"ShadowClosestHit";  // alpha handled by the raygen retrace loop
     D3D12_RAYTRACING_SHADER_CONFIG sc{};
     sc.MaxPayloadSizeInBytes = 32;
     sc.MaxAttributeSizeInBytes = 8;
@@ -1119,7 +1118,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool changed = a.shadowed != b.shadowed && b.shadowed != c.shadowed;
     const bool pass = g_failures == 0 && g_errorsSeen == 0 && a.errors == 0 && b.errors == 0 && c.errors == 0 && a.shadowed > 0 && b.shadowed > 0 &&
                       c.shadowed > 0 && a.lit > 0 && b.lit > 0 && c.lit > 0 && a.interiorLeaks == 0 && b.interiorLeaks == 0 && c.interiorLeaks == 0 &&
-                      a.interior > 0 && b.interior > 0 && c.interior > 0 && a.glassPass > 0 && changed && tlasBuilds == 2;
+                      a.interior > 0 && b.interior > 0 && c.interior > 0 && a.alphaPass > 0 && a.glassPass > 0 && changed && tlasBuilds == 2;
     std::printf("info-queue warnings=%d errors=%d failures=%d\n", g_warningsSeen, g_errorsSeen, g_failures);
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
