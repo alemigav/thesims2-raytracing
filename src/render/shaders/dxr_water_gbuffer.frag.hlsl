@@ -103,7 +103,11 @@ PSOut main(PSInput input) {
         float alpha = max(0.2 + 0.8 * pow(facing, 5), 0);
         alpha = lerp(alpha, 1, murk * 1.2);
         o.normal = float4(nWorld, 1.0);
-        o.reflect = float4(alpha * (1 - murk), 0.0, 0.0, 0.0);
+        // T20 fix: the reflection weight is a scalar for all three colour channels (it used to be
+        // written to the red channel alone, so the composite added only the red part of the traced
+        // pool reflection — the red/mauve wavy cast over pools).
+        const float reflectWeight = alpha * (1 - murk);
+        o.reflect = float4(reflectWeight, reflectWeight, reflectWeight, 0.0);
         return o;
     }
 
