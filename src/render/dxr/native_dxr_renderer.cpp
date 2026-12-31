@@ -136,6 +136,9 @@ constexpr UINT kSrvDepth = 10, kSrvCutouts = 11, kSrvSunMask = 12, kSrvSunUav = 
 // (t0..t2). The colour copy of the frame (for screen-space reflection hit colours) follows.
 constexpr UINT kSrvGbuf = 14, kSrvGbuf2 = 15, kSrvRefl = 16, kSrvAo = 17, kSrvAoUav = 18, kSrvReflUav = 19;
 constexpr UINT kSrvColour = 20;
+// T19: the neighborhood's road texture array (and, next to it, the terrain light map the roads are
+// multiplied by) for the road pass; the lot imposters' own textures follow each frame's dynamic slots.
+constexpr UINT kSrvRoads = 21;
 constexpr UINT kSrvDynamicBase = 24;
 constexpr UINT kGiComposeTextures = 3;  // G-buffer, G-buffer scale and reflection: one table
 constexpr UINT kSrvPerDraw = 4;      // base texture, light map, normal map, wall mask
@@ -282,6 +285,37 @@ struct NativeDxrRenderer::SceneState {
     D3D12_INDEX_BUFFER_VIEW terrainIndexView{};
     unsigned terrainIndexCount = 0;
     ComPtr<ID3D12Resource> terrainPaintsTex, terrainAlphasTex, terrainCellsTex, terrainLightTex, terrainGradientTex;
+
+    // T19: the neighborhood's roads (a quad per road tile, its texture blended over the terrain and
+    // multiplied by the terrain's light map) and the lots' imposters (flat models of each lot's
+    // terrain, walls, object slices and roofs, each part textured from imposterTextures). Drawn with
+    // the game's own road.vert/frag and imposter.vert/frag shaders, like the sky and terrain.
+    bool hasRoads = false;
+    std::vector<float> roadVertices;
+    std::vector<std::uint32_t> roadIndices;
+    unsigned roadIndexCount = 0;
+    float roadLightMapSize = 1.0f;
+    std::uint32_t roadTextureCount = 0;
+    std::vector<ImageBytes> roadTextureData;
+    ComPtr<ID3D12Resource> roadVertexBuffer, roadIndexBuffer, roadTexturesTex;
+    D3D12_VERTEX_BUFFER_VIEW roadVertexView{};
+    D3D12_INDEX_BUFFER_VIEW roadIndexView{};
+    struct ImposterDraw {
+        int kind = 0;  // 0 terrain, 1 wall, 2 object slice, 3 roof (PaintedTerrain::ImposterPart::Kind)
+        std::uint32_t lot = 0, texture = 0;
+        int lightMap = -1;
+        float tint[3] = {1, 1, 1};
+        std::uint32_t firstIndex = 0, indexCount = 0;
+        std::int32_t vertexOffset = 0;
+    };
+    std::vector<ImposterDraw> imposterDraws;
+    std::vector<float> imposterVertices;
+    std::vector<std::uint32_t> imposterIndices;
+    std::vector<ImageBytes> imposterTextureData;
+    std::vector<ComPtr<ID3D12Resource>> imposterTextures;  // by the terrain's imposter texture index
+    ComPtr<ID3D12Resource> imposterVertexBuffer, imposterIndexBuffer;
+    D3D12_VERTEX_BUFFER_VIEW imposterVertexView{};
+    D3D12_INDEX_BUFFER_VIEW imposterIndexView{};
 
     // M5.8: BLASes of the primitives used as sun-shadow casters, built the first time a shadow frame
     // needs them. Keyed by primitive (they point into this state's vertex and index buffers, so
@@ -456,6 +490,12 @@ struct NativeDxrRenderer::Impl {
         const Draw* draw = nullptr;
     };
     std::size_t lastWaterPond = 0, lastWaterPool = 0;
+
+    // T19: neighborhood roads and lot imposters (the game's road and imposter shaders).
+    ComPtr<ID3D12RootSignature> roadRootSignature, imposterRootSignature;
+    ComPtr<ID3D12PipelineState> roadPipeline;
+    ComPtr<ID3D12PipelineState> imposterLightPipeline, imposterTerrainPipeline, imposterWallPipeline, imposterRoofPipeline,
+        imposterFadedWallPipeline, imposterFadedRoofPipeline;
 
     UINT width = 0;
     UINT height = 0;
@@ -1206,6 +1246,59 @@ struct NativeDxrRenderer::Impl {
         spriteParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         spriteRootSignature = createRootSignature(spriteParams, 4, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "sprite");
 
+        // T19: the neighborhood road and lot imposter root signatures (the game's road/imposter
+        // shaders' register spaces): view-projection (b0 space1, vertex), the pass's own constants
+        // (b0 space3, pixel: 4 floats for Road, 12 for Part), the textures (t0.. space2) and a pair of
+        // samplers (s0..s1 space2).
+        const auto neighborhoodRoot = [&](UINT pixelConstants, UINT srvTables, const char* what) {
+            D3D12_ROOT_PARAMETER params[5]{};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[0].Constants = {0, 1, 16};
+            params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[1].Constants = {0, 3, pixelConstants};
+            params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            D3D12_DESCRIPTOR_RANGE srvRange{};
+            srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            srvRange.NumDescriptors = 1;
+            srvRange.BaseShaderRegister = 0;
+            srvRange.RegisterSpace = 2;
+            D3D12_DESCRIPTOR_RANGE srvRange1{};
+            srvRange1.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            srvRange1.NumDescriptors = 1;
+            srvRange1.BaseShaderRegister = 1;
+            srvRange1.RegisterSpace = 2;
+            D3D12_DESCRIPTOR_RANGE both = srvRange;  // one table of two consecutive descriptors (roads)
+            both.NumDescriptors = 2;
+            if (srvTables == 1) {
+                // One table: t0 = road texture array, t1 = the terrain light map next to it.
+                params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[2].DescriptorTable = {1, &both};
+                params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            } else {
+                // Two tables of one: t0 = the imposter's texture, t1 = its second picture (never used
+                // apart from the snow layers, which stay out).
+                params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[2].DescriptorTable = {1, &srvRange};
+                params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[3].DescriptorTable = {1, &srvRange1};
+                params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            }
+            D3D12_DESCRIPTOR_RANGE smpRange{};
+            smpRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            smpRange.NumDescriptors = 2;
+            smpRange.BaseShaderRegister = 0;
+            smpRange.RegisterSpace = 2;
+            const UINT samplerParam = srvTables == 1 ? 3 : 4;
+            params[samplerParam].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[samplerParam].DescriptorTable = {1, &smpRange};
+            params[samplerParam].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            return createRootSignature(params, samplerParam + 1, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, what);
+        };
+        roadRootSignature = neighborhoodRoot(4, 1, "road");
+        imposterRootSignature = neighborhoodRoot(12, 2, "lot imposter");
+
         const auto makePso = [&](const char* what, ID3D12RootSignature* rootSignature, const std::vector<std::uint8_t>& vs,
                                  const std::vector<std::uint8_t>& ps, const D3D12_INPUT_ELEMENT_DESC* layout, UINT layoutCount,
                                  D3D12_CULL_MODE cull, bool depthTest, bool depthWrite, bool blend) {
@@ -1259,12 +1352,91 @@ struct NativeDxrRenderer::Impl {
         };
         spritePipeline = makePso("sprite", spriteRootSignature.Get(), spriteVs, spritePs, spriteLayout, 3, D3D12_CULL_MODE_NONE, false, false, true);
 
+        // T19: the neighborhood road and lot imposter pipelines, from the game's road.vert/frag and
+        // imposter.vert/frag shaders. Roads blend over the terrain (SRC_ALPHA / 1-SRC_ALPHA) writing
+        // depth. Imposters: the terrain light map darkens what is below (DST_COLOR / 1-SRC_ALPHA), the
+        // terrain picture goes over it premultiplied (ONE / 1-SRC_ALPHA), walls and object slices are
+        // premultiplied alpha-tested with depth writes, roofs are opaque and two-sided; a fading
+        // imposter's walls and roofs blend by their alpha without depth writes.
+        {
+            const std::vector<std::uint8_t> roadVs = requireShader("road.vert.dxil");
+            const std::vector<std::uint8_t> roadPs = requireShader("road.frag.dxil");
+            const std::vector<std::uint8_t> imposterVs = requireShader("imposter.vert.dxil");
+            const std::vector<std::uint8_t> imposterPs = requireShader("imposter.frag.dxil");
+            const auto makeNeighborhoodPso = [&](const char* what, ID3D12RootSignature* root, const std::vector<std::uint8_t>& vs,
+                                                 const std::vector<std::uint8_t>& ps, const D3D12_INPUT_ELEMENT_DESC* layout, UINT layoutCount,
+                                                 bool blend, D3D12_BLEND src, D3D12_BLEND dst, bool depthWrite, D3D12_CULL_MODE cull,
+                                                 bool frontCcw) {
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+                d.pRootSignature = root;
+                d.VS = {vs.data(), vs.size()};
+                d.PS = {ps.data(), ps.size()};
+                d.BlendState.RenderTarget[0].BlendEnable = blend ? TRUE : FALSE;
+                d.BlendState.RenderTarget[0].SrcBlend = src;
+                d.BlendState.RenderTarget[0].DestBlend = dst;
+                d.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+                // SrcBlendAlpha must be an alpha-combining factor: DEST_COLOR (the imposter light
+                // map's multiply) is colour-only, so the alpha channel uses ONE there (the target's
+                // alpha is never read).
+                d.BlendState.RenderTarget[0].SrcBlendAlpha = src == D3D12_BLEND_DEST_COLOR ? D3D12_BLEND_ONE : src;
+                d.BlendState.RenderTarget[0].DestBlendAlpha = dst;
+                d.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                d.SampleMask = UINT_MAX;
+                d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                d.RasterizerState.CullMode = cull;
+                d.RasterizerState.FrontCounterClockwise = frontCcw ? TRUE : FALSE;
+                d.RasterizerState.DepthClipEnable = TRUE;
+                d.DepthStencilState.DepthEnable = TRUE;
+                d.DepthStencilState.DepthWriteMask = depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+                d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+                d.DepthStencilState.StencilEnable = FALSE;
+                d.InputLayout = {layout, layoutCount};
+                d.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+                d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                d.NumRenderTargets = 1;
+                d.RTVFormats[0] = kFormat;
+                d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+                d.SampleDesc = {1, 0};
+                ComPtr<ID3D12PipelineState> out;
+                const HRESULT hr2 = device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out));
+                if (FAILED(hr2)) {
+                    throw std::runtime_error(std::string("native dxr: creating the ") + what + " pipeline failed (" + hrText(hr2) + ")");
+                }
+                return out;
+            };
+            const D3D12_INPUT_ELEMENT_DESC roadLayout[] = {
+                {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 2, DXGI_FORMAT_R32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            };
+            const D3D12_INPUT_ELEMENT_DESC imposterLayout[] = {
+                {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            };
+            roadPipeline = makeNeighborhoodPso("road", roadRootSignature.Get(), roadVs, roadPs, roadLayout, 3, true, D3D12_BLEND_SRC_ALPHA,
+                                               D3D12_BLEND_INV_SRC_ALPHA, true, D3D12_CULL_MODE_NONE, false);
+            imposterLightPipeline = makeNeighborhoodPso("imposter light map", imposterRootSignature.Get(), imposterVs, imposterPs, imposterLayout, 3,
+                                                        true, D3D12_BLEND_DEST_COLOR, D3D12_BLEND_INV_SRC_ALPHA, false, D3D12_CULL_MODE_BACK, true);
+            imposterTerrainPipeline = makeNeighborhoodPso("imposter terrain", imposterRootSignature.Get(), imposterVs, imposterPs, imposterLayout, 3,
+                                                          true, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, false, D3D12_CULL_MODE_BACK, true);
+            imposterWallPipeline = makeNeighborhoodPso("imposter wall", imposterRootSignature.Get(), imposterVs, imposterPs, imposterLayout, 3, true,
+                                                       D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, true, D3D12_CULL_MODE_BACK, true);
+            imposterRoofPipeline = makeNeighborhoodPso("imposter roof", imposterRootSignature.Get(), imposterVs, imposterPs, imposterLayout, 3, false,
+                                                       D3D12_BLEND_ONE, D3D12_BLEND_ZERO, true, D3D12_CULL_MODE_NONE, true);
+            imposterFadedWallPipeline = makeNeighborhoodPso("faded imposter wall", imposterRootSignature.Get(), imposterVs, imposterPs, imposterLayout, 3,
+                                                            true, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, false, D3D12_CULL_MODE_BACK, true);
+            imposterFadedRoofPipeline = makeNeighborhoodPso("faded imposter roof", imposterRootSignature.Get(), imposterVs, imposterPs, imposterLayout, 3,
+                                                            true, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, false, D3D12_CULL_MODE_NONE, true);
+        }
+
         createSunPipeline();
         createGiPipeline();
         createCompositePipeline();
         diag::info(std::format("dxr: pipelines ready (pattern {}, {}; scene {}, {}; sky, terrain, ui from the game's shaders; sun dxr_sun.dxil; "
                                "reflections and AO dxr_gi.dxil, G-buffer dxr_gbuffer.frag.dxil, composite dxr_composite.frag.dxil, water "
-                               "dxr_water.frag.dxil / dxr_water_gbuffer.frag.dxil)",
+                               "dxr_water.frag.dxil / dxr_water_gbuffer.frag.dxil; roads and lot imposters road.vert/frag.dxil, imposter.vert/frag.dxil)",
                                diag::utf8(vsPath.filename()), diag::utf8(psPath.filename()), diag::utf8(sceneVsPath.filename()),
                                diag::utf8(scenePsPath.filename())));
 
@@ -1614,6 +1786,14 @@ struct NativeDxrRenderer::Impl {
         }
         if (s->terrainGradientTex) {
             device->CreateShaderResourceView(s->terrainGradientTex.Get(), nullptr, srvCpu(kSrvTerrain + 4));
+        }
+        // T19: the road texture array at kSrvRoads and, right next to it (the road shader's t1), the
+        // terrain light map the roads are multiplied by.
+        if (s->hasRoads && s->roadTexturesTex) {
+            arraySrv(s->roadTexturesTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, s->roadTextureCount, kSrvRoads);
+        }
+        if (s->terrainLightTex) {
+            device->CreateShaderResourceView(s->terrainLightTex.Get(), nullptr, srvCpu(kSrvRoads + 1));
         }
     }
 
@@ -3266,6 +3446,65 @@ struct NativeDxrRenderer::Impl {
                 u.snowLight[2] = t.snowLight[2];
                 u.snowLight[3] = 0.0f;
             }
+            // T19: the neighborhood's roads (a quad per road tile, blended over the terrain, multiplied
+            // by the terrain light map) and the lots' imposters (flat terrain, wall, object-slice and
+            // roof parts, each part with its texture from imposterTextures).
+            if (!t.roads.empty() && !t.roadTextures.empty()) {
+                const RoadMesh rm = roadQuads(t);
+                if (!rm.mesh.indices.empty() && !rm.mesh.vertices.empty()) {
+                    state->hasRoads = true;
+                    state->roadVertices = rm.mesh.vertices;
+                    state->roadIndices = rm.mesh.indices;
+                    state->roadLightMapSize = t.lightMapScale * t.tileSize;
+                    state->roadTextureCount = static_cast<std::uint32_t>(t.roadTextures.size());
+                    state->roadTextureData.resize(t.roadTextures.size());
+                    for (std::size_t i = 0; i < t.roadTextures.size(); ++i) {
+                        scene::Image decoded;
+                        const scene::Image& plain = withPixels(t.roadTextures[i], decoded);
+                        if (complete(plain)) {
+                            state->roadTextureData[i] = {plain.width, plain.height, plain.rgba};
+                        }
+                    }
+                }
+            }
+            if (!t.imposters.empty() && !t.imposterTextures.empty()) {
+                const ImposterMesh im = imposterParts(t);
+                if (!im.mesh.indices.empty() && !im.mesh.vertices.empty() && !im.draws.empty()) {
+                    state->imposterVertices = im.mesh.vertices;
+                    state->imposterIndices = im.mesh.indices;
+                    state->imposterDraws.reserve(im.draws.size());
+                    std::vector<std::uint8_t> used(t.imposterTextures.size(), 0);
+                    for (const auto& p : im.draws) {
+                        SceneState::ImposterDraw d;
+                        d.kind = static_cast<int>(p.kind);
+                        d.lot = p.lot;
+                        d.texture = p.texture;
+                        d.lightMap = p.lightMap;
+                        std::copy_n(p.tint.begin(), 3, d.tint);
+                        d.firstIndex = p.firstIndex;
+                        d.indexCount = p.indexCount;
+                        d.vertexOffset = p.vertexOffset;
+                        state->imposterDraws.push_back(d);
+                        if (p.texture < used.size()) {
+                            used[p.texture] = 1;
+                        }
+                        if (p.lightMap >= 0 && static_cast<std::size_t>(p.lightMap) < used.size()) {
+                            used[static_cast<std::size_t>(p.lightMap)] = 1;
+                        }
+                    }
+                    state->imposterTextureData.resize(used.size());
+                    for (std::size_t i = 0; i < used.size(); ++i) {
+                        if (!used[i]) {
+                            continue;
+                        }
+                        scene::Image decoded;
+                        const scene::Image& plain = withPixels(t.imposterTextures[i], decoded);
+                        if (complete(plain)) {
+                            state->imposterTextureData[i] = {plain.width, plain.height, plain.rgba};
+                        }
+                    }
+                }
+            }
         }
         return state;
     }
@@ -3471,6 +3710,108 @@ struct NativeDxrRenderer::Impl {
             state->terrainLight = {};
             state->terrainGradient = {};
         }
+        // T19: the roads: their quads and the road texture array.
+        if (state->hasRoads && !state->roadVertices.empty() && !state->roadIndices.empty()) {
+            const std::size_t rvBytes = state->roadVertices.size() * sizeof(float);
+            const std::size_t riBytes = state->roadIndices.size() * sizeof(std::uint32_t);
+            ComPtr<ID3D12Resource> rv = uploadBuffer(state->roadVertices.data(), rvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                     "road vertex buffer");
+            ComPtr<ID3D12Resource> ri = uploadBuffer(state->roadIndices.data(), riBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "road index buffer");
+            if (!rv || !ri) {
+                return;
+            }
+            state->roadVertexBuffer = rv;
+            state->roadIndexBuffer = ri;
+            state->roadVertexView = {rv->GetGPUVirtualAddress(), static_cast<UINT>(rvBytes), kRoadFloats * sizeof(float)};
+            state->roadIndexView = {ri->GetGPUVirtualAddress(), static_cast<UINT>(riBytes), DXGI_FORMAT_R32_UINT};
+            state->roadIndexCount = static_cast<unsigned>(state->roadIndices.size());
+            state->roadVertices.clear();
+            state->roadVertices.shrink_to_fit();
+            state->roadIndices.clear();
+            state->roadIndices.shrink_to_fit();
+            std::vector<TextureJob> jobs;
+            UINT tw = 0, th = 0;
+            for (const ImageBytes& p : state->roadTextureData) {
+                if (p.width > 0 && p.height > 0) {
+                    tw = p.width;
+                    th = p.height;
+                    break;
+                }
+            }
+            if (tw > 0 && state->roadTextureCount > 0) {
+                state->roadTexturesTex = makeTexture2D(tw, th, DXGI_FORMAT_R8G8B8A8_UNORM, state->roadTextureCount);
+                if (state->roadTexturesTex) {
+                    for (UINT layer = 0; layer < state->roadTextureCount; ++layer) {
+                        const ImageBytes& p = state->roadTextureData[layer];
+                        if (p.width == tw && p.height == th) {
+                            jobs.push_back({state->roadTexturesTex.Get(), layer, p.rgba.data(), tw, th, tw * 4});
+                        }
+                    }
+                }
+            }
+            if (!jobs.empty() && !uploadTextures(jobs)) {
+                return;
+            }
+            state->roadTextureData.clear();
+            state->roadTextureData.shrink_to_fit();
+            // The road pass's two descriptors: the road texture array (t0) and the terrain light map
+            // (t1) the roads are multiplied by. (fillStaticSrvs writes them again if the heap grows.)
+            if (state->roadTexturesTex) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+                s.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                s.Texture2DArray.MipLevels = 1;
+                s.Texture2DArray.ArraySize = state->roadTextureCount;
+                device->CreateShaderResourceView(state->roadTexturesTex.Get(), &s, srvCpu(kSrvRoads));
+            }
+            if (state->terrainLightTex) {
+                device->CreateShaderResourceView(state->terrainLightTex.Get(), nullptr, srvCpu(kSrvRoads + 1));
+            }
+        }
+        // T19: the lot imposters: their vertices and indices, and one texture per picture the parts use.
+        if (!state->imposterDraws.empty() && !state->imposterVertices.empty() && !state->imposterIndices.empty()) {
+            const std::size_t ivBytes = state->imposterVertices.size() * sizeof(float);
+            const std::size_t iiBytes = state->imposterIndices.size() * sizeof(std::uint32_t);
+            ComPtr<ID3D12Resource> iv = uploadBuffer(state->imposterVertices.data(), ivBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                     "imposter vertex buffer");
+            ComPtr<ID3D12Resource> ii = uploadBuffer(state->imposterIndices.data(), iiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                                                     "imposter index buffer");
+            if (!iv || !ii) {
+                return;
+            }
+            state->imposterVertexBuffer = iv;
+            state->imposterIndexBuffer = ii;
+            state->imposterVertexView = {iv->GetGPUVirtualAddress(), static_cast<UINT>(ivBytes), kImposterFloats * sizeof(float)};
+            state->imposterIndexView = {ii->GetGPUVirtualAddress(), static_cast<UINT>(iiBytes), DXGI_FORMAT_R32_UINT};
+            state->imposterVertices.clear();
+            state->imposterVertices.shrink_to_fit();
+            state->imposterIndices.clear();
+            state->imposterIndices.shrink_to_fit();
+            std::vector<TextureJob> jobs;
+            state->imposterTextures.resize(state->imposterTextureData.size());
+            std::size_t uploaded = 0;
+            for (std::size_t i = 0; i < state->imposterTextureData.size(); ++i) {
+                const ImageBytes& p = state->imposterTextureData[i];
+                if (p.width == 0 || p.height == 0 || p.rgba.empty()) {
+                    continue;
+                }
+                ComPtr<ID3D12Resource> tex = makeTexture2D(p.width, p.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+                if (!tex) {
+                    continue;
+                }
+                jobs.push_back({tex.Get(), 0, p.rgba.data(), p.width, p.height, p.width * 4});
+                state->imposterTextures[i] = std::move(tex);
+                ++uploaded;
+            }
+            if (!jobs.empty() && !uploadTextures(jobs)) {
+                return;
+            }
+            state->imposterTextureData.clear();
+            state->imposterTextureData.shrink_to_fit();
+            diag::info(std::format("dxr: neighborhood: {} road quads ({} indices), {} lot imposter parts ({} textures)", state->roadIndexCount / 6,
+                                   state->roadIndexCount, state->imposterDraws.size(), uploaded));
+        }
         // The scene's own skybox (none when the scene has none), as the SDL renderer's upload sets it.
         // The daylight refresh can replace it later through setSkybox.
         setSkyCube(state->skyFaces);
@@ -3478,9 +3819,11 @@ struct NativeDxrRenderer::Impl {
         state->skyFaces.shrink_to_fit();
 
         state->uploaded = true;
-        diag::info(std::format("dxr: scene uploaded: {} meshes ({} primitives, {:.2f} MB vertices + {:.2f} MB indices), {} images, terrain {}",
+        diag::info(std::format("dxr: scene uploaded: {} meshes ({} primitives, {:.2f} MB vertices + {:.2f} MB indices), {} images, terrain {}, roads {}, "
+                               "imposters {}",
                                state->meshes.size(), state->primitives, static_cast<double>(vertexBytes) / 1.0e6,
-                               static_cast<double>(indexBytes) / 1.0e6, state->imagesUploaded, state->hasTerrain ? "yes" : "no"));
+                               static_cast<double>(indexBytes) / 1.0e6, state->imagesUploaded, state->hasTerrain ? "yes" : "no",
+                               state->roadIndexCount / 6, state->imposterDraws.size()));
     }
 
     // Room for `draws` draws' constants in the mapped upload buffer.
@@ -3560,6 +3903,83 @@ struct NativeDxrRenderer::Impl {
         windowDepthWidth = width;
         windowDepthHeight = height;
         return true;
+    }
+
+    // T19: draws one half of the lot imposters through the game's imposter shader: `building` false
+    // for the ground parts (the terrain light map at mode 0, then the lot's terrain picture at mode 1),
+    // true for the buildings' walls (mode 1, alpha above 64, premultiplied, depth write), object
+    // slices (mode 1, alpha above 127) and roofs (mode 2, opaque, two-sided). `srvBase` is where this
+    // frame's imposter texture descriptors start.
+    void drawImposterParts(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection, bool building, UINT srvBase) {
+        const SceneState& s = *r.scene_;
+        cmd->SetGraphicsRootSignature(imposterRootSignature.Get());
+        cmd->SetGraphicsRoot32BitConstants(0, 16, viewProjection.m.data(), 0);
+        cmd->IASetVertexBuffers(0, 1, &s.imposterVertexView);
+        cmd->IASetIndexBuffer(&s.imposterIndexView);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const float light[3] = {r.imposterLight_[0], r.imposterLight_[1], r.imposterLight_[2]};
+        const auto drawPart = [&](ID3D12PipelineState* pso, const SceneState::ImposterDraw& d, UINT textureSlot, float cutoff, float mode, float alpha,
+                                  UINT samplerSlot) {
+            if (!pso) {
+                return;
+            }
+            cmd->SetPipelineState(pso);
+            const float u[12] = {d.tint[0], d.tint[1], d.tint[2], cutoff, mode, light[0], light[1], light[2], alpha, 0.0f, 0.0f, 0.0f};
+            cmd->SetGraphicsRoot32BitConstants(1, 12, u, 0);
+            cmd->SetGraphicsRootDescriptorTable(2, srvGpu(textureSlot));
+            cmd->SetGraphicsRootDescriptorTable(3, srvGpu(textureSlot));
+            cmd->SetGraphicsRootDescriptorTable(4, samplerGpu(samplerSlot));
+            cmd->DrawIndexedInstanced(d.indexCount, 1, d.firstIndex, d.vertexOffset, 0);
+        };
+        if (!building) {
+            for (const SceneState::ImposterDraw& d : s.imposterDraws) {
+                if (d.kind != 0 || r.imposterLeftOut(d.lot)) {
+                    continue;
+                }
+                if (d.lightMap >= 0) {
+                    drawPart(imposterLightPipeline.Get(), d, srvBase + static_cast<UINT>(d.lightMap), 0.0f, 0.0f, 1.0f, 0);
+                }
+                drawPart(imposterTerrainPipeline.Get(), d, srvBase + d.texture, 0.0f, 1.0f, 1.0f, 0);
+            }
+            return;
+        }
+        for (const SceneState::ImposterDraw& d : s.imposterDraws) {
+            if (d.kind == 0 || r.imposterLeftOut(d.lot)) {
+                continue;
+            }
+            const float alpha = r.imposterAlpha(d.lot);
+            const UINT texture = srvBase + d.texture;
+            switch (d.kind) {
+            case 1:  // wall
+                drawPart(alpha < 1.0f ? imposterFadedWallPipeline.Get() : imposterWallPipeline.Get(), d, texture, 64.0f / 255.0f, 1.0f, alpha, 2);
+                break;
+            case 2:  // object slice: keeps its blend and depth write as it fades
+                drawPart(imposterWallPipeline.Get(), d, texture, 127.0f / 255.0f, 1.0f, alpha, 2);
+                break;
+            case 3:  // roof
+                drawPart(alpha < 1.0f ? imposterFadedRoofPipeline.Get() : imposterRoofPipeline.Get(), d, texture, -1.0f, 2.0f, alpha, 1);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    // T19: the neighborhood roads: one draw of all the road quads with the road texture array (t0)
+    // and the terrain light map (t1), blended over the terrain.
+    void drawRoads(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection) {
+        const SceneState& s = *r.scene_;
+        cmd->SetGraphicsRootSignature(roadRootSignature.Get());
+        cmd->SetPipelineState(roadPipeline.Get());
+        cmd->SetGraphicsRoot32BitConstants(0, 16, viewProjection.m.data(), 0);
+        const float road[4] = {s.roadLightMapSize, 0.0f, 0.0f, 0.0f};
+        cmd->SetGraphicsRoot32BitConstants(1, 4, road, 0);
+        cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvRoads));
+        cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(0));
+        cmd->IASetVertexBuffers(0, 1, &s.roadVertexView);
+        cmd->IASetIndexBuffer(&s.roadIndexView);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->DrawIndexedInstanced(s.roadIndexCount, 1, 0, 0, 0);
     }
 
     // Records one complete frame into `cmd`: the clear, the sky, the frame plan's opaque list, the
@@ -3648,8 +4068,17 @@ struct NativeDxrRenderer::Impl {
             const std::size_t total = opaque.size() + layers.size() + blended.size();
             const bool constantsOk = total == 0 || ensureDrawConstants(total);
             const UINT spriteRuns = haveSprites ? static_cast<UINT>(r.sprites_.size()) : 0;
+            const UINT imposterSlots = r.scene_ ? static_cast<UINT>(r.scene_->imposterTextures.size()) : 0u;
             const UINT dynamicNeeded = kSrvDynamicBase + static_cast<UINT>(kSrvPerDraw * total) + spriteRuns + 2;
-            const bool srvOk = ensureSrvCapacity(r, dynamicNeeded);
+            // T19: this frame's lot imposter texture descriptors sit right after the dynamic slots.
+            const UINT imposterSrvBase = dynamicNeeded;
+            const bool srvOk = ensureSrvCapacity(r, dynamicNeeded + imposterSlots);
+            if (srvOk && imposterSlots > 0) {
+                for (UINT i = 0; i < imposterSlots; ++i) {
+                    ID3D12Resource* tex = r.scene_->imposterTextures[i] ? r.scene_->imposterTextures[i].Get() : whiteTexture.Get();
+                    device->CreateShaderResourceView(tex, nullptr, srvCpu(imposterSrvBase + i));
+                }
+            }
             // The ray passes' resources are readied before the draw constants, so the material constants
             // say truthfully whether this frame's mask, AO and reflection textures are there. M6: when
             // sun shadows are off the ray instances are the opaque list's casts (for reflections/AO).
@@ -3863,6 +4292,20 @@ struct NativeDxrRenderer::Impl {
                     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     cmd->DrawIndexedInstanced(r.scene_->terrainIndexCount, 1, 0, 0, 0);
                     drewTerrain = true;
+                }
+                // T19: the neighborhood's lot imposters' ground parts, its roads and its buildings'
+                // imposters, in the SDL renderer's order (terrain, imposters' terrain, roads, then
+                // walls, object slices and roofs), between the terrain and the layers.
+                const bool impostersDrawable = r.impostersShown_ && r.scene_->imposterVertexBuffer && r.scene_->imposterIndexBuffer &&
+                                               !r.scene_->imposterDraws.empty() && imposterSlots > 0;
+                if (impostersDrawable) {
+                    drawImposterParts(r, cmd, view.viewProjection, false, imposterSrvBase);
+                }
+                if (r.scene_->hasRoads && r.scene_->roadIndexCount > 0 && r.scene_->roadVertexBuffer && r.scene_->roadTexturesTex) {
+                    drawRoads(r, cmd, view.viewProjection);
+                }
+                if (impostersDrawable) {
+                    drawImposterParts(r, cmd, view.viewProjection, true, imposterSrvBase);
                 }
                 drawList(layers, 1);
                 drawList(blended, -1);
