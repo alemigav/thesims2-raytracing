@@ -24,6 +24,7 @@ StructuredBuffer<float> Vertices : register(t1, space0);
 StructuredBuffer<uint> Indices : register(t2, space0);
 StructuredBuffer<uint4> Geoms : register(t3, space0);         // firstVertex, vertices, firstIndex, count
 StructuredBuffer<float4> InstanceRows : register(t4, space0); // 4 rows: 3 transform rows, row3 = (geomSlot, alphaMasked, 0, 0)
+StructuredBuffer<uint> AlphaBytes : register(t5, space0);    // real game alpha texture bytes (alpha-tested caster)
 RWStructuredBuffer<float4> OutF : register(u0, space0);
 RWStructuredBuffer<uint4> OutU : register(u1, space0);
 RWStructuredBuffer<uint4> OutV : register(u2, space0);
@@ -34,7 +35,8 @@ cbuffer Frame : register(b0) {
     float4 upScaled;
     float4 forward;
     float4 sunDir;  // xyz: unit vector toward the sun
-    float4 params;  // reserved
+    float4 params;  // x = sun-disc samples, y = tan(half angle)
+    float4 fence;   // x = texW, y = texH, z = alphaReference, w = mode (1 = real texture, 0 = procedural checker)
 };
 
 [shader("raygeneration")]
@@ -100,9 +102,8 @@ void RayGen() {
                 shadowInst = inst;
                 shadowPrim = asuint(s.a.x);
                 shadowCell = asuint(s.b.z);
-                const uint masked = (uint)InstanceRows[inst * 4 + 3].y;
-                if (masked == 1u && (shadowCell & 1u) != 0u) {
-                    tMin = s.a.x + 1e-3;  // transparent checker cell: continue past it
+                if (asuint(s.b.z) == 0u) {
+                    tMin = s.a.x + 1e-3;  // alpha test failed (transparent texel / checker cell): continue past it
                     continue;
                 }
                 ++occCount;  // opaque caster or opaque alpha cell blocks this sample
@@ -147,8 +148,17 @@ void ClosestHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) 
     p.b = float4(asfloat(geom), asfloat(tri), asfloat(inst), asfloat(1u));
 }
 
-// Procedural alpha mask for the alpha-tested fence: 8 cells per metre in u and v, alternating.
+// Alpha test of the masked caster: real game texture alpha (wrap, nearest texel) compared with
+// Material::alphaReference, or the procedural 8-cells-per-metre checker when no texture was loaded.
 bool alphaOpaque(float2 uv) {
+    if (fence.w > 0.5) {
+        const float u = uv.x - floor(uv.x);
+        const float v = uv.y - floor(uv.y);
+        const int tx = min((int)fence.x - 1, (int)floor(u * fence.x));
+        const int ty = min((int)fence.y - 1, (int)floor(v * fence.y));
+        const uint a = AlphaBytes[ty * (uint)fence.x + tx];
+        return ((float)a / 255.0) >= fence.z;
+    }
     const int s = (int)floor(uv.x * 8.0) + (int)floor(uv.y * 8.0);
     return (s & 1) == 0;
 }
@@ -169,7 +179,8 @@ void ShadowClosestHit(inout Payload p, in BuiltInTriangleIntersectionAttributes 
     const float2 uv2 = float2(Vertices[i2 * 17 + 8], Vertices[i2 * 17 + 9]);
     const float2 uv = uv0 * (1.0 - attr.barycentrics.x - attr.barycentrics.y) + uv1 * attr.barycentrics.x +
                       uv2 * attr.barycentrics.y;
-    const int cell = (int)floor(uv.x * 8.0) + (int)floor(uv.y * 8.0);
+    const uint masked = (uint)InstanceRows[inst * 4 + 3].y;
+    const uint opaque = (masked != 1u) || alphaOpaque(uv) ? 1u : 0u;
     p.a = float4(RayTCurrent(), uv.x, uv.y, 0.0);
-    p.b = float4(asfloat(inst), asfloat(tri), asfloat((uint)cell), asfloat(1u));
+    p.b = float4(asfloat(inst), asfloat(tri), asfloat(opaque), asfloat(1u));
 }

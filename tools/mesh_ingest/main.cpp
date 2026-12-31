@@ -164,7 +164,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     const char magic[4] = {'N', 'T', 'S', '2'};
-    const std::uint32_t version = 3, vf = render::kVertexFloats, primCount = static_cast<std::uint32_t>(records.size()), w = size, h = size;
+    const std::uint32_t version = 4, vf = render::kVertexFloats, primCount = static_cast<std::uint32_t>(records.size()), w = size, h = size;
     out.write(magic, 4);
     out.write(reinterpret_cast<const char*>(&version), 4);
     out.write(reinterpret_cast<const char*>(&vf), 4);
@@ -181,6 +181,27 @@ int wmain(int argc, wchar_t** argv) {
     out.write(reinterpret_cast<const char*>(records.data()), static_cast<std::streamsize>(records.size() * sizeof(PrimRecord)));
     out.write(reinterpret_cast<const char*>(data.vertices.data()), static_cast<std::streamsize>(data.vertices.size() * sizeof(float)));
     out.write(reinterpret_cast<const char*>(data.indices.data()), static_cast<std::streamsize>(data.indices.size() * sizeof(std::uint32_t)));
+    // v4: one real alpha texture for alpha-tested materials: from the first masked material that has an image.
+    std::uint32_t texW = 0, texH = 0;
+    float texRef = 0.5f;
+    std::vector<std::uint8_t> texAlpha;
+    for (const render::GpuPrimitive& gp : gpu.primitives) {
+        if (gp.material < 0 || static_cast<std::size_t>(gp.material) >= scene.materials.size()) continue;
+        const scene::Material& m = scene.materials[static_cast<std::size_t>(gp.material)];
+        if (m.alpha != scene::AlphaMode::Mask || m.image < 0 || static_cast<std::size_t>(m.image) >= scene.images.size()) continue;
+        const scene::Image& img = scene.images[static_cast<std::size_t>(m.image)];
+        if (img.width == 0 || img.height == 0 || img.rgba.size() < static_cast<std::size_t>(img.width) * img.height * 4) continue;
+        texW = img.width; texH = img.height; texRef = m.alphaReference;
+        texAlpha.resize(static_cast<std::size_t>(texW) * texH);
+        for (std::size_t i = 0; i < texAlpha.size(); ++i) texAlpha[i] = img.rgba[i * 4 + 3];
+        std::printf("[material] alpha texture from material '%s' (prim material %d): %ux%u, alphaReference=%.3f, alpha bytes=%zu\n", m.name.c_str(),
+                    gp.material, texW, texH, texRef, texAlpha.size());
+        break;
+    }
+    out.write(reinterpret_cast<const char*>(&texW), 4);
+    out.write(reinterpret_cast<const char*>(&texH), 4);
+    out.write(reinterpret_cast<const char*>(&texRef), 4);
+    out.write(reinterpret_cast<const char*>(texAlpha.data()), static_cast<std::streamsize>(texAlpha.size()));
     out.close();
     if (!out) {
         std::printf("[FAIL] writing %s failed\n", outPath.string().c_str());

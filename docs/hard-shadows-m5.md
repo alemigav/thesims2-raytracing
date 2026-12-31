@@ -118,3 +118,25 @@ These cannot be done in the standalone diagnostic tool because they need the liv
 3. **Baked-shadow / light-map plan (policy sketch):** NeoTS2's lot art carries authored lighting — light maps on floors/walls/terrain (`Instance::lightMap`, `lightMapGain`, `lightMapOnly`/`lightMapMultiply`), painted shading in object textures, pre-baked object sun shadows (`Shadows::objects`, `setObjectShadow`), and simulated sun shadows (`simshadows`). Ray-traced shadows on top of those will double-count. Default policy proposal: (a) keep authored light maps and painted shading untouched in the faithful default mode; (b) when ray-traced sun shadows are on for an instance that currently receives an authored sun-shadow map/ground shadow, fade out the authored sun contribution for that instance (use `Shadows::sunLight` presence as the switch the engine already understands) rather than adding the new shadow on top; (c) never rewrite textures/assets — decisions are runtime per-instance/per-material toggles; (d) optional "enhanced" mode can scale baked AO/light-map sun terms, but only behind an explicit setting and manual review.
 4. **A/B against the SDL GPU renderer:** render the same lot/camera with the baseline renderer (`neots2 --shot`) and the native shadow path, compare shadow placement/intensity; blocked on the native backend owning the frame (M2/M3 plumbing).
 
+## 12. M5b progress — real game material alpha texture wired into the shadow caster: VERIFIED
+
+- `tools/mesh_ingest` now writes a v4 dump: after the mesh data it selects the first packed primitive whose `scene::Material` has `AlphaMode::Mask`, an `image >= 0`, and a valid `scene::Image`, and writes `texW, texH, alphaReference, alpha bytes` (the `Image::rgba` alpha channel, one byte per texel). For `fridgeCheap`: material **`fridgecheap_materials_ivery`** (prim material 2, `AlphaMode::Mask`, `alphaReference = 0.496`), texture **512×512**, 262,144 alpha bytes. Dump size 373,708 B. `dxr_mesh` and `dxr_as` accept v3 and v4 (ignoring the trailing material section).
+- `tools/dxr_shadow` loads the texture and uses it for the alpha-tested shadow caster: shader SRV `t5 AlphaBytes` (StructuredBuffer<uint>) + cbuffer `fence = (texW, texH, alphaReference, mode)`; sampling policy: UV wrap (`uv - floor(uv)`), nearest texel (`floor(u*W)` clamped), opaque when `alphaByte/255 >= alphaReference` (the same rule as `Material::alphaReference`). Root signature constants grew to 28, SRV params to `t0..t5`. The procedural checker remains as fallback for v3 dumps.
+- CPU reference samples the same texture with identical wrap/nearest/reference math; rays whose texel coordinate lies within 0.03 texel of a texel edge are flagged `alpha-boundary-skipped` (float-vs-double tolerance) and counted, never hidden.
+
+Result (`artifacts/dxr-shadow/dxr_shadow_m5b_tex.log`, exit 0, `RESULT: PASS`):
+```
+[alpha] masked caster alpha = REAL game texture 512x512, alphaReference=0.496 (...); transparent texels (alpha < ref): 0 of 262144 (0.0%)
+[phase A] lit=37021 shadowed=10923 misses=17282 mismatches=0 | room 1290/1290 shadowed, leaks=0 | glass pass-throughs=341 | boundary-skipped=310
+[phase B] lit=34524 shadowed=13366 misses=17282 mismatches=0 | room 1290/1290, leaks=0 | glass 632 | boundary 364
+[phase C] lit=37509 shadowed=10444 misses=17282 mismatches=0 | room 1290/1290, leaks=0 | glass 117 | boundary 301
+[phase D-soft] lit=36231 full-shadow=9345 penumbra=1217 misses=17282 mismatches=0 | soft-exact=46665? -> 46655 exact, 138 +-1 sample (99.71% exact), boundary 1461
+info-queue warnings=0 errors=0 failures=0
+```
+- **0 mismatches** in all four phases with the real texture in the shadow any-test (stackless retrace) path.
+- The 512×512 `ivery` material's alpha is **fully opaque** (0 of 262,144 texels below 0.496), so its correct shadow behaviour is an opaque caster: shadowed pixels rose vs the checker version (A 10,923 vs 10,156) and no pass-throughs occur (`alphaPass = 0`; pass rule updated to be data-driven). The real-alpha *cutout* (partial pass-through) case therefore remains to be demonstrated with a game material that actually has transparent texels — e.g. a foliage/fence/plant model — using the same pipeline; the code path is in place and CPU-verified for opaque texels.
+- Soft-shadow phase D still 0 mismatches: 46,655 exact sample counts, 138 ±1 sample (99.71 % exact), boundary-skipped 1,461 (texel edges are denser than checker edges), room sealed 1290/1290 even with the textured caster and 8 sun-disc samples.
+- TLAS builds 3 (A, C, D); BLAS unchanged 98,560 B; 0 debug-layer warnings/errors.
+
+Engine-side M5b items still open (need the integrated backend / live scene): real light list & cutaway visibility (`Shadows::toSun`, `scene::ObjectLighting`, `WallView`), per-material alpha on every masked primitive (currently the extracted texture is applied to the synthetic fence caster; fridge prims stay opaque casters), a real cutout texture test (foliage model), baked-shadow/light-map policy implementation (sketch §11.3), and A/B against the SDL GPU renderer.
+

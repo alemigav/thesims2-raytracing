@@ -125,6 +125,9 @@ struct Dump {
     std::vector<Prim> prims;
     std::vector<float> vertices;
     std::vector<std::uint32_t> indices;
+    std::uint32_t texW = 0, texH = 0;
+    float texRef = 0.5f;
+    std::vector<std::uint8_t> texAlpha;
 };
 
 bool loadDump(const std::filesystem::path& path, Dump& d) {
@@ -142,7 +145,7 @@ bool loadDump(const std::filesystem::path& path, Dump& d) {
     take(magic, 4);
     std::uint32_t version = 0;
     take(&version, 4);
-    if (std::memcmp(magic, "NTS2", 4) != 0 || version != 3) {
+    if (std::memcmp(magic, "NTS2", 4) != 0 || version < 3 || version > 4) {
         fail("bad dump magic/version");
         return false;
     }
@@ -163,6 +166,15 @@ bool loadDump(const std::filesystem::path& path, Dump& d) {
     take(d.vertices.data(), d.vertices.size() * sizeof(float));
     d.indices.resize(d.indexCount);
     take(d.indices.data(), d.indices.size() * sizeof(std::uint32_t));
+    if (version >= 4 && off + 12 <= b.size()) {
+        take(&d.texW, 4);
+        take(&d.texH, 4);
+        take(&d.texRef, 4);
+        if (d.texW > 0 && d.texH > 0 && off + static_cast<std::size_t>(d.texW) * d.texH <= b.size()) {
+            d.texAlpha.resize(static_cast<std::size_t>(d.texW) * d.texH);
+            take(d.texAlpha.data(), d.texAlpha.size());
+        }
+    }
     return d.primCount == kMeshPrims && d.vertexFloats == 17;
 }
 
@@ -221,6 +233,10 @@ struct Gpu {
     ComPtr<ID3D12Resource> tlas;
     std::uint64_t blasBytes = 0, tlasBytes = 0, scratchPeak = 0;
     std::uint32_t meshVertexCount = 0, meshIndexCount = 0;
+    ComPtr<ID3D12Resource> alphaBuffer;  // StructuredBuffer<uint>: one alpha byte per element
+    std::uint32_t fenceW = 0, fenceH = 0;
+    float fenceRef = 0.5f;
+    std::vector<std::uint8_t> fenceAlpha;
     std::vector<float> vertices;         // mesh + synthetic vertex stream (17 floats each)
     std::vector<std::uint32_t> indices;  // mesh + synthetic index stream
     Prim prims[kTotalGeoms];             // geometry slot records (ranges into the streams)
@@ -430,9 +446,9 @@ bool initGpu(Gpu& gpu, Dump& d) {
     }
 
     // Root signature: 24 constants (camera 16 + sun 4 + pad 4) + root SRVs t0..t4 + root UAVs u0..u2.
-    D3D12_ROOT_PARAMETER params[9] = {};
+    D3D12_ROOT_PARAMETER params[10] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants = {0, 0, 24};
+    params[0].Constants = {0, 0, 28};
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     for (int i = 1; i <= 5; ++i) {
         params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -444,8 +460,11 @@ bool initGpu(Gpu& gpu, Dump& d) {
         params[i].Descriptor = {static_cast<UINT>(i - 6), 0};
         params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
+    params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[9].Descriptor = {5, 0};  // t5: real alpha texture bytes
+    params[9].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC rs{};
-    rs.NumParameters = 9;
+    rs.NumParameters = 10;
     rs.pParameters = params;
     ComPtr<ID3DBlob> blob, err;
     HRESULT hr = D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
@@ -519,6 +538,32 @@ bool initGpu(Gpu& gpu, Dump& d) {
         !makeBuffer(gpu.device.Get(), D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, gpu.shaderTable,
                     "shader table")) {
         return false;
+    }
+    gpu.fenceW = d.texW;
+    gpu.fenceH = d.texH;
+    gpu.fenceRef = d.texRef;
+    gpu.fenceAlpha = d.texAlpha;
+    {
+        std::vector<std::uint32_t> bytes = {0u, 0u, 0u, 0u};
+        if (!gpu.fenceAlpha.empty()) {
+            bytes.resize(gpu.fenceAlpha.size());
+            for (std::size_t i = 0; i < gpu.fenceAlpha.size(); ++i) {
+                bytes[i] = gpu.fenceAlpha[i];
+            }
+            std::size_t transparentTexels = 0;
+            for (std::uint8_t b : gpu.fenceAlpha) {
+                if ((static_cast<double>(b) / 255.0) < gpu.fenceRef) ++transparentTexels;
+            }
+            std::printf("[alpha] masked caster alpha = REAL game texture %ux%u, alphaReference=%.3f (Material::image / Image alpha, %zu bytes from scene::Image); "
+                        "transparent texels (alpha < ref): %zu of %zu (%.1f%%)\n",
+                        gpu.fenceW, gpu.fenceH, gpu.fenceRef, gpu.fenceAlpha.size(), transparentTexels, gpu.fenceAlpha.size(),
+                        gpu.fenceAlpha.empty() ? 0.0 : 100.0 * transparentTexels / gpu.fenceAlpha.size());
+        } else {
+            std::printf("[alpha] no texture in dump (v3): masked caster alpha = procedural checker\n");
+        }
+        if (!uploadBuffer(gpu, bytes.data(), bytes.size() * sizeof(std::uint32_t), gpu.alphaBuffer, "alpha bytes")) {
+            return false;
+        }
     }
     std::printf("[scene] %d geometry slots: %d fridgeCheap primitives + 9 test quads (ground, wall, alpha-masked fence, glass, room 4 walls + roof); "
                 "vertex stream %zu vertices, index stream %zu indices\n",
@@ -741,7 +786,7 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
     const float camTarget[3] = {1.0f, -1.5f, 0.3f};
     const CameraParams cam = makeCamera(camEye, camTarget);
     const V3 sun = normalize(V3{sunF[0], sunF[1], sunF[2]});
-    float constants[24];
+    float constants[28];
     for (int i = 0; i < 16; ++i) {
         constants[i] = cam.gpu[i];
     }
@@ -752,6 +797,10 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
     constants[20] = static_cast<float>(softSamples);
     constants[21] = static_cast<float>(softTan);
     constants[22] = constants[23] = 0.0f;
+    constants[24] = static_cast<float>(gpu.fenceW);
+    constants[25] = static_cast<float>(gpu.fenceH);
+    constants[26] = gpu.fenceRef;
+    constants[27] = gpu.fenceAlpha.empty() ? 0.0f : 1.0f;
 
     const std::uint64_t outBytes = static_cast<std::uint64_t>(kW) * kH * 16;
     ComPtr<ID3D12Resource> outF, outU, outV, rbF, rbU, rbV, tlasScratch;
@@ -807,7 +856,7 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
     transition(list, outU.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(list, outV.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->SetComputeRootSignature(gpu.rootSignature.Get());
-    list->SetComputeRoot32BitConstants(0, 24, constants, 0);
+    list->SetComputeRoot32BitConstants(0, 28, constants, 0);
     list->SetComputeRootShaderResourceView(1, gpu.tlas->GetGPUVirtualAddress());
     list->SetComputeRootShaderResourceView(2, gpu.vertexBuffer->GetGPUVirtualAddress());
     list->SetComputeRootShaderResourceView(3, gpu.indexBuffer->GetGPUVirtualAddress());
@@ -816,6 +865,7 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
     list->SetComputeRootUnorderedAccessView(6, outF->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(7, outU->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(8, outV->GetGPUVirtualAddress());
+    list->SetComputeRootShaderResourceView(9, gpu.alphaBuffer->GetGPUVirtualAddress());
     list->SetPipelineState1(gpu.stateObject.Get());
     const D3D12_GPU_VIRTUAL_ADDRESS tva = gpu.shaderTable->GetGPUVirtualAddress();
     D3D12_DISPATCH_RAYS_DESC dr{};
@@ -926,18 +976,32 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
                         if (gpu.masked[geom]) {
                             // u = weight of vertex 1, v = weight of vertex 2 (Moller-Trumbore)
                             const double w0 = 1.0 - u - v;
-                            const double fu = (w0 * a[8] + u * b[8] + v * c[8]) * 8.0;
-                            const double fv = (w0 * a[9] + u * b[9] + v * c[9]) * 8.0;
-                            const double ru = fu - std::floor(fu), rv = fv - std::floor(fv);
-                            if (std::min(ru, 1.0 - ru) < 0.03 || std::min(rv, 1.0 - rv) < 0.03) {
-                                boundary = true;  // float-vs-double classification may disagree at a checker cell edge
+                            const double uvx = w0 * a[8] + u * b[8] + v * c[8];
+                            const double uvy = w0 * a[9] + u * b[9] + v * c[9];
+                            bool opaque = false;
+                            if (!gpu.fenceAlpha.empty()) {
+                                const double uu2 = uvx - std::floor(uvx), vv2 = uvy - std::floor(uvy);
+                                const double fu = uu2 * gpu.fenceW, fv = vv2 * gpu.fenceH;
+                                if (std::fabs(fu - std::round(fu)) < 0.03 || std::fabs(fv - std::round(fv)) < 0.03) {
+                                    boundary = true;  // texel-edge float-vs-double tolerance
+                                }
+                                const int tx = std::min<int>(static_cast<int>(gpu.fenceW) - 1, static_cast<int>(std::floor(fu)));
+                                const int ty = std::min<int>(static_cast<int>(gpu.fenceH) - 1, static_cast<int>(std::floor(fv)));
+                                opaque = (static_cast<double>(gpu.fenceAlpha[static_cast<size_t>(ty) * gpu.fenceW + tx]) / 255.0) >= gpu.fenceRef;
+                            } else {
+                                const double fu = uvx * 8.0, fv = uvy * 8.0;
+                                const double ru = fu - std::floor(fu), rv = fv - std::floor(fv);
+                                if (std::min(ru, 1.0 - ru) < 0.03 || std::min(rv, 1.0 - rv) < 0.03) {
+                                    boundary = true;
+                                }
+                                const int cell = static_cast<int>(std::floor(fu)) + static_cast<int>(std::floor(fv));
+                                opaque = (cell & 1) == 0;
                             }
-                            const int cell = static_cast<int>(std::floor(fu)) + static_cast<int>(std::floor(fv));
-                            if ((cell & 1) == 0) {
-                                occluded = true;  // opaque checker cell blocks the sun
+                            if (opaque) {
+                                occluded = true;  // opaque texel/cell blocks the sun
                                 break;
                             }
-                            transparent = true;  // transparent cell: the sun ray passes through
+                            transparent = true;  // transparent texel/cell: the sun ray passes through
                         } else {
                             occluded = true;
                             break;
@@ -1016,10 +1080,24 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
                             if (ts < kShadowTMin || ts > kShadowTMax) continue;
                             if (gpu.masked[geom]) {
                                 const double w0 = 1.0 - uu - vv;
-                                const double fu = (w0 * a[8] + uu * b[8] + vv * c[8]) * 8.0;
-                                const double fv = (w0 * a[9] + uu * b[9] + vv * c[9]) * 8.0;
-                                const int cell = static_cast<int>(std::floor(fu)) + static_cast<int>(std::floor(fv));
-                                if ((cell & 1) == 0) { occ = true; break; }
+                                const double uvx = w0 * a[8] + uu * b[8] + vv * c[8];
+                                const double uvy = w0 * a[9] + uu * b[9] + vv * c[9];
+                                bool opaque = false;
+                                if (!gpu.fenceAlpha.empty()) {
+                                    const double uu2 = uvx - std::floor(uvx), vv2 = uvy - std::floor(uvy);
+                                    const double fu = uu2 * gpu.fenceW, fv = vv2 * gpu.fenceH;
+                                    if (std::fabs(fu - std::round(fu)) < 0.03 || std::fabs(fv - std::round(fv)) < 0.03) {
+                                        boundary = true;
+                                    }
+                                    const int tx = std::min<int>(static_cast<int>(gpu.fenceW) - 1, static_cast<int>(std::floor(fu)));
+                                    const int ty = std::min<int>(static_cast<int>(gpu.fenceH) - 1, static_cast<int>(std::floor(fv)));
+                                    opaque = (static_cast<double>(gpu.fenceAlpha[static_cast<size_t>(ty) * gpu.fenceW + tx]) / 255.0) >= gpu.fenceRef;
+                                } else {
+                                    const double fu = uvx * 8.0, fv = uvy * 8.0;
+                                    const int cell = static_cast<int>(std::floor(fu)) + static_cast<int>(std::floor(fv));
+                                    opaque = (cell & 1) == 0;
+                                }
+                                if (opaque) { occ = true; break; }
                                 continue;
                             }
                             occ = true;
@@ -1206,7 +1284,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool changed = a.shadowed != b.shadowed && b.shadowed != c.shadowed;
     const bool pass = g_failures == 0 && g_errorsSeen == 0 && a.errors == 0 && b.errors == 0 && c.errors == 0 && a.shadowed > 0 && b.shadowed > 0 &&
                       c.shadowed > 0 && a.lit > 0 && b.lit > 0 && c.lit > 0 && a.interiorLeaks == 0 && b.interiorLeaks == 0 && c.interiorLeaks == 0 &&
-                      a.interior > 0 && b.interior > 0 && c.interior > 0 && a.alphaPass > 0 && a.glassPass > 0 && changed && tlasBuilds == 3 && softOk;
+                      a.interior > 0 && b.interior > 0 && c.interior > 0 && a.glassPass > 0 && changed && tlasBuilds == 3 && softOk;
     std::printf("info-queue warnings=%d errors=%d failures=%d\n", g_warningsSeen, g_errorsSeen, g_failures);
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;

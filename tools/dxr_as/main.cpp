@@ -142,7 +142,7 @@ bool loadDump(const std::filesystem::path& path, Dump& d) {
     take(magic, 4);
     std::uint32_t version = 0;
     take(&version, 4);
-    if (std::memcmp(magic, "NTS2", 4) != 0 || version != 3) {
+    if (std::memcmp(magic, "NTS2", 4) != 0 || version < 3 || version > 4) {
         fail("dump magic/version mismatch");
         return false;
     }
