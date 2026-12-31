@@ -98,3 +98,22 @@ strength 3) turned the lot's real trees and fences into flickering near-black bo
   still built and traced for reflections; vs the previous build mean abs 0.34/255, 0.96 % > 8,
   0.55 % > 24 — AO on real objects near houses/roads is no longer darkened by the stand-ins; no
   D3D12 validation messages.
+
+## Reproduced TDR at 3422×1338 with full-size AO — automatic half-size AO above ~2.6 MP (T20 hardening)
+
+A subsequent scripted menu run (20:09:55–20:10:37, build `e28b1b2`) reproduced the hang: live menu
+in the 3422×1338 test save, flight through the neighbourhood (3650 scene draws, 250k triangles,
+lane imposters 113,878 tris in the TLAS, reflections + AO with the saved full-size AO setting),
+about 13 s of frames, then `DXGI_ERROR_DEVICE_HUNG after Present` again. With full-size 8-sample AO
+at 4.58 MP (36.6 M rays per frame) plus reflections in one submission, the RTX 2070 exceeded the
+Windows GPU watchdog (> 2 s).
+
+Mitigation in `native_dxr_renderer.cpp`: above `kFullAoMaxPixels = 2,600,000` pixels a requested
+full-size AO pass is traced at half size instead (the same bilinear upsample as the game's Half
+Size option; the log notes it once: `full-size AO above ~2.6 megapixels is traced at half size
+automatically …`). 1080p and below keep full-size AO exactly as before; reflections are unchanged.
+
+Verification: lot default `--gpu-debug` `3DC18A64…` and lot sun+full AO `C0998792…` at 1280×800
+are unchanged; a 3422×1338 `--full-size-occlusion --ambient-occlusion 3 --gpu-debug` neighbourhood
+capture logs the note and completes in 12.2 s with no device loss and no validation messages
+(`artifacts/dxr-t19/t20_opt_hood_big_ao3.png`). At 3422×1338 the AO buffer is now 1711×669.

@@ -155,7 +155,7 @@ constexpr UINT kSrvPerDraw = 4;      // base texture, light map, normal map, wal
 constexpr UINT kDrawBaseCount = 3;   // the base, light map and normal map share a table and the sampler pair
 constexpr UINT kSrvInitialCapacity = kSrvDynamicBase + kSrvPerDraw * 8192;
 constexpr UINT kVertexStride = 68;  // MeshPack's 17 floats
-// Sun-disc samples for soft shadow edges and the tangent of its half-angle (≈1.15°): enough to
+// Sun-disc samples for soft shadow edges and the tangent of its half-angle (â‰ˆ1.15Â°): enough to
 // soften silhouettes like SDL's 4-texel-filtered sun map without a visible sample banding.
 constexpr float kSunDiscSamples = 8.0f;
 constexpr float kSunHalfAngleTan = 0.02f;
@@ -164,6 +164,11 @@ constexpr float kSunHalfAngleTan = 0.02f;
 constexpr UINT kAoSamples = 8;
 constexpr float kAoRadius = 1.0f;
 constexpr UINT kGiMaxRetrace = 8;
+// T20 hardening: above this many pixels a requested full-size AO pass is traced at half size instead.
+// Full-size 8-sample AO plus reflections in one submission at 1440p-class resolutions (>= 3.6 MP)
+// exceeded the GPU watchdog on the RTX 2070 in the neighbourhood (DXGI_ERROR_DEVICE_HUNG, see
+// docs/device-hang-t19.md); 1080p and below keep full-size AO exactly as before.
+constexpr std::uint64_t kFullAoMaxPixels = 2600000;
 constexpr UINT kSamplerSprite = 3, kSamplerTerrain = 4;
 constexpr UINT kSamplerPairRepeat = 9, kSamplerPairClamped = 12, kSamplerPairPoint = 15;
 
@@ -175,7 +180,7 @@ struct ImageBytes {
 
 // One ray instance's record for dxr_sun.hlsl and dxr_gi.hlsl (7 float4 rows, see the shaders'
 // comments; rows e..g are only read by the GI pass: e the material colour, f/g the T20 per-hit PBR
-// metadata — albedo multiplier + metallic, emission coefficient + roughness).
+// metadata â€” albedo multiplier + metallic, emission coefficient + roughness).
 struct alignas(16) ShadowDraw {
     float a[4];  // firstVertex, firstIndex, uvTile.x, uvTile.y
     float b[4];  // uvTile.z, uvTile.w, alphaReference, material colour alpha
@@ -183,7 +188,7 @@ struct alignas(16) ShadowDraw {
     float d[4];  // turning uv: add v to u, add u to v
     float e[4];  // material colour rgb, 0
     float f[4];  // T20: PBR albedo multiplier rgb, metallic
-    float g[4];  // T20: emission coefficient rgb (material emissive × emission scale), roughness
+    float g[4];  // T20: emission coefficient rgb (material emissive Ã— emission scale), roughness
 };
 static_assert(sizeof(ShadowDraw) == 112);
 
@@ -757,7 +762,7 @@ struct NativeDxrRenderer::Impl {
             throw std::runtime_error("native dxr: CreateDXGIFactory2 failed (" + hrText(hr) + ")");
         }
 
-        // The adapter must be the one that drives the monitor the game's window is on (decision §5).
+        // The adapter must be the one that drives the monitor the game's window is on (decision Â§5).
         const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
         for (UINT i = 0;; ++i) {
             ComPtr<IDXGIAdapter1> candidate;
@@ -2823,7 +2828,7 @@ struct NativeDxrRenderer::Impl {
     }
 
     // T16/T19: builds one BLAS over a single mesh buffer whose vertices start with the position and
-    // have a fixed stride — the terrain grid (8 floats: position, normal, grid coordinates), the lot
+    // have a fixed stride â€” the terrain grid (8 floats: position, normal, grid coordinates), the lot
     // imposters' mesh (7 floats) and the road quads (6 floats). Their vertices are not MeshPack's, so
     // each gets a geometry description of its own; the hit shaders recognise the instances by their
     // draw table's flag bits (8 terrain, 32 lot imposters, 64 roads) and never fetch MeshPack
@@ -2929,9 +2934,18 @@ struct NativeDxrRenderer::Impl {
             return false;
         }
         // GI targets are best effort: without them the rays still run for the sun shadows.
-        if (giState && sceneGbuffer && !ensureGiTargets(w, h, aoHalf)) {
+        // T20 hardening: above kFullAoMaxPixels a requested full-size AO pass is traced at half size
+        // (bilinearly upsampled as the game's Half Size option does) so a single submission stays
+        // inside the GPU watchdog; see docs/device-hang-t19.md.
+        const bool aoHalfHere = aoHalf || static_cast<std::uint64_t>(w) * h > kFullAoMaxPixels;
+        if (aoHalfHere && !aoHalf) {
+            diag::warnOnce("dxr: full-size AO above ~2.6 megapixels is traced at half size automatically to stay inside the GPU watchdog (choose AO Half Size explicitly to make it a setting)");
+        }
+        // GI targets are best effort: without them the rays still run for the sun shadows.
+        if (giState && sceneGbuffer && !ensureGiTargets(w, h, aoHalfHere)) {
             diag::warnOnce("reflections/AO: no video memory for its targets, so they are left out");
         }
+
         std::vector<const GpuPrimitive*> missing;
         for (const Draw& d : casters) {
             if (d.primitive == nullptr || d.primitive->count < 3 || d.primitive->vertices == 0) {
@@ -3243,8 +3257,8 @@ struct NativeDxrRenderer::Impl {
             gbufferState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         }
         // The TLAS, built only when this frame's ray instances changed. It holds every instance
-        // prepareRayScene wrote this frame — the casters' draws plus the terrain grid and, in the GI
-        // scene, the lot imposters and roads — not just the casters' draws: building with only
+        // prepareRayScene wrote this frame â€” the casters' draws plus the terrain grid and, in the GI
+        // scene, the lot imposters and roads â€” not just the casters' draws: building with only
         // `casterCount` descriptors silently left the extra instances out of the TLAS (T16/T19).
         (void)casterCount;
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS ti{};
@@ -3381,7 +3395,8 @@ struct NativeDxrRenderer::Impl {
             c->params[3] = static_cast<float>(kGiMaxRetrace);
             c->extra[0] = hasSky && skyCube ? 1.0f : 0.0f;
             c->extra[1] = 0.0f;
-            c->extra[2] = aoHalf ? 2.0f : 1.0f;  // AO pass downscale (extra.z of dxr_gi.hlsl)
+            // AO pass downscale (extra.z of dxr_gi.hlsl); T20: half size is forced above kFullAoMaxPixels.
+            c->extra[2] = (aoHalf || static_cast<std::uint64_t>(w) * h > kFullAoMaxPixels) ? 2.0f : 1.0f;
             c->screen[0] = static_cast<float>(w);
             c->screen[1] = static_cast<float>(h);
             c->sunExtra[0] = sunOn && sun != nullptr && sunState ? 1.0f : 0.0f;
@@ -3964,7 +3979,7 @@ struct NativeDxrRenderer::Impl {
                 }
             }
             // T19: the neighborhood water sheet (one quad per wet tile at the water level), when the
-            // scene has its six sky faces and its ripple map — the SDL renderer's uploadWater checks.
+            // scene has its six sky faces and its ripple map â€” the SDL renderer's uploadWater checks.
             // Repacked into MeshPack's 17-float vertex layout (position, normal up, tile uv, alpha 1,
             // white colour) so the scene vertex shader draws it into the water shaders' sheet mode.
             if (!t.poolStyleSea && t.sky.size() == 6 && t.ripples.width) {
@@ -4678,7 +4693,7 @@ struct NativeDxrRenderer::Impl {
                     std::memcpy(mat.specular, u.vertex.frame.specular, sizeof mat.specular);
                     mat.aoInfo[0] = giWidth > 0 ? 1.0f / static_cast<float>(giWidth) : 0.0f;
                     mat.aoInfo[1] = giHeight > 0 ? 1.0f / static_cast<float>(giHeight) : 0.0f;
-                    mat.aoInfo[2] = aoHalf ? 1.0f : 0.0f;
+                    mat.aoInfo[2] = (aoHalf || static_cast<std::uint64_t>(w) * h > kFullAoMaxPixels) ? 1.0f : 0.0f;  // T20: auto half above the pixel budget
                     // T14: water surfaces pass the shared pond / pool uniforms to the water shaders
                     // (the material's raw colour is the pool's tint and murk; the pond takes the
                     // outdoors' texture light and moonlight, the pool the sun's colour and night scale,
