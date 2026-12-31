@@ -69,3 +69,32 @@ the live, animated session and was not reproduced. The NaN-direction rays are th
 pathological input found and removed; if the driver still times out under sustained full-size AO
 plus reflections at 3422×1338, the immediate workaround is AO Quality "Half Size" (or AO off), and
 M11/T24 covers device-loss handling, GPU timestamps and workload budgets properly.
+
+## Follow-up (T20 build): flickering black boxes on trees and fences in lot views
+
+Reported in live play: entering lot 11 at 3422×1338 (Classic shadows, reflections + AO, AO
+strength 3) turned the lot's real trees and fences into flickering near-black boxes.
+
+- **Cause.** The live lot scene carries the neighbours' lot imposters as backdrop cards: the log
+  shows `scene uploaded: … terrain no, roads 0, imposters 187` and then `lot imposters BLAS built
+  (26559 triangles, 1.88 MB)`. Since the T19 stand-in slice, `prepareRayScene` appended that mesh
+  to the GI ray scene as an opaque instance whenever an imposter mesh existed — including in lot
+  views. Imposters are alpha-masked cards: their transparent parts are holes in the raster pass,
+  not solid geometry, yet AO rays were blocked by the whole cards. With AO strength 3 real trees
+  and fences in front of a card lost much of their hemisphere (`pow(vis, 3)` clamped at 0.05) in
+  card-shaped patches, and the 8-sample AO noise made the patches shimmer while the camera or the
+  simulation moved.
+- **Fix.** (1) `prepareRayScene`: the lot-imposter and road stand-ins are only added when the
+  scene has the neighbourhood's painted terrain (`state.hasTerrain`); a lot view's neighbour
+  imposters are never ray-traced. (2) `dxr_gi.hlsl` `GiHit`: the stand-in branch (flags 32/64)
+  returns a pass-through (`opaque = 0`) in the AO pass (`params.z > 0.5`) and stays an opaque hit
+  for reflection rays: imposters are cards with holes and roads lie on ground the terrain already
+  blocks, so neither may occlude AO. Terrain remains a normal opaque occluder.
+- **Verification.** Lot 82 default `--gpu-debug`: `3DC18A64…` unchanged. Live menu → lot 11 at
+  1280×800 (`artifacts/dxr-t19/t20_fix_lot11_live.png`): log shows `entering lot 11`, the lot's
+  `scene uploaded: … terrain no, roads 0, imposters 115`, and no imposter BLAS or instance for it
+  (the BLAS lines belong to the neighbourhood entered before). Neighbourhood F001 `--gpu-debug`
+  (`artifacts/dxr-t19/hood_t20_fix_dbg.png`): terrain, lot imposters (54,043 tris) and roads BLAS
+  still built and traced for reflections; vs the previous build mean abs 0.34/255, 0.96 % > 8,
+  0.55 % > 24 — AO on real objects near houses/roads is no longer darkened by the stand-ins; no
+  D3D12 validation messages.

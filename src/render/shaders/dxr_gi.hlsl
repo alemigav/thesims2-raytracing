@@ -298,6 +298,16 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
         // frame's rendered colour through the screen-space copy in the ray generator, so only
         // off-screen or occluded hits reach this flat fallback: the row's colour (a wall tone for the
         // imposters, asphalt grey for the roads) in the ambient light plus a mid sun term.
+        if (params.z > 0.5) {
+            // T20 fix: reflection rays see the stand-ins, AO rays pass through them. Imposters are
+            // alpha-masked cards (their transparent parts are holes in the raster pass, not solid
+            // boxes) and roads lie on ground the terrain already blocks; treating them as solid for
+            // AO turned real trees and fences in front of them into flickering near-black patches.
+            p.normalT = float4(0.0, 0.0, 0.0, RayTCurrent());
+            p.opaque = 0u;
+            p.colour = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
         p.normalT = float4(0.0, 0.0, 1.0, RayTCurrent());
         p.opaque = 1u;
         p.colour = float4(e.rgb * (ambient.rgb + sunColor.rgb * 0.6), 1.0);

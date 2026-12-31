@@ -2946,8 +2946,12 @@ struct NativeDxrRenderer::Impl {
         // taking this frame's rendered colour through the colour copy; only off-screen or occluded hits
         // show the flat fallback colour of their draw table row. When the ray scene is the sun casters'
         // set (sun shadows drawn) they are left out, as mirror glass is (see docs/reflections-t18.md).
-        const bool imposterMesh = state.imposterVertexCount > 0 && state.imposterIndexCount >= 3 && state.imposterVertexBuffer && state.imposterIndexBuffer;
-        const bool roadMesh = state.roadVertexCount > 0 && state.roadIndexCount >= 3 && state.roadVertexBuffer && state.roadIndexBuffer;
+        // T20 fix: only the neighborhood's own passes (the scene with the painted terrain) take part;
+        // a lot view also carries the neighbours' lot imposters as backdrop cards, which must not be
+        // ray-traced as solid boxes in front of the lot's own trees and fences.
+        const bool imposterMesh = state.hasTerrain && state.imposterVertexCount > 0 && state.imposterIndexCount >= 3 && state.imposterVertexBuffer &&
+                                  state.imposterIndexBuffer;
+        const bool roadMesh = state.hasTerrain && state.roadVertexCount > 0 && state.roadIndexCount >= 3 && state.roadVertexBuffer && state.roadIndexBuffer;
         if (!sunScene) {
             if (imposterMesh && !state.imposterBlasTried && !buildImposterBlas(state)) {
                 diag::warnOnce("dxr: the lot imposters could not be added to the ray scene");
