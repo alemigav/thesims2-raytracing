@@ -1,11 +1,14 @@
-# NeoTS2 Native DXR Renderer — Alpha source drop
+# NeoTS2 RTX — native DXR renderer: alpha source drop
 
-This tree is NeoTS2 with an **opt-in Windows-native Direct3D 12 + hardware DXR renderer backend**
-(`--renderer dxr`) built on top of the upstream engine (Strategy C: a dedicated `IRenderer`
-backend; the game simulation, UI, saves and the SDL GPU renderer are unchanged, and SDL GPU remains
-the default). It is an alpha: it runs the menu, the neighbourhood and lots with ray-traced
-reflections, ambient occlusion, optional ray-traced sun shadows, water and a neighbourhood pass,
-and it has the known limits listed below.
+**NeoTS2 RTX is a NeoTS2-compatible modification** (not the official NeoTS2 release and not
+affiliated with or endorsed by the NeoTS2 project): it takes the NeoTS2 source tree as its base
+and adds an **opt-in Windows-native Direct3D 12 + hardware DXR renderer backend**
+(`--renderer dxr`, Strategy C: a dedicated `IRenderer` backend). Game simulation, UI, saves and
+NeoTS2's SDL GPU renderer are unchanged, and SDL GPU remains the default. Project entry point and
+identity: [README.md](README.md); the upstream NeoTS2 readme is kept verbatim as
+[README.NeoTS2.md](README.NeoTS2.md). This alpha runs the menu, the neighbourhood and lots with
+ray-traced reflections, ambient occlusion, optional ray-traced sun shadows, water and a
+neighbourhood pass, and it has the known limits listed below.
 
 Branch: `feature/native-dxr-renderer` (local commits, not pushed). No game files are included or
 modified; you need your own copy of The Sims 2 (Legacy Collection / Ultimate Collection) as
@@ -168,8 +171,10 @@ Captures, logs and the isolated save referenced by the docs (`artifacts/`, `base
 
 ## Credits and license
 
-Upstream NeoTS2 by Asli-s and contributors; this fork adds the native DXR backend on branch
-`feature/native-dxr-renderer`. The upstream license (`LICENSE`, "Commons Clause" License Condition
-v1.0) applies to the whole tree; SDL 3, FreeType, Dear ImGui, stb and other dependencies keep their
-own licenses — see `LICENSE` and `docs/licensing-and-dependencies.md`. No game assets are
-distributed here.
+Upstream NeoTS2 by Asli-s and contributors ([README.NeoTS2.md](README.NeoTS2.md)); NeoTS2 RTX is an
+independent NeoTS2-compatible modification (not the official NeoTS2 release, not affiliated with or
+endorsed by the NeoTS2 project) that adds the native DXR backend on branch
+`feature/native-dxr-renderer`. The upstream license (`LICENSE`, MIT with the Commons Clause) applies
+to the whole tree; SDL 3, FreeType, Dear ImGui, stb and other dependencies keep their own licenses
+— see `LICENSE` and `docs/licensing-and-dependencies.md`. The Sims 2 is a trademark of Electronic
+Arts Inc.; no game assets are distributed or modified here.
