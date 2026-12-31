@@ -31,6 +31,7 @@ cbuffer Material : register(b1) {
     float4 wallMask;
     float4 envCube;
     float4 gi;
+    float4 specular;     // T17: rgb specular coefficient, w power (not read here)
     float4 aoInfo;
     float4 waterMode;    // x: 1 pond, 2 pool; y: 1 pond ice; w: 1 when water
     float4 waterLight;   // pond: the outdoors' texture light rgb; pool: the sun's colour rgb

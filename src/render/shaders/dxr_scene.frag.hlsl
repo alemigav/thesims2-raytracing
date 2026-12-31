@@ -36,6 +36,7 @@ cbuffer Material : register(b1) {
     float4 wallMask;       // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
     float4 envCube;        // rgb: the environment cube's colour scale, w: 1 when the material reflects it
     float4 gi;             // x: AO strength (0: off), y: reflections drawn, z: 1 for a mirror glass
+    float4 specular;       // T17: rgb the material's specular coefficient, w its power (0 when none)
     float4 aoInfo;         // xy: 1 / (the full target's width and height), z: 1 when the AO buffer is half size (bilinear upsample)
 };
 

@@ -27,6 +27,7 @@ cbuffer Material : register(b1) {
     float4 wallMask;       // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
     float4 envCube;        // rgb: the environment cube's colour scale, w: 1 when the material reflects it
     float4 gi;             // x: AO strength, y: reflections drawn, z: 1 for a mirror glass, w: unused
+    float4 specular;       // T17: rgb the material's specular coefficient, w its power (0 when none)
 };
 
 // The same input signature as the scene pixel shader (so the stage registers line up with what
@@ -62,8 +63,16 @@ PSOut main(PSInput input) {
     const float3 n = length2 > 1e-12 ? input.normal * rsqrt(length2) : float3(0.0, 0.0, 1.0);
     const bool mirror = gi.z > 0.5;
     const bool cube = envCube.w > 0.5;
+    // T17: a glossy specular material (no environment cube, not a mirror) reflects the traced scene.
+    // Its weight comes from the specular coefficient and how tight the highlight is: materials with
+    // a power of 8 or more (the lot's semi-gloss and gloss range; the rest are matte) reflect at a
+    // restrained Fresnel-less weight, kept well below a mirror's so the raster highlight still leads.
+    const float specMax = max(specular.r, max(specular.g, specular.b));
+    const float specSmooth = saturate((specular.w - 2.0) / 22.0);
+    const bool spec = specular.w >= 8.0 && specMax > 0.0;
+    const float3 specWeight = saturate(specular.rgb * (specSmooth * 0.8));
     PSOut o;
-    o.normal = float4(n, mirror || cube ? 1.0 : 0.0);
-    o.reflect = float4(mirror ? float3(1.0, 1.0, 1.0) : envCube.rgb, 0.0);
+    o.normal = float4(n, mirror || cube || spec ? 1.0 : 0.0);
+    o.reflect = float4(mirror ? float3(1.0, 1.0, 1.0) : cube ? envCube.rgb : specWeight, 0.0);
     return o;
 }

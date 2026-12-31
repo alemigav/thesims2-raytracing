@@ -109,6 +109,7 @@ struct alignas(16) DxrMaterial {
     float wallMask[4];          // x: 1 when a wall mask cuts it, y: 1 when the mask runs the other way along u
     float envCube[4];           // rgb: the environment cube's colour scale, w: 1 when the material reflects it
     float gi[4];                // x: AO strength (0: off), y: reflections drawn, z: 1 for a mirror glass
+    float specular[4];          // T17: rgb the material's specular coefficient, w its power (0 when none)
     float aoInfo[4];            // xy: 1 / AO buffer size, z: 1 when the AO buffer is half size (bilinear upsample)
     // Water surfaces (T14; see dxr_water.frag / dxr_water_gbuffer.frag): what the water needs beyond
     // the scene's material constants.
@@ -118,7 +119,7 @@ struct alignas(16) DxrMaterial {
     float waterView[4];         // xyz: the camera's position, w: the lot's time in seconds
     float waterModel[4][4];     // the instance's placement (rows; the last row is 0,0,0,1)
 };
-static_assert(sizeof(DxrMaterial) == 384 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
+static_assert(sizeof(DxrMaterial) == 400 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
 
 constexpr unsigned kSpriteFloats = 8;  // position, texture coordinates, colour
 constexpr unsigned kSamplerCount = 24;
@@ -365,7 +366,7 @@ struct NativeDxrRenderer::SceneState {
     // M6: the scene's materials by surface category (see docs/native-reflections-ao-m6.md).
     struct SurfaceClasses {
         std::size_t opaque = 0, alphaTested = 0, blended = 0, hair = 0;
-        std::size_t emissive = 0, withCube = 0, envReflective = 0, specular = 0;
+        std::size_t emissive = 0, withCube = 0, envReflective = 0, specular = 0, specReflected = 0;
         std::size_t mirror = 0, pool = 0, pond = 0, sea = 0, wireframe = 0;
         float maxCubeCoef = 0.0f;
         std::size_t total() const { return opaque + alphaTested + blended; }
@@ -3436,6 +3437,10 @@ struct NativeDxrRenderer::Impl {
                 }
                 if (m.specPower > 0 && (m.specCoef[0] > 0 || m.specCoef[1] > 0 || m.specCoef[2] > 0)) {
                     ++c.specular;
+                    // T17: glossy specular materials without an environment cube reflect the traced scene.
+                    if (m.specPower >= 8 && m.envCube < 0 && !specialWater && !m.mirror) {
+                        ++c.specReflected;
+                    }
                 }
                 if (m.mirror) ++c.mirror;
                 if (m.poolSurface) ++c.pool;
@@ -3689,9 +3694,10 @@ struct NativeDxrRenderer::Impl {
             const SceneState::SurfaceClasses& c = state->classes;
             if (c.total() > 0) {
                 diag::info(std::format("dxr: surface classes: {} materials - opaque {}, alpha-tested {}, blended {} ({} hair); emissive {}, "
-                                       "env-cube {}/{} (max coef {:.2f}), specular {}; special: mirror {}, pool {}, pond {}, sea {}, wireframe {}",
+                                       "env-cube {}/{} (max coef {:.2f}), specular {} ({} ray-reflected); special: mirror {}, pool {}, pond {}, sea {}, "
+                                       "wireframe {}",
                                        c.total(), c.opaque, c.alphaTested, c.blended, c.hair, c.emissive, c.envReflective, c.withCube,
-                                       c.maxCubeCoef, c.specular, c.mirror, c.pool, c.pond, c.sea, c.wireframe));
+                                       c.maxCubeCoef, c.specular, c.specReflected, c.mirror, c.pool, c.pond, c.sea, c.wireframe));
                 diag::info(std::format("dxr: scene bounds ({:.1f},{:.1f},{:.1f}) .. ({:.1f},{:.1f},{:.1f}), centre ({:.1f},{:.1f},{:.1f})",
                                        state->boundsLo[0], state->boundsLo[1], state->boundsLo[2], state->boundsHi[0], state->boundsHi[1],
                                        state->boundsHi[2], (state->boundsLo[0] + state->boundsHi[0]) / 2, (state->boundsLo[1] + state->boundsHi[1]) / 2,
@@ -4335,6 +4341,9 @@ struct NativeDxrRenderer::Impl {
                     mat.gi[0] = giOn && aoStrength > 0.0f ? aoStrength : 0.0f;
                     mat.gi[1] = giOn ? 1.0f : 0.0f;
                     mat.gi[2] = giOn && d.material && d.material->mirror ? 1.0f : 0.0f;
+                    // T17: the material's specular coefficient and power (what the vertex shader's
+                    // per-vertex highlight is computed from), for the specular reflection category.
+                    std::memcpy(mat.specular, u.vertex.frame.specular, sizeof mat.specular);
                     mat.aoInfo[0] = giWidth > 0 ? 1.0f / static_cast<float>(giWidth) : 0.0f;
                     mat.aoInfo[1] = giHeight > 0 ? 1.0f / static_cast<float>(giHeight) : 0.0f;
                     mat.aoInfo[2] = aoHalf ? 1.0f : 0.0f;

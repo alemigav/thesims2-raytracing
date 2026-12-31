@@ -26,6 +26,7 @@ cbuffer Material : register(b1) {
     float4 wallMask;
     float4 envCube;
     float4 gi;
+    float4 specular;     // T17: rgb specular coefficient, w power (not read here)
     float4 aoInfo;
     float4 waterMode;
     float4 waterLight;
