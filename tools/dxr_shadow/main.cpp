@@ -922,10 +922,10 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
                             continue;
                         }
                         if (gpu.masked[geom]) {
-                            // u = weight of vertex 1, v = weight of vertex 2 (Moller-Trumbore); uv weights match the shader mapping
+                            // u = weight of vertex 1, v = weight of vertex 2 (Moller-Trumbore)
                             const double w0 = 1.0 - u - v;
-                            const double fu = (v * a[8] + w0 * b[8] + u * c[8]) * 8.0;
-                            const double fv = (v * a[9] + w0 * b[9] + u * c[9]) * 8.0;
+                            const double fu = (w0 * a[8] + u * b[8] + v * c[8]) * 8.0;
+                            const double fv = (w0 * a[9] + u * b[9] + v * c[9]) * 8.0;
                             const double ru = fu - std::floor(fu), rv = fv - std::floor(fv);
                             if (std::min(ru, 1.0 - ru) < 0.03 || std::min(rv, 1.0 - rv) < 0.03) {
                                 boundary = true;  // float-vs-double classification may disagree at a checker cell edge
@@ -989,8 +989,7 @@ bool runPhase(Gpu& gpu, int index, const char* label, const float sunF[3], doubl
             if (bad) {
                 ++out.errors;
                 if (out.errors <= 6) {
-                    std::printf("[verify:%s] pixel(%d,%d) GPU hit=%d geom=%u prim=%u t=%.4f occ=%d shadowHit(inst=%u prim=%u) | CPU hit=%d geom=%d prim=%d t=%.4f occ=%d\n", label, x, y,
-                                gpuHit ? 1 : 0, gu.x, gu.y, gf.x, gpuOcc ? 1 : 0, gv.y, gv.z, prim.hit ? 1 : 0, prim.geom, prim.tri, prim.t, occluded ? 1 : 0);
+                    float shT = 0.0f; std::memcpy(&shT, &gv.z, 4); double ctf = 0, cfx = 0, cfz = 0; int ccell = -999; if (prim.hit) { const V3 cso = prim.p + prim.n * (dot(prim.n, sun) >= 0 ? 1e-3 : -1e-3); ctf = (0.9 - cso.y) / sun.y; cfx = cso.x + sun.x * ctf; cfz = cso.z + sun.z * ctf; ccell = (int)std::floor(cfx * 8.0) + (int)std::floor(cfz * 8.0); } std::printf("[verify:%s] pixel(%d,%d) GPU geom=%u occ=%d shInst=%u shT=%.4f shCell=%u | CPU geom=%d occ=%d planeT=%.4f x=%.4f z=%.4f cell=%d\n", label, x, y, gu.x, gpuOcc ? 1 : 0, gv.y, shT, (int)(std::int32_t)gv.w, prim.geom, occluded ? 1 : 0, ctf, cfx, cfz, ccell);
                 }
                 continue;
             }

@@ -60,7 +60,7 @@ void RayGen() {
     OutF[idx] = p.a;
     OutU[idx] = uint4(asuint(p.b.x), asuint(p.b.y), asuint(p.b.z), asuint(p.b.w));
 
-    uint occluded = 0, shadowInst = 0, shadowPrim = 0;
+    uint occluded = 0, shadowInst = 0, shadowPrim = 0, shadowCell = 0;
     if (asuint(p.b.w) != 0u) {
         const float3 hitPos = ray.Origin + dir * p.a.x;
         const float3 n = p.a.yzw;
@@ -78,10 +78,11 @@ void RayGen() {
         // Mask 0x01 = shadow casters only; hit group record 1 = shadow any-hit group.
         TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 1, 0, 1, shadow, s);
         occluded = asuint(s.b.w) != 0u ? 1u : 0u;
-        shadowInst = asuint(s.b.x);  // debug: which instance / primitive the shadow ray hit
-        shadowPrim = asuint(s.b.y);
+        shadowInst = asuint(s.b.x);  // debug: instance, shadow t bits, checker cell
+        shadowPrim = asuint(s.a.x);
+        shadowCell = asuint(s.b.z);
     }
-    OutV[idx] = uint4(occluded, shadowInst, shadowPrim, 0u);
+    OutV[idx] = uint4(occluded, shadowInst, shadowPrim, shadowCell);
 }
 
 [shader("miss")]
@@ -138,9 +139,9 @@ void ShadowAnyHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr
         const float2 uv0 = float2(Vertices[i0 * 17 + 8], Vertices[i0 * 17 + 9]);
         const float2 uv1 = float2(Vertices[i1 * 17 + 8], Vertices[i1 * 17 + 9]);
         const float2 uv2 = float2(Vertices[i2 * 17 + 8], Vertices[i2 * 17 + 9]);
-        // D3D12 barycentrics = weights of vertices 0 and 1 (vertex 2 gets the remainder).
-        const float2 uv = uv2 * (1.0 - attr.barycentrics.x - attr.barycentrics.y) + uv0 * attr.barycentrics.x +
-                          uv1 * attr.barycentrics.y;
+        // D3D12 barycentrics = weights of vertices 1 and 2 (vertex 0 gets the remainder).
+        const float2 uv = uv0 * (1.0 - attr.barycentrics.x - attr.barycentrics.y) + uv1 * attr.barycentrics.x +
+                          uv2 * attr.barycentrics.y;
         if (!alphaOpaque(uv)) {
             IgnoreHit();  // transparent checker cell: the sun ray passes through
         }
@@ -150,7 +151,20 @@ void ShadowAnyHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr
 [shader("closesthit")]
 void ShadowClosestHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) {
     // Nearest accepted (opaque / alpha-passing) caster hit: the sun is blocked.
-    p.b.x = asfloat(InstanceIndex());
-    p.b.y = asfloat(PrimitiveIndex());
-    p.b.w = asfloat(1u);
+    const uint tri = PrimitiveIndex();
+    const uint inst = InstanceIndex();
+    const uint geom = (uint)InstanceRows[inst * 4 + 3].x;
+    const uint4 g = Geoms[geom];
+    const uint base = g.z + tri * 3;
+    const uint i0 = g.x + Indices[base + 0];
+    const uint i1 = g.x + Indices[base + 1];
+    const uint i2 = g.x + Indices[base + 2];
+    const float2 uv0 = float2(Vertices[i0 * 17 + 8], Vertices[i0 * 17 + 9]);
+    const float2 uv1 = float2(Vertices[i1 * 17 + 8], Vertices[i1 * 17 + 9]);
+    const float2 uv2 = float2(Vertices[i2 * 17 + 8], Vertices[i2 * 17 + 9]);
+    const float2 uv = uv0 * (1.0 - attr.barycentrics.x - attr.barycentrics.y) + uv1 * attr.barycentrics.x +
+                      uv2 * attr.barycentrics.y;
+    const int cell = (int)floor(uv.x * 8.0) + (int)floor(uv.y * 8.0);
+    p.a = float4(RayTCurrent(), uv.x, uv.y, 0.0);
+    p.b = float4(asfloat(inst), asfloat(tri), asfloat((uint)cell), asfloat(1u));
 }

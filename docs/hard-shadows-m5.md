@@ -44,3 +44,13 @@ Diagnostic executed — see §6.
 ## 5. Next smallest task
 
 Fix the glass/alpha discrepancy per §3, get all three phases to 0 mismatches with `alphaPass > 0` and `glassPass > 0`, then proceed with the remaining M5 items (soft shadows, engine light integration, A/B against SDL shadows).
+
+## 7. Follow-up experiment 2 (shadow t + checker cell debug record)
+
+`ShadowClosestHit` now writes `RayTCurrent()` and the interpolated UV checker cell; host prints them next to the CPU fence-plane intersection (t, x, z, cell). Result:
+
+- Shadow t and fence hit point agree exactly (e.g. pixel(98,63): GPU shT=1.2066, CPU planeT=1.2066, x=-1.6399, z=2.1540).
+- Initial run showed GPU cell=26 vs CPU cell=3 → **the UV barycentric mapping was wrong** (an earlier "swap" had never been validated while shadows were broken). Reverting shader + CPU to the standard mapping (`barycentrics.x` = weight of vertex 1, `.y` = vertex 2: `uv = uv0*(1-x-y) + uv1*x + uv2*y`) made **GPU cell == CPU cell for every mismatching pixel** (1=1, 3=3, 5=5, -3 == 0xFFFFFFFD).
+- Mismatch remained (774 in phase A): same cell, same hit — but GPU `occ=1` while CPU treats odd cells as transparent (`(cell & 1) == 0` = opaque). So the GPU's shadow any-hit is accepting hits it should `IgnoreHit()` (or the any-hit is not running at all and `ShadowClosestHit` alone sets the flag), while the CPU parity rule is the intended one.
+
+Next experiment (smallest): in `ShadowAnyHit`, temporarily replace the alpha test with an unconditional `IgnoreHit()` and see whether occlusions at the fence vanish (proves the any-hit runs and honours IgnoreHit), then restore the checker and inspect the `masked` branch (suspect: `masked` read from `InstanceRows[inst*4+3].y` — e.g. row3.y for instance 8 is 0 because `gpu.masked[kFence]`/slot index mismatch, making the alpha test skipped). Fix `masked`/slot wiring and expect 0 mismatches with `alphaPass > 0`.
