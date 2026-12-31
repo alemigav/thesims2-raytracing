@@ -1,0 +1,64 @@
+// The native Direct3D 12 / DXR renderer backend (Windows only, NEOTS2_DXR). It owns its device,
+// direct queue and DXGI flip-model swapchain on the window SDL made, and satisfies the IRenderer
+// contract so the game can draw with it in place of SDL GPU. Opt-in: `--renderer dxr` or the
+// launcher's Renderer choice; never the default.
+#pragma once
+
+#include "render/irenderer.hpp"
+#include "render/shared_state.hpp"
+
+#include <filesystem>
+#include <memory>
+#include <string>
+
+namespace ts2::platform {
+class Window;
+}
+
+namespace ts2::render {
+
+class NativeDxrRenderer final : public RendererState {
+public:
+    // Throws std::runtime_error saying why when the machine, driver or shaders can't give the
+    // native renderer (no DXR tier 1.0, no adapter driving the window's monitor, missing shaders).
+    NativeDxrRenderer(platform::Window& window, const std::filesystem::path& shaderFolder);
+    ~NativeDxrRenderer() override;
+
+    using IRenderer::upload;
+    [[nodiscard]] Capabilities capabilities() const override;
+    [[nodiscard]] Prepared prepare(const scene::Scene& scene) const override;
+    void upload(Prepared prepared) override;
+    [[nodiscard]] Prepared swap(Prepared prepared) override;
+    [[nodiscard]] bool uploaded() override;
+    void setSprites(const std::vector<std::pair<int, const scene::Image*>>& images) override;
+    [[nodiscard]] bool draw(const Camera& camera) override;
+    [[nodiscard]] bool deviceLost() const override { return deviceLost_; }
+    [[nodiscard]] bool drawToFile(const Camera& camera, unsigned width, unsigned height, const std::filesystem::path& path) override;
+    [[nodiscard]] std::optional<scene::Image> drawViewToImage(const Camera& camera, unsigned width, unsigned height) override;
+    [[nodiscard]] std::optional<scene::Image> drawInstancesToImage(const Camera& camera, unsigned width, unsigned height,
+                                                                   std::optional<scene::ObjectLighting> lighting, bool gameAlpha = false) override;
+    std::string backend() const override;
+    std::string device() const override;
+    void benchmark(const Camera& camera, unsigned width, unsigned height, int frames) override;
+    void addMaterials(const scene::Scene& scene) override;
+    void addMeshes(const scene::Scene& scene) override;
+    void replaceMeshes(const scene::Scene& scene, const std::vector<std::size_t>& indexes) override;
+    void setImages(const scene::Scene& scene, const std::vector<int>& indexes, bool fade = false, bool levels = false) override;
+    void setImagePixels(int index, const scene::Image& image) override;
+    void setLightMapFade(float fade) override;
+    void setLightMapFadeFrom(const std::map<int, scene::Image>& images) override;
+    void setSkybox(const std::vector<scene::Image>& faces) override;
+    void setTerrainLightMap(const scene::Image& lightMap) override;
+    void setNeighborhoodSky(const std::vector<scene::Image>& faces) override;
+    void setSurroundings(const scene::Scene& scene) override;
+    void setWaitForScreen(bool on) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    bool deviceLost_ = false;
+    int failedFrames_ = 0;
+    void noteFrame(bool worked);
+};
+
+} // namespace ts2::render

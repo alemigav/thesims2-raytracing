@@ -25,9 +25,10 @@ std::unique_ptr<ts2::render::IRenderer> openRenderer(std::unique_ptr<ts2::platfo
         if (backend == ts2::render::defaultBackend()) {
             throw std::runtime_error(problem);
         }
-        ts2::diag::error("The OpenGL 2 renderer couldn't start: " + problem);
+        const std::string label = ts2::render::backendLabel(backend);
+        ts2::diag::error("The " + label + " renderer couldn't start: " + problem);
         if (!quiet) {
-            showMessage(MessageKind::Warning, "The OpenGL 2 renderer couldn't start:\n\n" + problem +
+            showMessage(MessageKind::Warning, "The " + label + " renderer couldn't start:\n\n" + problem +
                                                   "\n\nNeoTS2 will draw with its default renderer instead. Choose Automatic under Graphics in the launcher to stop seeing this.");
         }
         backend = ts2::render::defaultBackend();

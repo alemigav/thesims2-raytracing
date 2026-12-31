@@ -38,7 +38,7 @@ struct LauncherState {
     bool askNeighborhoods = false;  // open the question about a save folder without neighborhoods
     bool askBackup = false;         // open the reminder to back up saves
     bool backupReminderSeen = false;  // the reminder was shown and the player went on, so it isn't shown again
-    std::string renderer;             // what the game is asked to draw with: "sdlgpu", "gl2", or empty for its own choice
+    std::string renderer;             // what the game is asked to draw with: "sdlgpu", "gl2", "dxr", or empty for its own choice
     bool smoothFollow = false;        // see LauncherSettings::smoothFollow
     bool smoothLotSkirts = false;     // see LauncherSettings::smoothLotSkirts
     bool softSkinLight = false;       // see LauncherSettings::softSkinLight

@@ -12,8 +12,9 @@
 namespace ts2::render {
 
 enum class Backend {
-    SdlGpu,   // SDL's GPU API: Direct3D 12 on Windows, Vulkan elsewhere (built with NEOTS2_SDLGPU, which needs SDL 3)
-    OpenGL2,  // OpenGL 2.1, for systems with no more (built with NEOTS2_GL2)
+    SdlGpu,     // SDL's GPU API: Direct3D 12 on Windows, Vulkan elsewhere (built with NEOTS2_SDLGPU, which needs SDL 3)
+    OpenGL2,    // OpenGL 2.1, for systems with no more (built with NEOTS2_GL2)
+    NativeDxr,  // native Direct3D 12 / DXR, opt-in only, never the default (built with NEOTS2_DXR, Windows only)
 };
 
 // Whether this build has the renderer for `backend`.
@@ -22,8 +23,11 @@ enum class Backend {
 // What draws when none is asked for: the SDL GPU renderer where this build has it, else OpenGL 2.
 [[nodiscard]] Backend defaultBackend();
 
-// "sdlgpu" or "gl2" as `Backend`, none for another name.
+// "sdlgpu", "gl2" or "dxr" as `Backend`, none for another name.
 [[nodiscard]] std::optional<Backend> backendNamed(std::string_view name);
+
+// The renderer's name for people, as the fallback message shows it ("SDL GPU", "OpenGL 2", "native DXR").
+[[nodiscard]] const char* backendLabel(Backend backend);
 
 // What the window needs to be drawn in with `backend`, set in `options` before the window is made.
 void prepareWindow(Backend backend, platform::WindowOptions& options);

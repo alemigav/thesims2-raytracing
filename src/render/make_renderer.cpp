@@ -12,6 +12,10 @@
 #include "render/gl/gl_renderer.hpp"
 #endif
 
+#ifdef NEOTS2_DXR
+#include "render/dxr/native_dxr_renderer.hpp"
+#endif
+
 namespace ts2::render {
 
 namespace {
@@ -37,6 +41,11 @@ bool available(Backend backend) {
         return true;
     }
 #endif
+#ifdef NEOTS2_DXR
+    if (backend == Backend::NativeDxr) {
+        return true;
+    }
+#endif
     (void)backend;
     return false;
 }
@@ -52,7 +61,19 @@ std::optional<Backend> backendNamed(std::string_view name) {
     if (name == "gl2") {
         return Backend::OpenGL2;
     }
+    if (name == "dxr") {
+        return Backend::NativeDxr;
+    }
     return std::nullopt;
+}
+
+const char* backendLabel(Backend backend) {
+    switch (backend) {
+    case Backend::SdlGpu: return "SDL GPU";
+    case Backend::OpenGL2: return "OpenGL 2";
+    case Backend::NativeDxr: return "native DXR";
+    }
+    return "graphics";
 }
 
 void prepareWindow(Backend backend, platform::WindowOptions& options) {
@@ -81,6 +102,11 @@ std::unique_ptr<IRenderer> makeRenderer(Backend backend, platform::Window& windo
 #ifdef NEOTS2_SDLGPU
     if (backend == Backend::SdlGpu) {
         return std::make_unique<SdlGpuRenderer>(platform::sdlWindow(window), shaderFolder);
+    }
+#endif
+#ifdef NEOTS2_DXR
+    if (backend == Backend::NativeDxr) {
+        return std::make_unique<NativeDxrRenderer>(window, shaderFolder);
     }
 #endif
     (void)window;

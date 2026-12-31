@@ -31,6 +31,11 @@ std::string builtRenderer(const std::string& name) {
         return {};
     }
 #endif
+#ifndef NEOTS2_DXR
+    if (name == "dxr") {
+        return {};
+    }
+#endif
     return name;
 }
 
@@ -885,6 +890,9 @@ void drawRenderer(LauncherState& state, const LauncherFonts& fonts) {
 #endif
 #ifdef NEOTS2_GL2
         {"gl2", "OpenGL 2 (for older systems)"},
+#endif
+#ifdef NEOTS2_DXR
+        {"dxr", "Native DXR (experimental, Direct3D 12)"},
 #endif
     };
     const Choice* current = &kChoices[0];

@@ -4,7 +4,7 @@
 //          [--hover x y (on the neighborhood, or the lot before the picture)] [--ui-click x y | --ui-right-click x y | --ui-hover x y
 //          (on the lot's panels before the picture, repeatable)]
 //          [--shot <out.png>] [--seed n (the neighborhood ground's variants, so pictures repeat)]
-//          [--renderer sdlgpu|gl2 (what draws: SDL's GPU API, or OpenGL 2.1)]
+//          [--renderer sdlgpu|gl2|dxr (what draws: SDL's GPU API, OpenGL 2.1, or the native Direct3D 12 / DXR renderer)]
 //          [--smooth-follow (the camera glides after a followed Sim, not in the original game)]
 //          [--gamepad (game controllers work, not in the original game)]
 //          [--pool-style-ponds (lots' ponds drawn like pools, not in the original game)]
@@ -23,7 +23,7 @@
 //   neots2 <install folder> --play-sound <name> [<name> ...]   play tracks and exit
 //   neots2 <install folder> <lot.package> [--shot <out.png> [yaw pitch distance]]
 //          [--seed n (the lot's random draws when it has no saved random state, so runs repeat)]
-//          [--renderer sdlgpu|gl2 (what draws: SDL's GPU API, or OpenGL 2.1)]
+//          [--renderer sdlgpu|gl2|dxr (what draws: SDL's GPU API, OpenGL 2.1, or the native Direct3D 12 / DXR renderer)]
 //          [--walls up|cutaway|down] [--level n (1: the ground floor)] [--target x y z] [--roofs off]
 //          [--time seconds (into the Sims' animations, for --shot)]
 //          [--choose object choice (the selected Sim's pick from the object's menu, by its place)]
@@ -427,9 +427,16 @@ int main(int argc, char** argv) {
             } else if (arg == "--renderer" && i + 1 < argc) {
                 const auto backend = ts2::render::backendNamed(argv[++i]);
                 if (!backend || !ts2::render::available(*backend)) {
-                    const bool both = ts2::render::available(ts2::render::Backend::SdlGpu) && ts2::render::available(ts2::render::Backend::OpenGL2);
-                    std::fprintf(stderr, "Unknown renderer: use %s\n",
-                                 both ? "sdlgpu or gl2" : ts2::render::available(ts2::render::Backend::OpenGL2) ? "gl2" : "sdlgpu");
+                    std::string choices;
+                    auto add = [&choices](ts2::render::Backend b, const char* name) {
+                        if (ts2::render::available(b)) {
+                            choices.append(choices.empty() ? "" : " or ").append(name);
+                        }
+                    };
+                    add(ts2::render::Backend::SdlGpu, "sdlgpu");
+                    add(ts2::render::Backend::OpenGL2, "gl2");
+                    add(ts2::render::Backend::NativeDxr, "dxr");
+                    std::fprintf(stderr, "Unknown renderer: use %s\n", choices.c_str());
                     return 1;
                 }
                 menu.backend = *backend;
