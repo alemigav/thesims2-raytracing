@@ -89,8 +89,8 @@ std::vector<std::uint8_t> readFile(const std::filesystem::path& path) {
 }
 
 // Per draw: the game's VertexUniforms (Frame, 784 bytes) at the start, then the material's own
-// constants (DxrMaterial) at kMaterialOffset, both in one 1280-byte stride (256-byte aligned).
-constexpr UINT kDrawConstantStride = 1280;
+// constants (DxrMaterial) at kMaterialOffset, both in one 1536-byte stride (256-byte aligned).
+constexpr UINT kDrawConstantStride = 1536;
 constexpr UINT kMaterialOffset = 1024;
 static_assert(sizeof(VertexUniforms) == 784 && sizeof(VertexUniforms) <= kMaterialOffset);
 
@@ -110,8 +110,15 @@ struct alignas(16) DxrMaterial {
     float envCube[4];           // rgb: the environment cube's colour scale, w: 1 when the material reflects it
     float gi[4];                // x: AO strength (0: off), y: reflections drawn, z: 1 for a mirror glass
     float aoInfo[4];            // xy: 1 / AO buffer size, z: 1 when the AO buffer is half size (bilinear upsample)
+    // Water surfaces (T14; see dxr_water.frag / dxr_water_gbuffer.frag): what the water needs beyond
+    // the scene's material constants.
+    float waterMode[4];         // x: 1 pond, 2 pool; y: 1 frozen pond; w: 1 when water
+    float waterLight[4];        // pond: the outdoors' texture light rgb; pool: the sun's colour rgb, w: night scale
+    float waterMoon[4];         // pond: the night colour rgb, w: moonlit factor; pool: xyz toward the sun
+    float waterView[4];         // xyz: the camera's position, w: the lot's time in seconds
+    float waterModel[4][4];     // the instance's placement (rows; the last row is 0,0,0,1)
 };
-static_assert(sizeof(DxrMaterial) == 256 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
+static_assert(sizeof(DxrMaterial) == 384 && kMaterialOffset + sizeof(DxrMaterial) <= kDrawConstantStride);
 
 constexpr unsigned kSpriteFloats = 8;  // position, texture coordinates, colour
 constexpr unsigned kSamplerCount = 24;
@@ -434,10 +441,21 @@ struct NativeDxrRenderer::Impl {
     std::uint8_t* giReflConstantsMapped = nullptr;
     ComPtr<ID3D12RootSignature> compositeRootSignature;  // the reflection composite pass (3 SRVs)
     ComPtr<ID3D12PipelineState> compositePipeline;       // additive blend, no depth
+    ComPtr<ID3D12PipelineState> waterPondPipeline;       // pond water base (premultiplied blend, scene root sig)
+    ComPtr<ID3D12PipelineState> waterPoolPipeline;       // pool water base (alpha blend, scene root sig)
+    ComPtr<ID3D12PipelineState> waterGbufferPipeline;    // water G-buffer pre-pass (normal + reflection scale)
     UINT giWidth = 0, giHeight = 0;
     float aoStrength = 0.0f;                        // IRenderer::setAmbientOcclusion (0: off)
     std::uint64_t giFrames = 0, giAoFrames = 0, giReflFrames = 0;
     bool lastHadGi = false, lastHadAo = false;
+
+    // T14: a water draw of this frame's blended list: its row in the draw-constant / SRV table and
+    // the draw itself (for its primitive and index range in the water G-buffer pass).
+    struct WaterDraw {
+        UINT table = 0;
+        const Draw* draw = nullptr;
+    };
+    std::size_t lastWaterPond = 0, lastWaterPool = 0;
 
     UINT width = 0;
     UINT height = 0;
@@ -1030,6 +1048,67 @@ struct NativeDxrRenderer::Impl {
                 throw std::runtime_error("native dxr: creating the solid scene geometry pre-pass pipeline failed (" + hrText(hr) + ")");
             }
         }
+        // T14: water surfaces (dxr_water.frag / dxr_water_gbuffer.frag) on the scene vertex shader and
+        // root signature. The base pipelines draw the non-reflected part of pond water (premultiplied
+        // ONE / 1-SRC_ALPHA) and pool water (SRC_ALPHA / 1-SRC_ALPHA) over the blended pass, writing
+        // depth so the reflection pass reconstructs the water surface from the depth buffer. The
+        // water G-buffer pipeline (two targets, depth test against the opaque depth, no depth write,
+        // no blend) marks the water pixels reflective with their perturbed normal before the ray
+        // passes; the shared GI reflection dispatch then traces their mirror rays.
+        {
+            const std::vector<std::uint8_t> waterPs = readFile(shaderFolder / "dxr_water.frag.dxil");
+            const std::vector<std::uint8_t> waterGbufPs = readFile(shaderFolder / "dxr_water_gbuffer.frag.dxil");
+            if (waterPs.empty() || waterGbufPs.empty()) {
+                throw std::runtime_error("native dxr: missing compiled shader in " + diag::utf8(shaderFolder) +
+                                         " (dxr_water.frag.dxil / dxr_water_gbuffer.frag.dxil)");
+            }
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC waterPso{};
+            waterPso.pRootSignature = sceneRootSignature.Get();
+            waterPso.VS = {sceneVs.data(), sceneVs.size()};
+            waterPso.PS = {waterPs.data(), waterPs.size()};
+            waterPso.BlendState.RenderTarget[0].BlendEnable = TRUE;
+            waterPso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+            waterPso.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+            waterPso.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+            waterPso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+            waterPso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+            waterPso.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            waterPso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            waterPso.SampleMask = UINT_MAX;
+            waterPso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            waterPso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            waterPso.RasterizerState.DepthClipEnable = TRUE;
+            waterPso.DepthStencilState.DepthEnable = TRUE;
+            waterPso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            waterPso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+            waterPso.DepthStencilState.StencilEnable = FALSE;
+            waterPso.InputLayout = {sceneLayout, static_cast<UINT>(std::size(sceneLayout))};
+            waterPso.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            waterPso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            waterPso.NumRenderTargets = 1;
+            waterPso.RTVFormats[0] = kFormat;
+            waterPso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            waterPso.SampleDesc = {1, 0};
+            hr = device->CreateGraphicsPipelineState(&waterPso, IID_PPV_ARGS(&waterPondPipeline));
+            if (FAILED(hr)) {
+                throw std::runtime_error("native dxr: creating the pond water pipeline failed (" + hrText(hr) + ")");
+            }
+            waterPso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            hr = device->CreateGraphicsPipelineState(&waterPso, IID_PPV_ARGS(&waterPoolPipeline));
+            if (FAILED(hr)) {
+                throw std::runtime_error("native dxr: creating the pool water pipeline failed (" + hrText(hr) + ")");
+            }
+            waterPso.PS = {waterGbufPs.data(), waterGbufPs.size()};
+            waterPso.BlendState.RenderTarget[0].BlendEnable = FALSE;
+            waterPso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            waterPso.NumRenderTargets = 2;
+            waterPso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            waterPso.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            hr = device->CreateGraphicsPipelineState(&waterPso, IID_PPV_ARGS(&waterGbufferPipeline));
+            if (FAILED(hr)) {
+                throw std::runtime_error("native dxr: creating the water G-buffer pipeline failed (" + hrText(hr) + ")");
+            }
+        }
 
         // The sky, terrain and sprite passes reuse the game's own compiled shaders (the same DXIL
         // the SDL GPU renderer loads) with native root signatures matching their register spaces:
@@ -1184,7 +1263,8 @@ struct NativeDxrRenderer::Impl {
         createGiPipeline();
         createCompositePipeline();
         diag::info(std::format("dxr: pipelines ready (pattern {}, {}; scene {}, {}; sky, terrain, ui from the game's shaders; sun dxr_sun.dxil; "
-                               "reflections and AO dxr_gi.dxil, G-buffer dxr_gbuffer.frag.dxil, composite dxr_composite.frag.dxil)",
+                               "reflections and AO dxr_gi.dxil, G-buffer dxr_gbuffer.frag.dxil, composite dxr_composite.frag.dxil, water "
+                               "dxr_water.frag.dxil / dxr_water_gbuffer.frag.dxil)",
                                diag::utf8(vsPath.filename()), diag::utf8(psPath.filename()), diag::utf8(sceneVsPath.filename()),
                                diag::utf8(scenePsPath.filename())));
 
@@ -2459,15 +2539,33 @@ struct NativeDxrRenderer::Impl {
         return true;
     }
 
+    // T14: the native water shader a draw needs: 1 pond, 2 pool, 0 for no water, the sea (its own
+    // pass comes later) or a pond/pool whose ripple or bump image is missing (the SDL renderer skips
+    // those as well). Water draws live in the blended list.
+    static int waterKind(const NativeDxrRenderer& r, const Draw& d) {
+        const scene::Material* m = d.material;
+        if (m == nullptr || m->skirtSea) {
+            return 0;
+        }
+        if (m->pondWater) {
+            return m->ripples[0] >= 0 && m->ripples[1] >= 0 && r.hasImage(m->ripples[0]) && r.hasImage(m->ripples[1]) ? 1 : 0;
+        }
+        if (m->poolSurface) {
+            return m->normalMap >= 0 && r.hasImage(m->normalMap) ? 2 : 0;
+        }
+        return 0;
+    }
+
     // Records the pre-scene ray work into the frame's command list: the opaque list's geometry
-    // pre-pass (depth and, when GI runs, the two G-buffer targets), the TLAS build from this frame's
-    // ray instances, the sun shadow dispatch (when sunOn) writing the sun mask, and the ambient
-    // occlusion dispatch (when giOn and AO is on) writing the ambient visibility the scene shader
-    // reads. The reflection dispatch and composite run later, after the scene is drawn.
+    // pre-pass (depth and, when GI runs, the two G-buffer targets), the water surfaces into the
+    // G-buffer (T14: depth test against the opaque depth, no depth write), the TLAS build from this
+    // frame's ray instances, the sun shadow dispatch (when sunOn) writing the sun mask, and the
+    // ambient occlusion dispatch (when giOn and AO is on) writing the ambient visibility the scene
+    // shader reads. The reflection dispatch and composite run later, after the scene is drawn.
     void recordPreSceneRays(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection, const Vec3& eye, UINT w, UINT h,
                             const SunView* sun, bool sunOn, bool giOn, std::size_t casterCount, const std::vector<Draw>& opaque,
-                            const std::vector<UINT>& drawSamplers, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
-                            D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
+                            const std::vector<UINT>& drawSamplers, const std::vector<WaterDraw>& waterDraws, ID3D12Resource* depth,
+                            D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
         SceneState& state = *r.scene_;
         const bool gbuffer = giOn && sceneGbuffer && gbufferTarget && gbufferTarget2 && giRtvHeap;
         if (gbuffer) {
@@ -2516,6 +2614,23 @@ struct NativeDxrRenderer::Impl {
             cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw + 3));
             cmd->DrawIndexedInstanced(d.count(), 1, d.firstIndex(), d.primitive->firstVertex, 0);
             ++index;
+        }
+        // T14: the water surfaces into the G-buffer, right after the opaque geometry: depth test
+        // against the opaque depth (the water surface is nearer than the pool floor it covers), no
+        // depth write, no blend. The water shader writes the water normal and, into the second
+        // target, the reflection's colour scale and reflect flag.
+        if (gbuffer && waterGbufferPipeline && !waterDraws.empty()) {
+            cmd->SetPipelineState(waterGbufferPipeline.Get());
+            for (const WaterDraw& wd : waterDraws) {
+                const UINT64 base = drawConstants->GetGPUVirtualAddress() + static_cast<UINT64>(wd.table) * kDrawConstantStride;
+                cmd->SetGraphicsRootConstantBufferView(0, base);
+                cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
+                cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvDynamicBase + wd.table * kSrvPerDraw));
+                cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(drawSamplers[wd.table]));
+                cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + wd.table * kSrvPerDraw + 3));
+                const Draw& d = *wd.draw;
+                cmd->DrawIndexedInstanced(d.count(), 1, d.firstIndex(), d.primitive->firstVertex, 0);
+            }
         }
         transition(cmd, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (gbuffer) {
@@ -3479,6 +3594,7 @@ struct NativeDxrRenderer::Impl {
         cmd->SetDescriptorHeaps(2, heaps);
 
         std::size_t draws = 0, skippedBlended = 0;
+        std::size_t waterPond = 0, waterPool = 0;
         std::uint64_t triangles = 0;
         bool drewSky = false, drewTerrain = false, drewSun = false, drewGi = false, drewAo = false;
         if (drawScene3D) {
@@ -3516,10 +3632,12 @@ struct NativeDxrRenderer::Impl {
             layers.clear();
             blended.clear();
             FramePlan::collectDraws(r, r, view, opaque, layers, blended);
-            const auto skipped = [](const Draw& d) {
-                // Pond, pool and sea surfaces use their own shaders in the SDL renderer (water,
-                // reflections, ripples); they are skipped here until that pass is ported.
-                return d.material && (d.material->pondWater || d.material->poolSurface || d.material->skirtSea);
+            // T14: pond and pool water surfaces are drawn natively with their own shaders and the
+            // shared ray path; the sea (neighborhood / lot skirt) and water drawables missing their
+            // ripple or bump images are skipped, as the SDL renderer skips them too.
+            const auto skipped = [&](const Draw& d) {
+                return d.material && (d.material->pondWater || d.material->poolSurface || d.material->skirtSea) &&
+                       Impl::waterKind(r, d) == 0;
             };
             skippedBlended = 0;
             for (const Draw& d : blended) {
@@ -3557,6 +3675,8 @@ struct NativeDxrRenderer::Impl {
             }
             thread_local std::vector<UINT> drawSamplers;
             drawSamplers.clear();
+            thread_local std::vector<WaterDraw> waterDraws;
+            waterDraws.clear();
             const auto writeList = [&](const std::vector<Draw>& list) {
                 for (const Draw& d : list) {
                     if (skipped(d)) {
@@ -3595,17 +3715,69 @@ struct NativeDxrRenderer::Impl {
                     mat.aoInfo[0] = giWidth > 0 ? 1.0f / static_cast<float>(giWidth) : 0.0f;
                     mat.aoInfo[1] = giHeight > 0 ? 1.0f / static_cast<float>(giHeight) : 0.0f;
                     mat.aoInfo[2] = aoHalf ? 1.0f : 0.0f;
+                    // T14: water surfaces pass the shared pond / pool uniforms to the water shaders
+                    // (the material's raw colour is the pool's tint and murk; the pond takes the
+                    // outdoors' texture light and moonlight, the pool the sun's colour and night scale,
+                    // the camera's eye and the lot's time).
+                    const int water = Impl::waterKind(r, d);
+                    if (water != 0) {
+                        std::memcpy(mat.color, d.material->color.data(), sizeof mat.color);
+                        mat.waterMode[0] = static_cast<float>(water);
+                        mat.waterMode[3] = 1.0f;
+                        mat.waterView[0] = camera.eye[0];
+                        mat.waterView[1] = camera.eye[1];
+                        mat.waterView[2] = camera.eye[2];
+                        if (water == 1) {
+                            const PondUniforms wu = FramePlan::pondUniformsFor(r, view, d);
+                            mat.waterMode[1] = wu.ripple[3] > 0.5f ? 1.0f : 0.0f;
+                            std::memcpy(mat.waterLight, wu.light, sizeof mat.waterLight);
+                            std::memcpy(mat.waterMoon, wu.moonlight, sizeof mat.waterMoon);
+                            mat.waterView[3] = wu.ripple[0];
+                            std::memcpy(mat.waterModel, wu.model, sizeof mat.waterModel);
+                        } else {
+                            const PoolUniforms wu = FramePlan::poolUniformsFor(r, view, d);
+                            mat.waterLight[0] = wu.lightColor[0];
+                            mat.waterLight[1] = wu.lightColor[1];
+                            mat.waterLight[2] = wu.lightColor[2];
+                            mat.waterLight[3] = wu.night[0];
+                            mat.waterMoon[0] = wu.light[0];
+                            mat.waterMoon[1] = wu.light[1];
+                            mat.waterMoon[2] = wu.light[2];
+                            mat.waterView[3] = wu.time[0];
+                            std::memcpy(mat.waterModel, wu.model, sizeof mat.waterModel);
+                        }
+                    }
                     const UINT64 offset = static_cast<UINT64>(idx) * kDrawConstantStride;
                     std::memcpy(drawConstantsMapped + offset, &u.vertex.frame, sizeof(VertexUniforms));
                     std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
                     // This draw's own four descriptors: base, light map, normal map and wall mask
                     // (unique slots, since the GPU executes the list after all of it is recorded).
                     const UINT slot = kSrvDynamicBase + static_cast<UINT>(idx) * kSrvPerDraw;
-                    device->CreateShaderResourceView(textureFor(u.samplers[0].texture, r), nullptr, srvCpu(slot));
-                    device->CreateShaderResourceView(textureFor(u.samplers[1].texture, r), nullptr, srvCpu(slot + 1));
-                    device->CreateShaderResourceView(textureFor(u.samplers[2].texture, r), nullptr, srvCpu(slot + 2));
-                    device->CreateShaderResourceView(textureFor(u.samplers[6].texture, r), nullptr, srvCpu(slot + 3));
-                    drawSamplers.push_back(samplerPair(u.samplers[0].sampler));
+                    if (water != 0) {
+                        // Water: t0 = pond ripple 0, t2 = pond ripple 1 or the pool's bump map; the
+                        // rest white, the repeat sampler pair.
+                        const int first = water == 1 ? d.material->ripples[0] : -1;
+                        const int bump = water == 1 ? d.material->ripples[1] : d.material->normalMap;
+                        device->CreateShaderResourceView(first >= 0 ? textureFor({TextureRef::Kind::Image, first}, r) : whiteTexture.Get(),
+                                                         nullptr, srvCpu(slot));
+                        device->CreateShaderResourceView(whiteTexture.Get(), nullptr, srvCpu(slot + 1));
+                        device->CreateShaderResourceView(bump >= 0 ? textureFor({TextureRef::Kind::Image, bump}, r) : whiteTexture.Get(),
+                                                         nullptr, srvCpu(slot + 2));
+                        device->CreateShaderResourceView(whiteTexture.Get(), nullptr, srvCpu(slot + 3));
+                        drawSamplers.push_back(kSamplerPairRepeat);
+                        waterDraws.push_back({static_cast<UINT>(idx), &d});
+                        if (water == 1) {
+                            ++waterPond;
+                        } else {
+                            ++waterPool;
+                        }
+                    } else {
+                        device->CreateShaderResourceView(textureFor(u.samplers[0].texture, r), nullptr, srvCpu(slot));
+                        device->CreateShaderResourceView(textureFor(u.samplers[1].texture, r), nullptr, srvCpu(slot + 1));
+                        device->CreateShaderResourceView(textureFor(u.samplers[2].texture, r), nullptr, srvCpu(slot + 2));
+                        device->CreateShaderResourceView(textureFor(u.samplers[6].texture, r), nullptr, srvCpu(slot + 3));
+                        drawSamplers.push_back(samplerPair(u.samplers[0].sampler));
+                    }
                 }
             };
             // The blend kind of a blended-list draw (see the PSO blend kinds): the material's alpha mode.
@@ -3639,8 +3811,15 @@ struct NativeDxrRenderer::Impl {
                     if (skipped(d)) {
                         continue;
                     }
-                    const int kind = blend >= 0 ? blend : blendKind(d);
-                    cmd->SetPipelineState(scenePipelines[d.material && d.material->doubleSided ? 1 : 0][kind].Get());
+                    const int water = Impl::waterKind(r, d);
+                    if (water == 1) {
+                        cmd->SetPipelineState(waterPondPipeline.Get());
+                    } else if (water == 2) {
+                        cmd->SetPipelineState(waterPoolPipeline.Get());
+                    } else {
+                        const int kind = blend >= 0 ? blend : blendKind(d);
+                        cmd->SetPipelineState(scenePipelines[d.material && d.material->doubleSided ? 1 : 0][kind].Get());
+                    }
                     const UINT64 base = drawConstants->GetGPUVirtualAddress() + static_cast<UINT64>(index) * kDrawConstantStride;
                     cmd->SetGraphicsRootConstantBufferView(0, base);
                     cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
@@ -3660,7 +3839,7 @@ struct NativeDxrRenderer::Impl {
                 writeList(blended);
                 if (raysOk) {
                     recordPreSceneRays(r, cmd, view.viewProjection, camera.eye, w, h, sunView ? &*sunView : nullptr, sunOn, giOn, casters.size(),
-                                       opaque, drawSamplers, depth, dsv, rtv);
+                                       opaque, drawSamplers, waterDraws, depth, dsv, rtv);
                     drewSun = sunOn;
                     drewAo = giOn && aoStrength > 0.0f;
                 }
@@ -3751,7 +3930,8 @@ struct NativeDxrRenderer::Impl {
             }
         }
         if (lastFrameDraws != draws || lastFrameTriangles != triangles || lastSpriteCount != r.sprites_.size() ||
-            lastHadSky != drewSky || lastHadTerrain != drewTerrain || lastHadSun != drewSun || lastHadGi != drewGi || lastHadAo != drewAo) {
+            lastHadSky != drewSky || lastHadTerrain != drewTerrain || lastHadSun != drewSun || lastHadGi != drewGi || lastHadAo != drewAo ||
+            lastWaterPond != waterPond || lastWaterPool != waterPool) {
             lastFrameDraws = draws;
             lastFrameTriangles = static_cast<std::size_t>(triangles);
             lastSpriteCount = r.sprites_.size();
@@ -3760,6 +3940,8 @@ struct NativeDxrRenderer::Impl {
             lastHadSun = drewSun;
             lastHadGi = drewGi;
             lastHadAo = drewAo;
+            lastWaterPond = waterPond;
+            lastWaterPool = waterPool;
             std::string rays;
             if (drewSun) {
                 rays += ", ray-traced sun shadows";
@@ -3770,9 +3952,10 @@ struct NativeDxrRenderer::Impl {
             if (drewAo) {
                 rays += ", ray-traced AO";
             }
-            diag::info(std::format("dxr: native frame {}x{}: {} scene draws ({} blended skipped), {} triangles, {} sprites, sky {}, terrain {}{}",
-                                   w, h, draws, skippedBlended, triangles, r.sprites_.size(), drewSky ? "yes" : "no",
-                                   drewTerrain ? "yes" : "no", rays));
+            diag::info(std::format("dxr: native frame {}x{}: {} scene draws ({} blended skipped, {} water draws: {} pond, {} pool), {} triangles, {} "
+                                   "sprites, sky {}, terrain {}{}",
+                                   w, h, draws, skippedBlended, waterPond + waterPool, waterPond, waterPool, triangles, r.sprites_.size(),
+                                   drewSky ? "yes" : "no", drewTerrain ? "yes" : "no", rays));
         }
     }
 

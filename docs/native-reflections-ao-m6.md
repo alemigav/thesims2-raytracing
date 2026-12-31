@@ -185,5 +185,28 @@ The `blended` list was the biggest remaining raster gap (956 draws skipped in th
 
 ## 11. Next
 
-- M6 follow-up candidates still open: water surfaces via the ray path (T14), blended list (T15), neighborhood roads/imposters/cars/sea (T19), terrain in the ray instance set (T16), non-env-cube specular reflections (T17), multi-bounce / mirrors in reflections (T18).
+- M6 follow-up candidates still open: water surfaces via the ray path (T14: pond and pool done in §12, sea left), neighborhood roads/imposters/cars/sea (T19), terrain in the ray instance set (T16), non-env-cube specular reflections (T17), multi-bounce / mirrors in reflections (T18).
 - Denoising (AO/reflection grain) and temporal reconstruction are in M8 (T21); the prompt's M7 (PBR/material layer) onward follows.
+
+## 12. Water surfaces on the ray path (T14)
+
+Pond and pool water (`pondWater`, `poolSurface` materials — 2 draws in lot N001_Lot82, 1 pond + 1 pool) now draw natively instead of being skipped in the blended list. The sea (`skirtSea`, 0 draws in this lot) stays skipped until its pass.
+
+- **Split into base + reflection, one shared ray path.** `dxr_water.frag.hlsl` (base colour, scene vertex shader and root signature) draws the non-reflected part of the water in the blended pass; `dxr_water_gbuffer.frag.hlsl` (drawn right after the opaque geometry pre-pass in `recordPreSceneRays`, two G-buffer targets, depth test against the opaque depth, no depth write, no blend) writes the water's world normal and the reflection's colour scale + reflect flag into the shared G-buffer. The existing `dxr_gi.hlsl` reflection dispatch traces one mirror ray per water pixel through the same TLAS, closest-hit opacity test, screen-space colour copy and sky-cube miss as env-cube materials and mirrors, and `dxr_composite.frag` adds that reflection scaled by the water's own weight. No mirrored render target, no water-specific ray path.
+- **Pond** (premultiplied `ONE / 1-SRC_ALPHA`): the two sliding ripple images multiplied at 0.3, the frozen-pond ice variant (two ice pictures at 5 and 17 tiles, 0.95, no reflection), see-through by the vertex alpha; the ray-traced reflection replaces the sky-cube reflection times the texture light (`scale = (1 - 0.3) · vertex alpha · textureLight`). Flat up normal; reflection ray origin at the water surface.
+- **Pool** (`SRC_ALPHA / 1-SRC_ALPHA`): waves and four scrolling bump samples give the reflected normal (perturbed by the ripple xy), the view-angle alpha (`0.2 + 0.8·facing⁵`, lerped to 1 by murk), the tint `rgb·(1−murk) + 2·tint·murk` plus the per-pixel sun highlight; reflection scale `alpha · (1−murk)`. Both water base pipelines write depth (the SDL pool pipeline does not) so that the reflection pass reconstructs the water surface's world position from the depth buffer; at the pool floor's depth the mirror ray origin would sit under the water.
+- **Constants.** `DxrMaterial` grew from 256 to 384 bytes (draw stride 1280 → 1536): `waterMode` (pond/pool, ice, water flag), `waterLight`, `waterMoon`, `waterView` (eye, lot seconds), `waterModel[4][4]`. Filled in `writeList` from the shared `FramePlan::pondUniformsFor` / `poolUniformsFor`; the pool's tint and murk are the raw material colour (not the texture-lit fragment colour). Water draws bind their ripples/bump map as `t0`/`t2` with the repeat sampler pair.
+- **Not ported for water:** pool caustics and the pool shadow lighting (the SDL pool floor is much brighter than the DXR one, so the pool reads darker), realistic-night moonlit colouring (`moonlight.w` ignored), pond ripple distortion of the reflection (flat normal, as SDL's pond cube sampling), the sea, and water in lot pictures. Water is not in the ray TLAS (a reflection ray passes through water rather than refracting), and the composite adds a water reflection over any blended surface drawn in front of the water (same limit as mirror/env-cube reflections).
+
+### Verification (artifacts in `artifacts/dxr-m6/`)
+
+| Run | Options | SHA-256 |
+| --- | --- | --- |
+| Default (reflections + blended + water) | — | `AEF4FBCD824C28FB7EC4E31453E034049EE33765F3C6C828DD62EFB2216618EB` (`t14_default.png`), identical under `--gpu-debug` (`t14_default_dbg.png`) |
+| Sun + reflections + full AO + water | `--sun-shadows --ambient-occlusion 1.4 --full-size-occlusion --gpu-debug` | `9FCC78195AA7F7D64C5BA79F9DB6C1A44BC76DF68BA89784E37E3BDF21527B05` (`t14_sun_ao_dbg.png`), 0 debug errors, 0 warnings, 0 stderr |
+| SDL default regression | `--renderer sdlgpu` | `6269B6FBCB14F2D01E75E96A979AC84E4726807E00692CB674BEB8B98288ECD5` (unchanged) |
+
+- Frame log: `4597 scene draws (0 blended skipped, 2 water draws: 1 pond, 1 pool), 962321 triangles` (4595 draws before), `ray-traced reflections`; `--gpu-debug`: 0 debug errors, 0 warnings, 0 stderr bytes. Two default runs gave the same hash.
+- `t14_zoom_pond_refl.png` (DXR | SDL): the pond reflects the bridge, iron gate, palm and tower with the ripple pattern, where SDL's env-cube pond is a flat blue with a sky gradient. `t14_zoom_pool.png`: the pool water reflects the building's roof and walls over the pool floor; SDL's pool is brighter because its caustics-lit floor shows through the clear water (caustics not ported).
+- Pixel samples: pond interior (95,105,171) DXR vs (74,86,137) SDL — same hue family, brighter because the ray-traced sky+scene replaces the darker env cube; pool (23,81,112) vs (31,136,166).
+- Performance: no new ray dispatch (water pixels reuse the reflection dispatch; the pass adds 2 blended draws and 2 small G-buffer draws).

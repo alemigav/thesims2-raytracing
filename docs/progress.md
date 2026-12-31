@@ -54,7 +54,7 @@ First interactive play session with the native backend (`--renderer dxr`, isolat
 ## Backlog (task list, in proposed order)
 
 1. T13 — AO denoise / grain reduction + Half Size option — **Half Size option done** (follow-up §9 of the M6 report: full-size behaviour unchanged, half-size AO traced at ceil(w/2)×ceil(h/2) and bilinearly upsampled; `--gpu-debug` clean); **denoise deferred to M8/T21** by decision (spatial-only blur is not the path for path tracing)
-2. T14 — water pass: pond/pool/sea surfaces + ray-traced water reflections
+2. T14 — water pass: pond/pool/sea surfaces + ray-traced water reflections — **pond + pool done** (follow-up §12 of the M6 report: `dxr_water.frag` base + `dxr_water_gbuffer.frag` normal/scale into the shared G-buffer, reflections traced through `dxr_gi.hlsl` + composite, water base writes depth for the ray origin; default `AEF4FBCD…`, 4597 draws, 0 blended skipped, 2 water draws: 1 pond, 1 pool; sun+full AO+water `9FCC7819…` clean `--gpu-debug`; SDL unchanged `6269B6FB…`); **sea, pool caustics/lighting and realistic-night moonlit water still open**
 3. T15 — blended list (glass panes, decals, additive layers) — **done first slice** (6 blend kinds: alpha blend/add/sum/brighten/depth-writing alpha; drawn before the reflection pass; default `6DBAEE41…`, 4595 draws with 2 water draws still skipped, `--gpu-debug` clean, SDL diff 7.49→7.37; special depth/cel/wireframe rules not ported)
 4. T19 — neighborhood view: roads, lot imposters, cars, street objects, sea ("no city" playtest note)
 5. T16 — terrain / neighbourhood ground in the ray TLAS
@@ -78,4 +78,4 @@ Every new task is built so that it can evolve into full path tracing (M9) withou
 
 ## Next smallest task
 
-T14 — water pass: pond/pool/sea surfaces with ray-traced water reflections (the blended-list pass from T15 now draws everything around them; 2 water draws still skipped). Then T19 neighborhood view, T16 terrain in the TLAS, T17 specular category, T18 reflection depth. Denoising stays with M8/T21. See task list T13–T24 and engineering prompt §9.
+Next is the 30-second tech-showcase video the user asked for (T14 → video → T19 → T16 → T17 → T18 → M7–M11). Then T19 neighborhood view (roads, lot imposters, cars, street objects, sea — also the remaining `skirtSea` water), T16 terrain in the TLAS, T17 specular category, T18 reflection depth, then M7 (T20) onward. Denoising stays with M8/T21. See task list T13–T24 and engineering prompt §9.
