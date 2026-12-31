@@ -119,5 +119,13 @@ float4 main(PSInput input) : SV_Target {
         return float4(saturate(water + specular), saturate(alpha));
     }
 
+    if (mode == 3) {
+        // Neighborhood water sheet (T19): it has no colour of its own; premultiplied ONE / 1-SRC_ALPHA
+        // keeps what is below scaled by (1 - strength) and the composite adds the ray-traced
+        // reflection at reflection tint * strength (see dxr_water_gbuffer). waterLight: rgb is that
+        // tint, its w the reflection strength.
+        return float4(0.0, 0.0, 0.0, saturate(waterLight.w));
+    }
+
     return float4(0, 0, 0, 1);
 }

@@ -106,5 +106,13 @@ PSOut main(PSInput input) {
         return o;
     }
 
+    if (mode == 3) {
+        // Neighborhood water sheet (T19): flat up; the reflection is scaled by tint * strength.
+        const float3 up = normalize(mul(m3, float3(0.0, 0.0, 1.0)));
+        o.normal = float4(up, 1.0);
+        o.reflect = float4(waterLight.rgb * waterLight.w, 0.0);
+        return o;
+    }
+
     return o;
 }

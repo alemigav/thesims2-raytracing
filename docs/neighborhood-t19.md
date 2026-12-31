@@ -68,12 +68,50 @@ The images show the full neighborhood: asphalt roads with junctions and markings
 lots' houses with roofs and painted grounds, ponds, rocks, trees and the UI, matching the SDL
 reference in layout, colour and brightness.
 
+## Water sheet (T19, second slice): ray-traced sea surface
+
+The neighborhood's sea/water sheet (`scene::PaintedTerrain::waterTiles` → `waterSheet(t)`, a quad
+per wet tile at `waterLevel`) now draws through the T14 water shaders' new **sheet mode** (mode 3)
+and the shared ray path, in place of SDL's mirrored-render-target water pass:
+
+- **Ingestion and upload.** `packScene` builds the sheet only under the SDL renderer's own
+  `uploadWater` conditions (`!poolStyleSea && sky.size() == 6 && ripples.width`), repacking the
+  5-float sheet vertices into MeshPack's 17-float layout (position, normal up, tile uv, alpha 1,
+  white colour) so `dxr_scene.vert` can draw them; `ensureSceneUploaded` uploads its vertex/index
+  buffers. F001: `water sheet 3371 quads (20226 indices), reflection tint (0.55,0.60,0.65) strength
+  0.75`.
+- **Base + ray-traced reflection.** The sheet's constants row is appended after the scene draws
+  (`waterMode = 3`, `waterLight = tint rgb + strength`, `waterView = eye + time`, identity model).
+  `dxr_water.frag` mode 3 emits premultiplied `(0, strength)` through the pond base pipeline
+  (`ONE / 1-SRC_ALPHA`, depth write so the reflection pass reconstructs the water surface from
+  depth); `dxr_water_gbuffer.frag` mode 3 writes normal up and reflection scale
+  `tint × strength`; the shared `dxr_gi.hlsl` reflection dispatch traces the mirror rays and
+  `dxr_composite.frag` adds them, i.e. `dst·(1 − strength) + R·tint·strength`, with `R` the
+  ray-traced radiance where SDL blends two offset samples of its mirrored scene render.
+- **Verification** (`artifacts/dxr-t19/`): neighborhood DXR shot with `--gpu-debug`
+  (`hood_sheet_dbg.png`, `2E495E8413B7388F…`): `2326 scene draws, 117731 triangles, 61 sprites,
+  terrain yes, ray-traced reflections, ray-traced AO`; no GPU-validation messages (only the menu
+  path's exit warnings). Lot default shot unchanged `AEF4FBCD…`, 0 debug errors/warnings, 0 stderr.
+  The sheet changed 2,530 pixels > 24/255 (0.25 %), all on the three ponds of the central lot
+  (`sheet_zoom2.png`: before | with sheet | SDL). As hood shots vary in foliage draws between runs,
+  the SDL comparison (mean 2.64 vs 2.57 / 24-level 0.5 % vs 0.3 %, mostly run variance) is
+  indicative only.
+- **Known differences vs SDL on the ponds.** SDL samples a horizontally flipped mirrored render at
+  the same pixel (plus a rippled second offset sample); the DXR sheet reflects the real scene by
+  traced rays, so the ponds show sky/trees at physically reflected directions with a brighter sky
+  (raw sky cube vs SDL's tinted mirrored render). Reflection rays that hit vegetation use the
+  current flat hit colour (grey-green) instead of a textured/visible colour — that is T18's
+  textured/off-screen hit shading; hills and lot imposters are not in the TLAS yet (T16), so only
+  sky, plants and opaque draws appear in the sheet's reflections.
+
 ## Limits (still open)
 
-- **Neighborhood water/sea surface** is not drawn yet: the game's water sheet (`waterSheet` +
-  `water.vert/frag`, with the mirrored reflection texture, ripples and underwater gradient) and the
-  optional pool-style sea (`skirtSea` material, still skipped in the blended list). T14's water pass
-  covers lot ponds and pools only. The terrain shader's sea haze already colours the ground.
+- **Pool-style sea** (`skirtSea` material: `--pool-style-sea`, beach-lot skirts) is still skipped in
+  the blended list; its `sea.vert/frag` look (bump ripples, murk, shoreline opacity) has not been
+  added as a water mode yet.
+- **Water-sheet ripples**: the sheet's reflection normal is flat up; SDL's ripple-driven double
+  sample (shimmer) is not reproduced (the ray-traced reflection replaces it). The sheet is raster
+  only: not in the TLAS, not an AO/reflection occluder.
 - **Cars and street/decoration effects** are effect playback in the game's effects system, which the
   native backend does not implement; 9 cars are placed on the roads by `neighborhood: 9 cars on its
   roads` but nothing draws them yet. Plazas/decals drawn through generic layers depend on the

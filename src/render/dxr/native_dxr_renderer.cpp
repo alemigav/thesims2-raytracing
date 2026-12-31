@@ -317,6 +317,21 @@ struct NativeDxrRenderer::SceneState {
     D3D12_VERTEX_BUFFER_VIEW imposterVertexView{};
     D3D12_INDEX_BUFFER_VIEW imposterIndexView{};
 
+    // T19: the neighborhood's sea/water sheet (a quad per wet tile at the water level, scene::PaintedTerrain
+    // waterTiles), drawn with the water shaders' sheet mode (mode 3) through the shared ray path:
+    // its base keeps what is below at (1 - reflection strength), the composite adds the ray-traced
+    // reflection at reflection tint * strength. The vertices use MeshPack's 17-float layout so the
+    // scene vertex shader draws them.
+    bool hasWaterSheet = false;
+    std::vector<float> waterSheetVertices;
+    std::vector<std::uint32_t> waterSheetIndices;
+    ComPtr<ID3D12Resource> waterSheetVertexBuffer, waterSheetIndexBuffer;
+    D3D12_VERTEX_BUFFER_VIEW waterSheetVertexView{};
+    D3D12_INDEX_BUFFER_VIEW waterSheetIndexView{};
+    unsigned waterSheetIndexCount = 0;
+    float waterTint[3] = {0.55f, 0.6f, 0.65f};
+    float waterStrength = 0.75f;
+
     // M5.8: BLASes of the primitives used as sun-shadow casters, built the first time a shadow frame
     // needs them. Keyed by primitive (they point into this state's vertex and index buffers, so
     // they live and die with the scene state).
@@ -487,7 +502,11 @@ struct NativeDxrRenderer::Impl {
     // the draw itself (for its primitive and index range in the water G-buffer pass).
     struct WaterDraw {
         UINT table = 0;
-        const Draw* draw = nullptr;
+        UINT count = 0, firstIndex = 0;
+        INT baseVertex = 0;
+        // The scene's packed buffers unless the draw has its own (the neighborhood water sheet).
+        const D3D12_VERTEX_BUFFER_VIEW* vb = nullptr;
+        const D3D12_INDEX_BUFFER_VIEW* ib = nullptr;
     };
     std::size_t lastWaterPond = 0, lastWaterPool = 0;
 
@@ -2801,15 +2820,30 @@ struct NativeDxrRenderer::Impl {
         // target, the reflection's colour scale and reflect flag.
         if (gbuffer && waterGbufferPipeline && !waterDraws.empty()) {
             cmd->SetPipelineState(waterGbufferPipeline.Get());
+            bool ownBound = false;
             for (const WaterDraw& wd : waterDraws) {
+                const bool own = wd.vb != nullptr;
+                if (own && !ownBound) {
+                    cmd->IASetVertexBuffers(0, 1, wd.vb);
+                    cmd->IASetIndexBuffer(wd.ib);
+                    ownBound = true;
+                } else if (!own && ownBound) {
+                    cmd->IASetVertexBuffers(0, 1, &state.vertexView);
+                    cmd->IASetIndexBuffer(&state.indexView);
+                    ownBound = false;
+                }
                 const UINT64 base = drawConstants->GetGPUVirtualAddress() + static_cast<UINT64>(wd.table) * kDrawConstantStride;
                 cmd->SetGraphicsRootConstantBufferView(0, base);
                 cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
-                cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvDynamicBase + wd.table * kSrvPerDraw));
-                cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(drawSamplers[wd.table]));
-                cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + wd.table * kSrvPerDraw + 3));
-                const Draw& d = *wd.draw;
-                cmd->DrawIndexedInstanced(d.count(), 1, d.firstIndex(), d.primitive->firstVertex, 0);
+                // A draw with its own buffers (the water sheet) samples nothing: valid stand-ins.
+                cmd->SetGraphicsRootDescriptorTable(2, srvGpu(own ? kSrvWhite : kSrvDynamicBase + wd.table * kSrvPerDraw));
+                cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(own ? kSamplerPairRepeat : drawSamplers[wd.table]));
+                cmd->SetGraphicsRootDescriptorTable(5, srvGpu(own ? kSrvWhite : kSrvDynamicBase + wd.table * kSrvPerDraw + 3));
+                cmd->DrawIndexedInstanced(wd.count, 1, wd.firstIndex, wd.baseVertex, 0);
+            }
+            if (ownBound) {
+                cmd->IASetVertexBuffers(0, 1, &state.vertexView);
+                cmd->IASetIndexBuffer(&state.indexView);
             }
         }
         transition(cmd, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -3505,6 +3539,35 @@ struct NativeDxrRenderer::Impl {
                     }
                 }
             }
+            // T19: the neighborhood water sheet (one quad per wet tile at the water level), when the
+            // scene has its six sky faces and its ripple map — the SDL renderer's uploadWater checks.
+            // Repacked into MeshPack's 17-float vertex layout (position, normal up, tile uv, alpha 1,
+            // white colour) so the scene vertex shader draws it into the water shaders' sheet mode.
+            if (!t.poolStyleSea && t.sky.size() == 6 && t.ripples.width) {
+                const IndexedMesh sheet = waterSheet(t);
+                if (!sheet.indices.empty() && !sheet.vertices.empty()) {
+                    state->hasWaterSheet = true;
+                    state->waterTint[0] = t.reflectionTint[0];
+                    state->waterTint[1] = t.reflectionTint[1];
+                    state->waterTint[2] = t.reflectionTint[2];
+                    state->waterStrength = t.reflectionStrength;
+                    const std::size_t count = sheet.vertices.size() / kWaterFloats;
+                    state->waterSheetVertices.assign(count * 17, 0.0f);
+                    for (std::size_t v = 0; v < count; ++v) {
+                        const float* src = &sheet.vertices[v * kWaterFloats];
+                        float* dst = &state->waterSheetVertices[v * 17];
+                        dst[0] = src[0];  // world position x, y, z = water level
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        dst[5] = 1.0f;    // normal (0, 0, 1)
+                        dst[6] = src[3];  // tile coordinates
+                        dst[7] = src[4];
+                        dst[8] = 1.0f;    // vertex alpha
+                        dst[11] = dst[12] = dst[13] = 1.0f;  // vertex colour white
+                    }
+                    state->waterSheetIndices = sheet.indices;
+                }
+            }
         }
         return state;
     }
@@ -3812,6 +3875,30 @@ struct NativeDxrRenderer::Impl {
             diag::info(std::format("dxr: neighborhood: {} road quads ({} indices), {} lot imposter parts ({} textures)", state->roadIndexCount / 6,
                                    state->roadIndexCount, state->imposterDraws.size(), uploaded));
         }
+        // T19: the neighborhood water sheet's vertex and index buffers.
+        if (state->hasWaterSheet && !state->waterSheetVertices.empty() && !state->waterSheetIndices.empty()) {
+            const std::size_t wvBytes = state->waterSheetVertices.size() * sizeof(float);
+            const std::size_t wiBytes = state->waterSheetIndices.size() * sizeof(std::uint32_t);
+            ComPtr<ID3D12Resource> wv = uploadBuffer(state->waterSheetVertices.data(), wvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                     "water sheet vertex buffer");
+            ComPtr<ID3D12Resource> wi = uploadBuffer(state->waterSheetIndices.data(), wiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                                                     "water sheet index buffer");
+            if (!wv || !wi) {
+                return;
+            }
+            state->waterSheetVertexBuffer = wv;
+            state->waterSheetIndexBuffer = wi;
+            state->waterSheetVertexView = {wv->GetGPUVirtualAddress(), static_cast<UINT>(wvBytes), kVertexStride};
+            state->waterSheetIndexView = {wi->GetGPUVirtualAddress(), static_cast<UINT>(wiBytes), DXGI_FORMAT_R32_UINT};
+            state->waterSheetIndexCount = static_cast<unsigned>(state->waterSheetIndices.size());
+            state->waterSheetVertices.clear();
+            state->waterSheetVertices.shrink_to_fit();
+            state->waterSheetIndices.clear();
+            state->waterSheetIndices.shrink_to_fit();
+            diag::info(std::format("dxr: neighborhood: water sheet {} quads ({} indices), reflection tint ({:.2f},{:.2f},{:.2f}) strength {:.2f}",
+                                   state->waterSheetIndexCount / 6, state->waterSheetIndexCount, state->waterTint[0], state->waterTint[1],
+                                   state->waterTint[2], state->waterStrength));
+        }
         // The scene's own skybox (none when the scene has none), as the SDL renderer's upload sets it.
         // The daylight refresh can replace it later through setSkybox.
         setSkyCube(state->skyFaces);
@@ -4066,7 +4153,11 @@ struct NativeDxrRenderer::Impl {
                 }
             }
             const std::size_t total = opaque.size() + layers.size() + blended.size();
-            const bool constantsOk = total == 0 || ensureDrawConstants(total);
+            // T19: the neighborhood water sheet, when the scene has one and the water pipelines exist.
+            const bool sheetOn = r.scene_ && r.scene_->hasWaterSheet && r.scene_->waterSheetVertexBuffer && r.scene_->waterSheetIndexBuffer &&
+                                 r.scene_->waterSheetIndexCount > 0 && waterPondPipeline && waterGbufferPipeline;
+            const std::size_t drawRows = total + (sheetOn ? 1 : 0);  // the sheet's constants come last
+            const bool constantsOk = drawRows == 0 || ensureDrawConstants(drawRows);
             const UINT spriteRuns = haveSprites ? static_cast<UINT>(r.sprites_.size()) : 0;
             const UINT imposterSlots = r.scene_ ? static_cast<UINT>(r.scene_->imposterTextures.size()) : 0u;
             const UINT dynamicNeeded = kSrvDynamicBase + static_cast<UINT>(kSrvPerDraw * total) + spriteRuns + 2;
@@ -4194,7 +4285,8 @@ struct NativeDxrRenderer::Impl {
                                                          nullptr, srvCpu(slot + 2));
                         device->CreateShaderResourceView(whiteTexture.Get(), nullptr, srvCpu(slot + 3));
                         drawSamplers.push_back(kSamplerPairRepeat);
-                        waterDraws.push_back({static_cast<UINT>(idx), &d});
+                        waterDraws.push_back({static_cast<UINT>(idx), d.count(), d.firstIndex(), static_cast<INT>(d.primitive->firstVertex), nullptr,
+                                              nullptr});
                         if (water == 1) {
                             ++waterPond;
                         } else {
@@ -4262,10 +4354,37 @@ struct NativeDxrRenderer::Impl {
                     ++index;
                 }
             };
+            UINT sheetRow = 0;
             if (constantsOk && srvOk) {
                 writeList(opaque);
                 writeList(layers);
                 writeList(blended);
+                if (sheetOn) {
+                    // The water sheet's constants row (not a FramePlan draw): the water shaders'
+                    // sheet mode, flat up, reflection tint * strength, the eye and the lot's time;
+                    // its frame constants only supply the view-projection (the model is identity).
+                    sheetRow = static_cast<UINT>(drawSamplers.size());
+                    const UINT64 offset = static_cast<UINT64>(sheetRow) * kDrawConstantStride;
+                    VertexUniforms frame{};
+                    std::memcpy(frame.viewProjection, view.viewProjection.m.data(), sizeof frame.viewProjection);
+                    frame.model[0] = frame.model[5] = frame.model[10] = frame.model[15] = 1.0f;
+                    DxrMaterial mat{};
+                    mat.waterMode[0] = 3.0f;
+                    mat.waterMode[3] = 1.0f;
+                    mat.waterLight[0] = r.scene_->waterTint[0];
+                    mat.waterLight[1] = r.scene_->waterTint[1];
+                    mat.waterLight[2] = r.scene_->waterTint[2];
+                    mat.waterLight[3] = r.scene_->waterStrength;
+                    mat.waterView[0] = camera.eye[0];
+                    mat.waterView[1] = camera.eye[1];
+                    mat.waterView[2] = camera.eye[2];
+                    mat.waterView[3] = r.time_;
+                    mat.waterModel[0][0] = mat.waterModel[1][1] = mat.waterModel[2][2] = mat.waterModel[3][3] = 1.0f;
+                    std::memcpy(drawConstantsMapped + offset, &frame, sizeof(VertexUniforms));
+                    std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
+                    waterDraws.push_back({sheetRow, r.scene_->waterSheetIndexCount, 0, 0, &r.scene_->waterSheetVertexView,
+                                          &r.scene_->waterSheetIndexView});
+                }
                 if (raysOk) {
                     recordPreSceneRays(r, cmd, view.viewProjection, camera.eye, w, h, sunView ? &*sunView : nullptr, sunOn, giOn, casters.size(),
                                        opaque, drawSamplers, waterDraws, depth, dsv, rtv);
@@ -4308,6 +4427,26 @@ struct NativeDxrRenderer::Impl {
                     drawImposterParts(r, cmd, view.viewProjection, true, imposterSrvBase);
                 }
                 drawList(layers, 1);
+                if (sheetOn) {
+                    // T19: the neighborhood water sheet's base over what the terrain and layers drew:
+                    // premultiplied (0, strength) with depth write so the reflection pass reconstructs
+                    // the water surface from it (the water shaders' sheet mode, pond base pipeline).
+                    cmd->SetGraphicsRootSignature(sceneRootSignature.Get());
+                    cmd->SetPipelineState(waterPondPipeline.Get());
+                    const UINT64 base = drawConstants->GetGPUVirtualAddress() + static_cast<UINT64>(sheetRow) * kDrawConstantStride;
+                    cmd->SetGraphicsRootConstantBufferView(0, base);
+                    cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
+                    cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvWhite));
+                    cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(kSamplerPairRepeat));
+                    cmd->SetGraphicsRootDescriptorTable(4, srvGpu(sunOn ? kSrvSunMask : kSrvWhite));
+                    cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvWhite));
+                    cmd->SetGraphicsRootDescriptorTable(6, srvGpu(kSrvWhite));
+                    cmd->IASetVertexBuffers(0, 1, &r.scene_->waterSheetVertexView);
+                    cmd->IASetIndexBuffer(&r.scene_->waterSheetIndexView);
+                    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    cmd->DrawIndexedInstanced(r.scene_->waterSheetIndexCount, 1, 0, 0, 0);
+                    triangles += r.scene_->waterSheetIndexCount / 3;
+                }
                 drawList(blended, -1);
                 draws = index;
                 if (raysOk && giOn) {
