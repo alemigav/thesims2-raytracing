@@ -187,13 +187,15 @@ Verification at this point: default lot `--renderer dxr --gpu-debug`
   positions into a persistent mapped `float3` upload buffer (`skinnedRayPositions`). Normals and
   tangents are not yet written to a deformed buffer; ray-hit shading of skinned surfaces still
   reads bind-pose normals from the original vertex stream (M8-D will consume deformed shading data).
-- **B2 — dynamic BLAS landed:** each `(instance, primitive)` owns a dynamic BLAS created with
-  `PREFER_FAST_BUILD | ALLOW_UPDATE` from the deformed position slice (stride 12, original index
-  buffer at `firstIndex`) and updated with `PERFORM_UPDATE` when its pose changes. Result and update
-  scratch buffers are persistent per key; the frame-list build/update is recorded before the TLAS
-  build and followed by a UAV barrier per BLAS. Static geometry keeps the existing immutable
-  `state.blas` cache; `prepareRayScene` no longer puts skinned primitives in the static build list.
-  Dynamic build/update counters are logged in the ray summary.
+- **B2 — dynamic BLAS landed (update policy revised after the device-hang fix):** each
+  `(instance, primitive)` owns a dynamic BLAS built with `PREFER_FAST_BUILD` from the deformed
+  position+normal slice (stride 24, original index buffer at `firstIndex`). A pose change does a
+  full build into the same persistent result buffer with persistent scratch (never
+  `PERFORM_UPDATE`: in-place updates hung the GPU on the test driver — see
+  `docs/bugfix-device-hung-sims.md`). The frame-list build is recorded before the TLAS build and
+  followed by a UAV barrier per BLAS. Static geometry keeps the existing immutable `state.blas`
+  cache; `prepareRayScene` no longer puts skinned primitives in the static build list. Skinned
+  rebuild counters are logged in the ray summary.
 - **B3 — pose revisions landed (first pass):** `poseHashForInstance` hashes an instance's joint
   matrices and morph weights independently of its model transform; the TLAS signature mixes each
   skinned instance's pose hash and BLAS address, so the TLAS rebuilds when a pose changes and is
@@ -209,8 +211,9 @@ log `neots2-20270101-132256.log`): unchanged baseline `EE930246…`, 0 debug err
 static BLAS 2097, union TLAS 7398 instances. Live lot at 1280×800 with AO 1.4 full-size
 (`m8b_lot_live.png`, log `neots2-20270101-132359.log`): 116 frames presented, 6 skinned BLAS
 builds, 0 skinned BLAS updates, 0 debug errors / 0 warnings — the static-pose lot did not change
-joints during this run, so the PERFORM_UPDATE path is implemented but still needs validation in a
-live animated household. Sun/AO/reflection screenshots of an animated Sim are still to be captured;
+joints during this run; the animated-household validation followed with the device-hang fix (see
+§10 and `docs/bugfix-device-hung-sims.md`). Sun/AO/reflection screenshots of an animated Sim are
+still to be captured;
 the exact mirror/tree play-test views remain to be recorded under A3.
 
 ## 8. M8-A / M8-B closure status (2026-01-01)
@@ -237,22 +240,21 @@ the exact mirror/tree play-test views remain to be recorded under A3.
   weighted four-joint matrices as `dxr_skinned.vert`. Positions are read by the dynamic BLAS at
   stride 24; deformed normals are read by the GI hit shader from the same mapped buffer
   (`SkinnedVertices`, register `t11`). Static geometry keeps original normals.
-- **B2 closed:** one dynamic BLAS per `(instance, primitive)` built with
-  `PREFER_FAST_BUILD | ALLOW_UPDATE`, updated with `PERFORM_UPDATE` from persistent slices; result
-  and update scratch buffers persist; per-build UAV barrier precedes the TLAS build; static
-  primitives stay in the immutable cache.
+- **B2 closed (policy revised — see §10):** one dynamic BLAS per `(instance, primitive)` built
+  with `PREFER_FAST_BUILD` from persistent slices; a pose change rebuilds it in full into the same
+  persistent result/scratch buffers (no `PERFORM_UPDATE`); per-build UAV barrier precedes the TLAS
+  build; static primitives stay in the immutable cache.
 - **B3 closed:** `poseHashForInstance` tracks joint matrices and morph weights independently of
   model-transform/scene revisions; the TLAS signature mixes pose hashes and dynamic BLAS addresses,
   so static frames reuse the TLAS and pose changes rebuild it. Per-instance dirty TLAS ranges are a
   future optimisation, not required for correctness.
-- **B4 closed with runtime caveat:** posed skinned geometry is referenced by both GI and sun-caster
-  union instances, so AO, reflection and sun rays intersect the posed mesh; deformed normals shade
-  generic skinned hits. Verified: default lot `--gpu-debug` baseline `EE930246…` unchanged, 3
-  skinned BLAS builds, 0 updates (static pose in the scripted CLI run), `0 debug errors,
-  0 debug warnings`. The `PERFORM_UPDATE` path is implemented and compiled but a live animated
-  household capture that forces pose changes was not available in this automated pass; that
-  play-test remains the final runtime check. Rigid movers already reuse their BLAS via TLAS
-  transforms; non-skinned vertex animations (if any) still need the same deformation hook.
+- **B4 closed:** posed skinned geometry is referenced by both GI and sun-caster union instances, so
+  AO, reflection and sun rays intersect the posed mesh; deformed normals shade generic skinned
+  hits. Verified: default lot `--gpu-debug` baseline `EE930246…` unchanged, 3 skinned BLAS builds,
+  `0 debug errors, 0 debug warnings`; live animated household at 1920×1080 (N002 lot 10) ran 85 s
+  in normal and debug-layer modes with pose rebuilds and no device loss (§10). Rigid movers reuse
+  their BLAS via TLAS transforms; non-skinned vertex animations (if any) still need the same
+  deformation hook.
 - **Remaining for M8-D/M10 (not M8-A/B):** general material texture/normal-map lookup for ray hits,
   sampled roughness lobe, refraction/transmission and the visible mirror improvement; temporal
   motion vectors and denoising (M8-E).
@@ -275,9 +277,13 @@ the exact mirror/tree play-test views remain to be recorded under A3.
     imposter-only refresh is still open.
   - Corrected the stale `capabilities()` comment (posed skinned geometry now does enter the ray
     scene through M8-B dynamic BLASes).
-- **C2 — not started beyond the C1 texture path:** `addMeshes`/`replaceMeshes` still call
-  `rebuildScene` (full repack/upload/BLAS prebuild); no resource-generation registry or dirty mesh
-  uploads yet.
+- **C2 — interim coalescing landed; full incremental path still open:** `addMeshes`/`replaceMeshes`
+  no longer rebuild synchronously per call. They note the changed live scene and `flushPendingGeometry`
+  runs one full `rebuildScene` from the frame loop after a quiet period (150 ms lone change; 1.2 s
+  quiet / 6 s cap for bursts), with forced flush for explicit off-screen pictures. This collapsed
+  the ~14-rebuild household-load burst into far fewer uploads (see §10). It is still a whole-scene
+  repack/upload/BLAS rebuild; resource-generation registry, dirty-only mesh/image uploads and
+  incremental `replaceMeshes` remain open.
 - **C3 — not started:** uploads are still synchronous (`uploadTextures`/`uploadBuffer` wait on their
   own command lists); no asynchronous upload queue.
 - **C4 — not started:** single frame allocator/list with `waitForGpu()` after every Present; the
@@ -287,3 +293,27 @@ Verification: rebuilt cleanly; default lot `--renderer dxr --gpu-debug` (`artifa
 log `neots2-20270101-134006.log`) keeps baseline `EE930246…`, 0 debug errors / 0 debug warnings,
 3 skinned BLAS builds. The new runtime texture-update entry points were compiled but not exercised by
 the scripted static lot shot; live lighting/time-of-day changes are their validation case.
+After the device-hang fix the same default-lot `--gpu-debug` baseline `EE930246…` was
+re-verified on the final build (log `neots2-20270101-142802.log`), 0 debug errors/warnings.
+
+
+## 10. Device-hang fix and geometry coalescing (2027-01-01)
+
+Full write-up: `docs/bugfix-device-hung-sims.md`.
+
+- **Crash fixed:** the `DXGI_ERROR_DEVICE_HUNG` reported from `19a281e` was the M8-B skinned-BLAS
+  update path (`recordSkinnedBlas` issued `PERFORM_UPDATE` with a null source; the debug layer
+  flagged id=1158, and in-place updates still hung the GPU after naming the source). Pose changes
+  now do a full `PREFER_FAST_BUILD` rebuild into the primitive's persistent result buffer; no
+  `PERFORM_UPDATE` is issued. Repro: copy of the user profile, N002 lot 10, 1920×1080, unpaused
+  high speed. Before the fix: `nvlddmkm` 153 + `Display` 4101 events and device removed within
+  ~40 s. After: 85 s normal and 85 s `--gpu-debug` live runs with an animated household, no device
+  loss, zero D3D12 validation errors/warnings, GPU passes ~21–24 ms at 1920×1080. Default lot shot
+  hash unchanged (`EE930246…`).
+- **Stalls mitigated:** `addMeshes`/`replaceMeshes` now coalesce through
+  `Impl::noteGeometryChange` / `flushPendingGeometry` (lone change 150 ms quiet; burst 1.2 s quiet,
+  6 s cap; off-screen pictures flush immediately). On the repro the initial 16 geometry-growth
+  events collapse into one rebuild and an 85 s run does 3 post-load rebuilds instead of ~14.
+- **Still open:** C2 proper (incremental mesh/image/AS updates), C3 asynchronous uploads, C4 frame
+  ring; isolated late geometry changes still pay a full repack hitch. Older hang reports from
+  pre-M8-B builds were not individually re-tested.

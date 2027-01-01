@@ -75,10 +75,15 @@ The modification is made of:
 
 **In progress / first steps landed**
 
-- **Skinned Sims:** the renderer now has a GPU skinning pipeline (`dxr_skinned.vert.hlsl`) with
-  morphs, weighted four-joint skinning and eye UV support, and uploads the skin and morph streams.
-  Skinned geometry is being submitted; close-up verification of poses, hair and faces in a live
-  household is still pending.
+- **Skinned Sims:** the renderer has a GPU skinning pipeline (`dxr_skinned.vert.hlsl`) with morphs,
+  weighted four-joint skinning and eye UV support, and uploads the skin and morph streams. Posed
+  positions and normals now enter the ray scene too (M8-B dynamic BLASes rebuilt on pose changes),
+  so animated Sims cast traced sun shadows, appear in AO and reflections. Close-up verification of
+  poses, hair and faces in a live household is still pending.
+- **Crash fix for animated households (2027-01-01):** the `DXGI_ERROR_DEVICE_HUNG` crash was traced
+  to the M8-B in-place skinned-BLAS update and fixed by full rebuilds into persistent buffers. Scene
+  changes during play are now coalesced instead of rebuilding on every call; true incremental
+  uploads remain part of M8-C. Details and verification: [docs/bugfix-device-hung-sims.md](docs/bugfix-device-hung-sims.md).
 - **Receiver passes (P0.3):** terrain and roads receive AO (and the ray sun when the sun pass runs);
   the first capture shows residual dark wedges at some road bends/terrain breaks that are still
   being tuned.
@@ -97,8 +102,9 @@ favour of a unified, animation-correct, material-complete ray world:
    mirror/tree regression captures. The v0.1.1 instance-mask union TLAS is the first step; it
    restored GI membership but did not by itself fix mirror shading or animated geometry.
 2. **M8-B — Animated geometry and dynamic acceleration structures:** deformed position/normal
-   buffers for skinned/morphed geometry in the ray scene, BLAS build/update from them, pose/morph
-   revisions independent of model transforms, and static/rigid/deforming update policies.
+   buffers for skinned/morphed geometry in the ray scene, BLAS builds from them (full rebuild per
+   pose change; in-place updates proved unstable), pose/morph revisions independent of model
+   transforms, and static/rigid/deforming update policies. First complete pass landed.
 3. **M8-D — Ray-hit material evaluation:** general material textures and normal maps in the hit
    shader, metallic/roughness/emission/opacity evaluation independent of camera visibility, with
    the screen-space colour copy kept only as an optimisation. These two tracks (M8-B and M8-D) are
@@ -216,8 +222,14 @@ Details: [docs/materials-m7.md](docs/materials-m7.md).
 - **Family preview / portraits:** the city-view family cloud, family pictures and Sim thumbnails
   rely on `drawInstancesToImage`, which the DXR backend does not implement yet, so those pictures do
   not appear.
-- **Sims:** GPU skinning is implemented and being drawn, but close-up verification is pending and
-  skinned geometry is not yet in the ray scene (it casts no traced sun shadow and is not reflected).
+- **Sims:** GPU skinning is implemented and animated Sims are in the ray scene (traced sun
+  shadows, AO, reflections), but close-up pose/hair/face verification is pending. Geometry changes
+  during play are coalesced full rebuilds for now, so an isolated late outfit or mesh change can
+  still cause a short hitch until incremental uploads land.
+- **Neighbourhood hangs on earlier builds:** older crash reports (high-resolution neighbourhood
+  flight, builds before the animated-household fix) were not individually re-tested; see
+  [docs/device-hang-t19.md](docs/device-hang-t19.md) and
+  [docs/bugfix-device-hung-sims.md](docs/bugfix-device-hung-sims.md).
 - **Receivers:** terrain and roads receive AO (with residual dark wedges at some road bends/terrain
   breaks); lot imposters and the water sheet still receive neither AO nor sun. The neighbourhood
   overview has no traced sun pass yet, so its terrain/roads receive AO only.

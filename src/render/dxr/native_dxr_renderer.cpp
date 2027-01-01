@@ -593,6 +593,13 @@ struct NativeDxrRenderer::Impl {
     bool giAoSrvValid = false;                      // kSrvAo holds this frame's AO SRV
     bool aoHalf = false;                            // IRenderer::setAmbientOcclusionHalfSize
     float lightMapFade = 1.0f;                      // M8-C: last requested light-map fade (visual cross-fade not yet in shader)
+    // M8-C crash mitigation: addMeshes/replaceMeshes only note that the app's scene changed; the
+    // full re-pack and upload runs once from the frame loop after the burst of changes has gone
+    // quiet (see noteGeometryChange / flushPendingGeometry). The pointer is the app's live Scene
+    // (lot_ or a neighborhood's scene), valid until the next swap()/rebuildScene.
+    const scene::Scene* pendingGeometryScene = nullptr;
+    std::uint64_t pendingGeometryFirstNs = 0, pendingGeometryLastNs = 0, lastGeometryFlushNs = 0;
+    unsigned pendingGeometryEvents = 0;
     UINT aoWidth = 0, aoHeight = 0;                 // the AO buffer's size in pixels
     bool giHalf = false;                            // the half-size flag the targets were made for
     ComPtr<ID3D12Resource> giRefl;                  // RGBA16_FLOAT reflection colour, screen-sized
@@ -3390,16 +3397,20 @@ struct NativeDxrRenderer::Impl {
         in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         in.NumDescs = 1;
         in.pGeometryDescs = &g;
-        const bool build = !dyn.valid || !dyn.result || !dyn.scratch;
-        if (build) {
-            in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
-                       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        // Every pose change is a full build into the same persistent result buffer, never a
+        // PERFORM_UPDATE: in-place updates were observed to hang the GPU (DXGI_ERROR_DEVICE_HUNG,
+        // driver TDR) on animated Sims on the RTX 2070 / driver 32.0.16.1062, even with valid
+        // Source/Dest fields, while full rebuilds of the same geometry run cleanly. The buffers are
+        // allocated once per skinned primitive and reused, so a rebuild allocates nothing.
+        const bool firstBuild = !dyn.result || !dyn.scratch;
+        in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+        if (firstBuild) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
             device5->GetRaytracingAccelerationStructurePrebuildInfo(&in, &info);
             if (info.ResultDataMaxSizeInBytes == 0) {
                 return false;
             }
-            const UINT64 scratchBytes = std::max<std::uint64_t>({info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes, 256});
+            const UINT64 scratchBytes = std::max<std::uint64_t>(info.ScratchDataSizeInBytes, 256);
             if (!makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, dyn.result, "skinned BLAS result") ||
                 !makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, scratchBytes, D3D12_RESOURCE_STATE_COMMON,
@@ -3409,8 +3420,6 @@ struct NativeDxrRenderer::Impl {
                 return false;
             }
             dyn.address = dyn.result->GetGPUVirtualAddress();
-        } else {
-            in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
         }
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC b{};
         b.DestAccelerationStructureData = dyn.address;
@@ -3420,11 +3429,7 @@ struct NativeDxrRenderer::Impl {
         uavBarrier(cmd, dyn.result.Get());
         dyn.valid = true;
         dyn.poseHash = poseHash;
-        if (build) {
-            ++skinnedBlasBuilds;
-        } else {
-            ++skinnedBlasUpdates;
-        }
+        ++skinnedBlasBuilds;
         return true;
     }
 
@@ -6102,6 +6107,54 @@ struct NativeDxrRenderer::Impl {
                                stampFrames, ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(0, 7)));
     }
 
+    // M8-C crash mitigation: geometry changes (new Sim parts, outfits, replaced meshes) arrive in
+    // bursts of many small appends, often several per frame. A full re-pack and upload of the whole
+    // scene costs seconds while a household dresses, so doing it on every append froze the window
+    // for tens of seconds. Instead changes are coalesced: a lone change is uploaded after a short
+    // quiet period, and a burst (changes a second apart or less, or following a recent upload)
+    // waits for a longer quiet period, capped so continuous change still gets drawn eventually.
+    void noteGeometryChange(const scene::Scene& scene) {
+        const std::uint64_t now = platform::ticksNs();
+        constexpr std::uint64_t kRecentUploadNs = 2000000000ull;  // shortly after an upload: still a burst
+        constexpr std::uint64_t kBurstGapNs = 1000000000ull;      // changes this close together are a burst
+        if (pendingGeometryScene != &scene) {
+            pendingGeometryScene = &scene;
+            pendingGeometryEvents = 0;
+            pendingGeometryFirstNs = now;
+        }
+        if (pendingGeometryEvents == 0) {
+            pendingGeometryFirstNs = now;
+            pendingGeometryEvents = (lastGeometryFlushNs != 0 && now - lastGeometryFlushNs <= kRecentUploadNs) ? 2u : 1u;
+        } else if (now - pendingGeometryLastNs <= kBurstGapNs) {
+            pendingGeometryEvents = std::max(pendingGeometryEvents, 2u);
+        } else {
+            pendingGeometryEvents = 1u;
+            pendingGeometryFirstNs = now;
+        }
+        pendingGeometryLastNs = now;
+    }
+    void flushPendingGeometry(NativeDxrRenderer& r, bool force = false) {
+        if (pendingGeometryScene == nullptr || lost) {
+            return;
+        }
+        constexpr std::uint64_t kQuietNs = 150000000ull;            // lone change: ~9 frames at 60 Hz
+        constexpr std::uint64_t kBurstQuietNs = 1200000000ull;      // burst: wait for it to settle
+        constexpr std::uint64_t kLoneMaxDeferNs = 1000000000ull;
+        constexpr std::uint64_t kBurstMaxDeferNs = 6000000000ull;
+        const std::uint64_t now = platform::ticksNs();
+        const bool burst = pendingGeometryEvents >= 2u;
+        const std::uint64_t quiet = burst ? kBurstQuietNs : kQuietNs;
+        const std::uint64_t maxDefer = burst ? kBurstMaxDeferNs : kLoneMaxDeferNs;
+        if (!force && now - pendingGeometryLastNs < quiet && now - pendingGeometryFirstNs < maxDefer) {
+            return;
+        }
+        const scene::Scene* scene = pendingGeometryScene;
+        pendingGeometryScene = nullptr;
+        pendingGeometryEvents = 0;
+        r.rebuildScene(*scene);
+        lastGeometryFlushNs = platform::ticksNs();
+    }
+
     bool waitForGpu() {
         if (lost || device == nullptr || queue == nullptr || fence == nullptr) {
             return false;
@@ -6665,6 +6718,10 @@ IRenderer::Prepared NativeDxrRenderer::swap(Prepared prepared) {
     if (impl_ && scene_) {
         impl_->ensureSceneUploaded(scene_);
         impl_->prebuildCasterBlas(*this);
+        // A freshly swapped scene supersedes any deferred geometry change of the previous one.
+        impl_->pendingGeometryScene = nullptr;
+        impl_->pendingGeometryEvents = 0;
+        impl_->lastGeometryFlushNs = platform::ticksNs();
     }
     return prepared;
 }
@@ -6683,6 +6740,7 @@ bool NativeDxrRenderer::draw(const Camera& camera) {
     if (!impl_ || deviceLost_ || impl_->lost) {
         return false;
     }
+    impl_->flushPendingGeometry(*this);
     if (impl_->window->minimized()) {
         return false;
     }
@@ -6695,12 +6753,18 @@ bool NativeDxrRenderer::drawToFile(const Camera& camera, unsigned width, unsigne
     if (!impl_) {
         return false;
     }
+    // Explicit one-off pictures must show the scene as it is now, not the debounced one.
+    impl_->flushPendingGeometry(*this, true);
     const auto image = impl_->renderOffscreen(*this, width, height, camera);
     return image && platform::savePng(path, image->rgba.data(), width, height);
 }
 
 std::optional<scene::Image> NativeDxrRenderer::drawViewToImage(const Camera& camera, unsigned width, unsigned height) {
-    return impl_ ? impl_->renderOffscreen(*this, width, height, camera) : std::nullopt;
+    if (!impl_) {
+        return std::nullopt;
+    }
+    impl_->flushPendingGeometry(*this, true);
+    return impl_->renderOffscreen(*this, width, height, camera);
 }
 
 std::optional<scene::Image> NativeDxrRenderer::drawInstancesToImage(const Camera&, unsigned, unsigned, std::optional<scene::ObjectLighting>, bool) {
@@ -6722,6 +6786,7 @@ void NativeDxrRenderer::benchmark(const Camera& camera, unsigned width, unsigned
     if (!impl_ || width == 0 || height == 0 || width > kMaxOffscreen || height > kMaxOffscreen) {
         return;
     }
+    impl_->flushPendingGeometry(*this, true);
     const bool wasOn = diag::timingsOn();
     // The first frames warm caches up and aren't counted.
     for (int f = -10; f < frames; ++f) {
@@ -6740,11 +6805,14 @@ void NativeDxrRenderer::rebuildScene(const scene::Scene& scene) {
     if (!impl_) {
         return;
     }
+    impl_->pendingGeometryScene = nullptr;
+    impl_->pendingGeometryEvents = 0;
     (void)impl_->waitForGpu();
     std::shared_ptr<SceneState> fresh = Impl::packScene(scene);
     impl_->ensureSceneUploaded(fresh);
     scene_ = std::move(fresh);
     impl_->prebuildCasterBlas(*this);
+    impl_->lastGeometryFlushNs = platform::ticksNs();
 }
 
 void NativeDxrRenderer::addMaterials(const scene::Scene& scene) {
@@ -6757,11 +6825,17 @@ void NativeDxrRenderer::addMeshes(const scene::Scene& scene) {
     if (scene_ && scene.meshes.size() == scene_->meshes.size()) {
         return;
     }
-    rebuildScene(scene);
+    if (!impl_) {
+        return;
+    }
+    impl_->noteGeometryChange(scene);
 }
 
 void NativeDxrRenderer::replaceMeshes(const scene::Scene& scene, const std::vector<std::size_t>&) {
-    rebuildScene(scene);
+    if (!impl_) {
+        return;
+    }
+    impl_->noteGeometryChange(scene);
 }
 
 // M8-C: texture-only updates. Each changed image is re-uploaded into its own slot; geometry,
