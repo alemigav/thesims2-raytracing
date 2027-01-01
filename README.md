@@ -17,7 +17,7 @@ but it does not yet reach full visual parity with NeoTS2's SDL GPU renderer.
 
 | | |
 | --- | --- |
-| Repository | <https://github.com/alemigav/thesims2-raytracing> |
+| Repository | <[https://github.com/billduhr/thesims2-raytracing](https://github.com/billduhr/thesims2-raytracing)> |
 | Status | Alpha — v0.0.1 core release (Windows x64, shaders included) + source |
 | Platform | Windows 10/11 x64 |
 | Graphics | Direct3D 12 with hardware DXR ray tracing (opt-in backend `--renderer dxr`) |
