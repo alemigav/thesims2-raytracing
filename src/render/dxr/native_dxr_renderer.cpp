@@ -592,6 +592,7 @@ struct NativeDxrRenderer::Impl {
     D3D12_RESOURCE_STATES giAoState = D3D12_RESOURCE_STATE_COMMON;
     bool giAoSrvValid = false;                      // kSrvAo holds this frame's AO SRV
     bool aoHalf = false;                            // IRenderer::setAmbientOcclusionHalfSize
+    float lightMapFade = 1.0f;                      // M8-C: last requested light-map fade (visual cross-fade not yet in shader)
     UINT aoWidth = 0, aoHeight = 0;                 // the AO buffer's size in pixels
     bool giHalf = false;                            // the half-size flag the targets were made for
     ComPtr<ID3D12Resource> giRefl;                  // RGBA16_FLOAT reflection colour, screen-sized
@@ -6353,6 +6354,82 @@ struct NativeDxrRenderer::Impl {
         return image;
     }
 
+    // ---- M8-C: incremental image / light-map updates -------------------------------------------
+    // Uploads one image into the existing scene's texture slot without touching geometry, BLASes or
+    // any other texture. Returns false for an unusable image (the old texture stays).
+    bool reuploadSceneImage(NativeDxrRenderer& r, int index, const scene::Image& image) {
+        if (!r.scene_ || index < 0 || !device) {
+            return false;
+        }
+        SceneState& state = *r.scene_;
+        scene::Image decoded;
+        const scene::Image& plain = withPixels(image, decoded);
+        if (!uploadable(image) || !complete(plain)) {
+            return false;
+        }
+        if (state.images.size() <= static_cast<std::size_t>(index)) {
+            state.images.resize(static_cast<std::size_t>(index) + 1);
+        }
+        ComPtr<ID3D12Resource> tex = makeTexture2D(plain.width, plain.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+        if (!tex) {
+            return false;
+        }
+        std::vector<TextureJob> jobs{{tex.Get(), 0, plain.rgba.data(), plain.width, plain.height, plain.width * 4}};
+        if (!uploadTextures(jobs)) {
+            return false;
+        }
+        state.images[static_cast<std::size_t>(index)] = std::move(tex);
+        // Descriptors that mirror the old texture must be rebuilt; the cut-out array is rebuilt on
+        // the next shadow frame if a cut-out image changed.
+        srvCache.clear();
+        cutoutArray.Reset();
+        cutoutSliceOf.clear();
+        cutoutSlices = 0;
+        cutoutsTried = false;
+        return true;
+    }
+    // M8-C: terrain/road light map replacement (neighbourhood daylight changes).
+    bool reuploadTerrainLightMap(NativeDxrRenderer& r, const scene::Image& image) {
+        if (!r.scene_ || !r.scene_->hasTerrain || !device) {
+            return false;
+        }
+        SceneState& state = *r.scene_;
+        ComPtr<ID3D12Resource> tex;
+        const std::uint8_t whitePixel[4] = {255, 255, 255, 255};
+        TextureJob job{};
+        scene::Image decoded;
+        const scene::Image* plain = nullptr;
+        if (uploadable(image) || image.width > 0) {
+            const scene::Image& p = withPixels(image, decoded);
+            if (complete(p)) {
+                plain = &p;
+            }
+        }
+        if (plain != nullptr) {
+            tex = makeTexture2D(plain->width, plain->height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+            if (!tex) {
+                return false;
+            }
+            job = {tex.Get(), 0, plain->rgba.data(), plain->width, plain->height, plain->width * 4};
+        } else {
+            tex = makeTexture2D(1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+            if (!tex) {
+                return false;
+            }
+            job = {tex.Get(), 0, whitePixel, 1, 1, 4};
+        }
+        std::vector<TextureJob> jobs{job};
+        if (!uploadTextures(jobs)) {
+            return false;
+        }
+        state.terrainLightTex = std::move(tex);
+        device->CreateShaderResourceView(state.terrainLightTex.Get(), nullptr, srvCpu(kSrvTerrain + 3));
+        if (state.terrainLightTex) {
+            device->CreateShaderResourceView(state.terrainLightTex.Get(), nullptr, srvCpu(kSrvRoads + 1));
+        }
+        return true;
+    }
+
     void destroy() {
         if (device != nullptr && !lost) {
             (void)waitForGpu();
@@ -6507,13 +6584,13 @@ void NativeDxrRenderer::noteFrame(bool worked) {
 }
 
 Capabilities NativeDxrRenderer::capabilities() const {
-    // Honest capability report (M8-A truthfulness pass): this backend draws the opaque/layered/
+    // Honest capability report (M8-A/M8-B truthfulness): this backend draws the opaque/layered/
     // blended passes, sky, terrain, neighbourhood passes, water, UI sprites and ray-traced sun/AO/
-    // reflections; it poses skinned geometry on the GPU (dxr_skinned.vert, raster path only — the ray
-    // scene does not yet include deformed geometry, see docs/scope-revision-2026-01-01.md). Projected
-    // Sim/object shadow pictures, off-screen instance pictures (drawInstancesToImage), environment
-    // cube textures (replaced by ray-traced reflections), kept frames, block textures and refill are
-    // still unsupported and stay off. SDL GPU remains the default and reference renderer.
+    // reflections; skinned geometry is posed on the GPU for raster (dxr_skinned.vert) and its posed
+    // positions/normals now also enter the ray scene through dynamic BLASes. Projected Sim/object
+    // shadow pictures, off-screen instance pictures (drawInstancesToImage), environment-cube textures
+    // (replaced by ray-traced reflections), kept frames, block textures and refill are still
+    // unsupported and stay off. SDL GPU remains the default and reference renderer.
     Capabilities c;
     c.bumpMapping = false;
     c.floorWallNormalMapping = false;
@@ -6687,10 +6764,46 @@ void NativeDxrRenderer::replaceMeshes(const scene::Scene& scene, const std::vect
     rebuildScene(scene);
 }
 
-void NativeDxrRenderer::setImages(const scene::Scene&, const std::vector<int>&, bool, bool) {}
-void NativeDxrRenderer::setImagePixels(int, const scene::Image&) {}
-void NativeDxrRenderer::setLightMapFade(float) {}
-void NativeDxrRenderer::setLightMapFadeFrom(const std::map<int, scene::Image>&) {}
+// M8-C: texture-only updates. Each changed image is re-uploaded into its own slot; geometry,
+// acceleration structures and every other texture are untouched.
+void NativeDxrRenderer::setImages(const scene::Scene& scene, const std::vector<int>& indexes, bool fade, bool levels) {
+    (void)fade;
+    (void)levels;
+    if (!impl_ || !scene_ || impl_->lost) {
+        return;
+    }
+    for (const int index : indexes) {
+        if (index >= 0 && static_cast<std::size_t>(index) < scene.images.size()) {
+            (void)impl_->reuploadSceneImage(*this, index, scene.images[static_cast<std::size_t>(index)]);
+        }
+    }
+}
+
+void NativeDxrRenderer::setImagePixels(int index, const scene::Image& image) {
+    if (impl_ && scene_ && !impl_->lost && index >= 0) {
+        (void)impl_->reuploadSceneImage(*this, index, image);
+    }
+}
+
+void NativeDxrRenderer::setLightMapFade(float fade) {
+    if (impl_) {
+        impl_->lightMapFade = fade;
+    }
+}
+
+void NativeDxrRenderer::setLightMapFadeFrom(const std::map<int, scene::Image>& images) {
+    if (!impl_ || !scene_ || impl_->lost) {
+        return;
+    }
+    // Native light maps are single textures with no cross-fade shader path yet: hold the new map at
+    // once (the old images are not kept as a second sampled map). Track that a fade was requested.
+    impl_->lightMapFade = 1.0f;
+    for (const auto& [index, image] : images) {
+        if (index >= 0) {
+            (void)impl_->reuploadSceneImage(*this, index, image);
+        }
+    }
+}
 
 void NativeDxrRenderer::setSkybox(const std::vector<scene::Image>& faces) {
     if (impl_) {
@@ -6719,7 +6832,11 @@ void NativeDxrRenderer::setSunCasters(std::vector<std::uint8_t> casters) {
     }
 }
 
-void NativeDxrRenderer::setTerrainLightMap(const scene::Image&) {}
+void NativeDxrRenderer::setTerrainLightMap(const scene::Image& lightMap) {
+    if (impl_ && scene_ && !impl_->lost) {
+        (void)impl_->reuploadTerrainLightMap(*this, lightMap);
+    }
+}
 
 void NativeDxrRenderer::setNeighborhoodSky(const std::vector<scene::Image>& faces) {
     if (impl_) {
@@ -6727,7 +6844,12 @@ void NativeDxrRenderer::setNeighborhoodSky(const std::vector<scene::Image>& face
     }
 }
 
-void NativeDxrRenderer::setSurroundings(const scene::Scene&) {}
+void NativeDxrRenderer::setSurroundings(const scene::Scene& scene) {
+    // M8-C first pass: functional fallback until surroundings are re-uploaded incrementally.
+    if (impl_ && scene_ && !impl_->lost) {
+        rebuildScene(scene);
+    }
+}
 
 void NativeDxrRenderer::setWaitForScreen(bool on) {
     if (impl_) {

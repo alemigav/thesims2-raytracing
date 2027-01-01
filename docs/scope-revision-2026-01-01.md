@@ -256,3 +256,34 @@ the exact mirror/tree play-test views remain to be recorded under A3.
 - **Remaining for M8-D/M10 (not M8-A/B):** general material texture/normal-map lookup for ray hits,
   sampled roughness lobe, refraction/transmission and the visible mirror improvement; temporal
   motion vectors and denoising (M8-E).
+
+## 9. M8-C implementation progress (started 2026-01-01)
+
+- **C1 — first pass landed (image and terrain light-map updates are no longer stubs):**
+  - `setImages(scene, indexes, fade, levels)` re-uploads each changed image into its own texture slot
+    via `Impl::reuploadSceneImage` (RGBA8 decoded upload, replaces only `state.images[index]`,
+    invalidates cached descriptors and marks the cut-out array for rebuild) without touching geometry
+    or acceleration structures.
+  - `setImagePixels(index, image)` uses the same texture-only path (movie frames / recolour pixels).
+  - `setTerrainLightMap(image)` re-uploads the terrain/road light map via
+    `Impl::reuploadTerrainLightMap` (white fallback for a broken image) and recreates both SRVs
+    (`kSrvTerrain+3` terrain, `kSrvRoads+1` roads).
+  - `setLightMapFade(fade)` records the requested fade (`Impl::lightMapFade`); `setLightMapFadeFrom`
+    holds new maps at once instead of cross-fading — the native scene shader still has a single
+    light-map sample, so visual cross-fade is not implemented yet.
+  - `setSurroundings(scene)` is functional through the full `rebuildScene` fallback; incremental
+    imposter-only refresh is still open.
+  - Corrected the stale `capabilities()` comment (posed skinned geometry now does enter the ray
+    scene through M8-B dynamic BLASes).
+- **C2 — not started beyond the C1 texture path:** `addMeshes`/`replaceMeshes` still call
+  `rebuildScene` (full repack/upload/BLAS prebuild); no resource-generation registry or dirty mesh
+  uploads yet.
+- **C3 — not started:** uploads are still synchronous (`uploadTextures`/`uploadBuffer` wait on their
+  own command lists); no asynchronous upload queue.
+- **C4 — not started:** single frame allocator/list with `waitForGpu()` after every Present; the
+  3-frame resource ring/fences are not implemented.
+
+Verification: rebuilt cleanly; default lot `--renderer dxr --gpu-debug` (`artifacts/dxr-m6/m8c_lot_dbg.png`,
+log `neots2-20270101-134006.log`) keeps baseline `EE930246…`, 0 debug errors / 0 debug warnings,
+3 skinned BLAS builds. The new runtime texture-update entry points were compiled but not exercised by
+the scripted static lot shot; live lighting/time-of-day changes are their validation case.
