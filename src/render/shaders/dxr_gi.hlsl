@@ -138,7 +138,8 @@ void RayGen() {
         // positions; the former NaN guard still applies to pixels where no surface normal can be
         // reconstructed (background, silhouettes with too few valid neighbours).
         float3 n;
-        if (dot(gb.xyz, gb.xyz) > 1e-12) {
+        const bool depthNormal = dot(gb.xyz, gb.xyz) <= 1e-12;
+        if (!depthNormal) {
             n = normalize(gb.xyz);
         } else {
             bool vR = false, vL = false, vU = false, vD = false;
@@ -171,6 +172,16 @@ void RayGen() {
         // the surface whatever its winding or stored normal direction.
         if (dot(n, eye.xyz - pos) < 0.0) {
             n = -n;
+        }
+        if (depthNormal) {
+            // P0.3 clamp: depth-derived normals come from finite differences, so a height break or a
+            // road edge can tilt the normal almost sideways and turn the hemisphere into the ground
+            // (hard dark wedges at AO strength). Terrain and roads are ground-like surfaces: reject
+            // any reconstructed normal that is not clearly upward-facing (up to a ~53 degree slope)
+            // instead of shading it; AO stays 1 there and the history sentinel is written.
+            if (n.z < 0.6) {
+                return;
+            }
         }
         const uint sampleCount = max(1u, (uint)params.x);
         const float3 refAxis = abs(n.z) < 0.99 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);

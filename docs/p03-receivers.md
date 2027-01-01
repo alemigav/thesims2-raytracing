@@ -41,3 +41,10 @@
   (AO, and sun for G-buffer surfaces) normal; animated foliage continues to blend over the
   ~10-frame history.
 - The AO-from-depth path is first-pass: discontinuities can produce dark wedges (above).
+- **Clamp follow-up (landed):** depth-derived normals are now oriented toward the camera first and
+  rejected when they are not clearly upward-facing (`n.z < 0.6`, ~53 degree slope), leaving AO at
+  the sentinel value there. Re-captured hood shot `artifacts/dxr-t19/p03_rx_hood_clamp.png`: 2,032
+  pixels changed vs the unclamped capture (grass slopes mainly; the bottom road-bend wedge changed
+  in 120 pixels), but dark wedges at some road bends remain, so the clamp is a partial mitigation,
+  not a complete fix. Top road-bend wedges did not change at all, suggesting they come from another
+  pass/light-map artefact rather than the depth-derived AO normal.
