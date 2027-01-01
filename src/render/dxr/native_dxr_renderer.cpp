@@ -278,10 +278,19 @@ struct NativeDxrRenderer::SceneState {
     std::vector<GpuMesh> meshes;
     std::vector<float> vertices;
     std::vector<std::uint32_t> indices;
+    // Skinned geometry: MeshPack's per-vertex skin stream (joints, weights, morph index, eye coords)
+    // and the morph deltas, waiting until upload; then their GPU buffers. skinView is the second
+    // vertex stream of skinned draws, morphBuffer the ByteAddressBuffer the skinned vertex shader reads.
+    std::vector<std::uint8_t> skin;
+    std::vector<float> morphs;
     ComPtr<ID3D12Resource> vertexBuffer;
     ComPtr<ID3D12Resource> indexBuffer;
+    ComPtr<ID3D12Resource> skinBuffer;
+    ComPtr<ID3D12Resource> morphBuffer;
     D3D12_VERTEX_BUFFER_VIEW vertexView{};
+    D3D12_VERTEX_BUFFER_VIEW skinView{};
     D3D12_INDEX_BUFFER_VIEW indexView{};
+    std::uint64_t skinBytes = 0, morphBytes = 0;
     std::size_t primitives = 0;
     std::size_t triangles = 0;
     bool uploaded = false;
@@ -449,6 +458,10 @@ struct NativeDxrRenderer::Impl {
     // [two-sided][blend kind]: 0 opaque, 1 alpha blend, 2 additive (Add), 3 sum, 4 brighten,
     // 5 alpha blend writing depth (see the blend kind table in the PSO creation).
     ComPtr<ID3D12PipelineState> scenePipelines[2][6];
+    ComPtr<ID3D12PipelineState> sceneSkinnedPipelines[6];  // dxr_skinned.vert + dxr_scene.frag, by blend kind
+    ComPtr<ID3D12Resource> jointGpuBuffer;                  // mapped upload of RendererState::jointData_ (joints + morph weights)
+    float* jointGpuMapped = nullptr;
+    std::size_t jointGpuBytes = 0;
     ComPtr<ID3D12Resource> windowDepth;            // the swapchain-sized depth buffer (reversed-Z, D32)
     UINT windowDepthWidth = 0, windowDepthHeight = 0;
     ComPtr<ID3D12Resource> drawConstants;          // mapped upload buffer: one stride of constants per draw
@@ -1140,7 +1153,7 @@ struct NativeDxrRenderer::Impl {
         // door and window mask) in another, and (M6) the frame's ray-traced ambient visibility and
         // reflection colour in a third;
         // MeshPack's 17-float vertex layout as input (with its tangent at 56), reversed-Z depth.
-        D3D12_ROOT_PARAMETER sceneParams[7]{};
+        D3D12_ROOT_PARAMETER sceneParams[9]{};
         sceneParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         sceneParams[0].Descriptor = {0, 0};
         sceneParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -1187,7 +1200,16 @@ struct NativeDxrRenderer::Impl {
         sceneParams[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         sceneParams[6].DescriptorTable = {1, &giRange};
         sceneParams[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        sceneRootSignature = createRootSignature(sceneParams, 7, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "scene");
+        // P0 bug fix: the skinned scene vertex shader reads the renderer's joint/morph table (t6) and
+        // the scene's morph deltas (t7) as raw SRVs (vertex stage only; the pixel stage's t0..t5 tables
+        // are separate).
+        sceneParams[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        sceneParams[7].Descriptor = {6, 0};
+        sceneParams[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        sceneParams[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        sceneParams[8].Descriptor = {7, 0};
+        sceneParams[8].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        sceneRootSignature = createRootSignature(sceneParams, 9, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "scene");
 
         const std::filesystem::path sceneVsPath = shaderFolder / "dxr_scene.vert.dxil";
         const std::filesystem::path scenePsPath = shaderFolder / "dxr_scene.frag.dxil";
@@ -1270,6 +1292,50 @@ struct NativeDxrRenderer::Impl {
                 hr = device->CreateGraphicsPipelineState(&scenePsoDesc, IID_PPV_ARGS(&scenePipelines[twoSided][blend]));
                 if (FAILED(hr)) {
                     throw std::runtime_error("native dxr: creating a scene raster pipeline failed (" + hrText(hr) + ")");
+                }
+            }
+        }
+        // P0 bug fix: skinned (Sim) scene pipelines: dxr_skinned.vert poses each vertex on the GPU from
+        // the joint/morph table and the per-vertex skin stream, then the same dxr_scene.frag shades it.
+        // The second input stream is MeshPack's skin data (joints u8x4, weights f32x4, morph index u32,
+        // eye coordinates f32x2); skinned surfaces are rasterised two-sided.
+        {
+            const std::vector<std::uint8_t> skinnedVs = readFile(shaderFolder / "dxr_skinned.vert.dxil");
+            if (skinnedVs.empty()) {
+                throw std::runtime_error("native dxr: missing compiled shader in " + diag::utf8(shaderFolder) + " (dxr_skinned.vert.dxil)");
+            }
+            const D3D12_INPUT_ELEMENT_DESC skinLayout[] = {
+                {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 44, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TANGENT", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 56, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"JOINTS", 0, DXGI_FORMAT_R8G8B8A8_UINT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"WEIGHTS", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 4, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"MORPHVER", 0, DXGI_FORMAT_R32_UINT, 1, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"EYEUV", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            };
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC skinDesc = scenePsoDesc;
+            skinDesc.VS = {skinnedVs.data(), skinnedVs.size()};
+            skinDesc.InputLayout = {skinLayout, static_cast<UINT>(std::size(skinLayout))};
+            skinDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            skinDesc.RasterizerState.FrontCounterClockwise = FALSE;
+            for (int blend = 0; blend < 6; ++blend) {
+                const BlendKind& k = blendKinds[blend];
+                skinDesc.BlendState.RenderTarget[0].BlendEnable = k.enable ? TRUE : FALSE;
+                skinDesc.BlendState.RenderTarget[0].SrcBlend = k.src;
+                skinDesc.BlendState.RenderTarget[0].DestBlend = k.dst;
+                skinDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+                skinDesc.BlendState.RenderTarget[0].SrcBlendAlpha = k.srcAlpha;
+                skinDesc.BlendState.RenderTarget[0].DestBlendAlpha = k.dstAlpha;
+                skinDesc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                skinDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                skinDesc.DepthStencilState.DepthWriteMask = k.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+                hr = device->CreateGraphicsPipelineState(&skinDesc, IID_PPV_ARGS(&sceneSkinnedPipelines[blend]));
+                if (FAILED(hr)) {
+                    throw std::runtime_error("native dxr: creating a skinned scene pipeline failed (" + hrText(hr) + ")");
                 }
             }
         }
@@ -3324,6 +3390,14 @@ struct NativeDxrRenderer::Impl {
             if (d.material && (d.material->pondWater || d.material->poolSurface || d.material->skirtSea)) {
                 continue;
             }
+            // P0 bug fix: skinned primitives are posed only by the skinned scene pipeline; the
+            // geometry pre-pass (and the ray passes that read its depth/G-buffer) uses the static
+            // vertex shader, so they stay out of it (and out of the ray scene) for now. Their draw
+            // constants still occupy their index in the upload list.
+            if (d.primitive->skinned) {
+                ++index;
+                continue;
+            }
             if (gbuffer) {
                 // Materials with a wall mask or an alpha test need the shader that discards; the rest
                 // take the solid shader without texture reads (as the SDL AO pass splits solid/holes).
@@ -3919,6 +3993,8 @@ struct NativeDxrRenderer::Impl {
         }
         state->vertices = std::move(data.vertices);
         state->indices = std::move(data.indices);
+        state->skin = std::move(data.skin);
+        state->morphs = std::move(data.morphs);
         if (scene.skybox.size() == 6) {
             state->skyFaces = scene.skybox;
         }
@@ -4280,6 +4356,32 @@ struct NativeDxrRenderer::Impl {
             state->vertices.shrink_to_fit();
             state->indices.clear();
             state->indices.shrink_to_fit();
+            // P0 bug fix: the per-vertex skin stream and the morph deltas of skinned (Sim) geometry.
+            if (!state->skin.empty()) {
+                const UINT64 bytes = state->skin.size();
+                ComPtr<ID3D12Resource> sb = uploadBuffer(state->skin.data(), bytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                         "scene skin buffer");
+                if (!sb) {
+                    return;
+                }
+                state->skinBuffer = sb;
+                state->skinBytes = bytes;
+                state->skinView = {sb->GetGPUVirtualAddress(), static_cast<UINT>(bytes), kSkinBytes};
+                state->skin.clear();
+                state->skin.shrink_to_fit();
+            }
+            if (!state->morphs.empty()) {
+                const UINT64 bytes = state->morphs.size() * sizeof(float);
+                ComPtr<ID3D12Resource> mb = uploadBuffer(state->morphs.data(), bytes, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                         "scene morph buffer");
+                if (!mb) {
+                    return;
+                }
+                state->morphBuffer = mb;
+                state->morphBytes = bytes;
+                state->morphs.clear();
+                state->morphs.shrink_to_fit();
+            }
         }
 
         // Images: one RGBA8 texture each, uploaded in one batch of jobs.
@@ -4724,8 +4826,30 @@ struct NativeDxrRenderer::Impl {
     // Records one complete frame into `cmd`: the clear, the sky, the frame plan's opaque list, the
     // terrain, the layered list, then the UI sprites (or the diagnostic pattern when there is
     // neither a scene to draw nor a sprite to show).
+    // P0 bug fix: copies this frame's joint matrices and morph weights (RendererState::jointData_) into
+    // the mapped upload buffer the skinned vertex shader reads. Grown only when the table needs more
+    // room; a small zeroed buffer exists even without any posed instance.
+    bool updateJointBuffer(NativeDxrRenderer& r) {
+        const std::size_t bytes = std::max<std::size_t>(r.jointData_.size(), 64) * sizeof(float);
+        if (!jointGpuBuffer || jointGpuBytes < bytes) {
+            jointGpuBuffer.Reset();
+            jointGpuMapped = nullptr;
+            if (!makeMappedUpload(bytes, jointGpuBuffer, reinterpret_cast<void**>(&jointGpuMapped), "skin joints")) {
+                jointGpuBytes = 0;
+                return false;
+            }
+            jointGpuBytes = bytes;
+            std::memset(jointGpuMapped, 0, jointGpuBytes);
+        }
+        if (!r.jointData_.empty()) {
+            std::memcpy(jointGpuMapped, r.jointData_.data(), r.jointData_.size() * sizeof(float));
+        }
+        return true;
+    }
+
     void recordFrame(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE rtv, ID3D12Resource* colour,
                      D3D12_CPU_DESCRIPTOR_HANDLE dsv, ID3D12Resource* depth, UINT w, UINT h, const Camera& camera) {
+        (void)updateJointBuffer(r);
         const float clear[4] = {r.clear_[0], r.clear_[1], r.clear_[2], 1.0f};
         cmd->ClearRenderTargetView(rtv, clear, 0, nullptr);
         cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
@@ -5001,7 +5125,8 @@ struct NativeDxrRenderer::Impl {
                         }
                     }
                     const UINT64 offset = static_cast<UINT64>(idx) * kDrawConstantStride;
-                    std::memcpy(drawConstantsMapped + offset, &u.vertex.frame, sizeof(VertexUniforms));
+                    // The whole SkinnedUniforms (Frame plus jointBase/morphRow/eyes for skinned draws).
+                    std::memcpy(drawConstantsMapped + offset, &u.vertex, sizeof(SkinnedUniforms));
                     std::memcpy(drawConstantsMapped + offset + kMaterialOffset, &mat, sizeof mat);
                     // This draw's own four descriptors: base, light map, normal map and wall mask
                     // (unique slots, since the GPU executes the list after all of it is recorded).
@@ -5061,6 +5186,14 @@ struct NativeDxrRenderer::Impl {
                 cmd->SetGraphicsRootDescriptorTable(4, srvGpu(sunOn ? kSrvSunMask : kSrvWhite));
                 // Table 6: this frame's ray-traced ambient visibility (or the white stand-in when it wasn't computed).
                 cmd->SetGraphicsRootDescriptorTable(6, srvGpu(giAoSrvValid ? kSrvAo : kSrvWhite));
+                // P0 bug fix: the skinned vertex shader's joint/morph table (t6) and the scene's morph
+                // deltas (t7); a dummy joint buffer stands in when the scene has no morph deltas.
+                const bool skinBound = r.scene_->skinBuffer && r.scene_->skinView.SizeInBytes > 0 && jointGpuBuffer && jointGpuMapped;
+                if (skinBound) {
+                    cmd->SetGraphicsRootShaderResourceView(7, jointGpuBuffer->GetGPUVirtualAddress());
+                    cmd->SetGraphicsRootShaderResourceView(8, (r.scene_->morphBuffer ? r.scene_->morphBuffer : jointGpuBuffer)->GetGPUVirtualAddress());
+                }
+                bool skinnedVbBound = false;
                 for (const Draw& d : list) {
                     if (skipped(d)) {
                         continue;
@@ -5073,7 +5206,11 @@ struct NativeDxrRenderer::Impl {
                         cmd->SetPipelineState(waterPoolPipeline.Get());
                     } else {
                         const int kind = blend >= 0 ? blend : blendKind(d);
-                        cmd->SetPipelineState(scenePipelines[d.material && d.material->doubleSided ? 1 : 0][kind].Get());
+                        if (d.primitive->skinned && skinBound) {
+                            cmd->SetPipelineState(sceneSkinnedPipelines[kind].Get());
+                        } else {
+                            cmd->SetPipelineState(scenePipelines[d.material && d.material->doubleSided ? 1 : 0][kind].Get());
+                        }
                     }
                     const UINT64 base = drawConstants->GetGPUVirtualAddress() + static_cast<UINT64>(index) * kDrawConstantStride;
                     cmd->SetGraphicsRootConstantBufferView(0, base);
@@ -5083,7 +5220,24 @@ struct NativeDxrRenderer::Impl {
                     // Table 5: this draw's wall mask (white when the material has none, and wallMask.x 0).
                     cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw + 3));
                     const unsigned count = d.count();
-                    cmd->DrawIndexedInstanced(count, 1, d.firstIndex(), d.primitive->firstVertex, 0);
+                    if (d.primitive->skinned && skinBound) {
+                        // Skinned draws start both streams at the primitive's own vertices and use no
+                        // base vertex (the main stream already includes firstVertex, the skin stream firstSkin).
+                        const UINT64 vertexOffset = static_cast<UINT64>(d.primitive->firstVertex) * kVertexStride;
+                        const D3D12_VERTEX_BUFFER_VIEW streams[2] = {
+                            {r.scene_->vertexView.BufferLocation + vertexOffset, r.scene_->vertexView.SizeInBytes - static_cast<UINT>(vertexOffset), kVertexStride},
+                            {r.scene_->skinView.BufferLocation + d.primitive->firstSkin, r.scene_->skinView.SizeInBytes - d.primitive->firstSkin, kSkinBytes},
+                        };
+                        cmd->IASetVertexBuffers(0, 2, streams);
+                        skinnedVbBound = true;
+                        cmd->DrawIndexedInstanced(count, 1, d.firstIndex(), 0, 0);
+                    } else {
+                        if (skinnedVbBound) {
+                            cmd->IASetVertexBuffers(0, 1, &r.scene_->vertexView);
+                            skinnedVbBound = false;
+                        }
+                        cmd->DrawIndexedInstanced(count, 1, d.firstIndex(), d.primitive->firstVertex, 0);
+                    }
                     triangles += count / 3;
                     ++index;
                 }
@@ -5752,7 +5906,7 @@ Capabilities NativeDxrRenderer::capabilities() const {
     c.floorWallNormalMapping = false;
     c.waterReflection = false;
     c.terrainLayers = false;
-    c.gpuSkinning = false;
+    c.gpuSkinning = true;  // P0 bug fix: dxr_skinned.vert poses skinned (Sim) scene geometry on the GPU
     c.anisotropic = false;
     c.threadedPrepare = false;
     c.offscreen = false;
@@ -5790,8 +5944,8 @@ bool NativeDxrRenderer::hasFadeFrom(int) const {
     return false;
 }
 
-bool NativeDxrRenderer::skinReady(std::uint32_t) const {
-    return false;
+bool NativeDxrRenderer::skinReady(std::uint32_t buffers) const {
+    return buffers == 0 && scene_ && scene_->uploaded && scene_->skinBuffer && scene_->skinBytes > 0;
 }
 
 IRenderer::Prepared NativeDxrRenderer::prepare(const scene::Scene& scene) const {
