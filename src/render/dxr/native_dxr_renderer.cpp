@@ -342,8 +342,9 @@ struct NativeDxrRenderer::SceneState {
     bool hasTerrain = false;
     // M8-C/C2: the scene's terrain object as packScene saw it (set even when no terrain grid was
     // packed, as in a lot view whose unpainted terrain produces no grid): an incremental mesh
-    // update only applies while the app keeps the same terrain object. A changed terrain (roads,
-    // imposters, water sheet or paints) goes through a full rebuild instead.
+    // update only applies while the app keeps the same terrain object. Changes made to that same
+    // terrain object (paints, roads, water sheet, imposters) are applied by refreshSurroundings;
+    // a different terrain object goes through a full rebuild.
     const scene::PaintedTerrain* sceneTerrainSeen = nullptr;
     std::vector<float> terrainVertices;
     std::vector<std::uint32_t> terrainIndices;
@@ -621,7 +622,7 @@ struct NativeDxrRenderer::Impl {
     // M8-C/C2 diagnostics: incremental updates applied vs full rebuilds fallen back to.
     std::uint64_t incrementalUpdates = 0, incrementalMeshesAdded = 0, incrementalMeshesReplaced = 0;
     std::uint64_t incrementalImagesUploaded = 0, incrementalFallbacks = 0;
-    std::uint64_t incrementalSurroundingsRefreshes = 0, surroundingsFallbacks = 0;
+    std::uint64_t incrementalSurroundingsRefreshes = 0, surroundingsFallbacks = 0, geometryCompactions = 0;
     std::string incrementalFailReason;
     UINT aoWidth = 0, aoHeight = 0;                 // the AO buffer's size in pixels
     bool giHalf = false;                            // the half-size flag the targets were made for
@@ -4598,6 +4599,135 @@ struct NativeDxrRenderer::Impl {
         }
     }
 
+    // The painted terrain (the lot's or the neighborhood's ground): grid, paint arrays, light map and
+    // gradient, the neighborhood's roads, lot imposters and water sheet. Shared by the full pack and
+    // the incremental surroundings refresh, which repacks it when the terrain object changed in place.
+    static void packTerrainData(const scene::Scene& scene, SceneState& state) {
+            state.hasTerrain = false;
+            state.terrainPaints = state.terrainPaintCount = state.terrainAlphaSize = state.terrainCellsX = state.terrainCellsY = 0;
+            state.terrainVertexCount = 0;
+            state.terrainPaintData.clear();
+            state.terrainAlphas.clear();
+            state.terrainCells.clear();
+            state.terrainLight = {};
+            state.terrainGradient = {};
+            state.terrainUniforms = {};
+            state.terrainPoolStyleSea = false;
+            state.hasRoads = false;
+            state.roadLightMapSize = 1.0f;
+            state.roadTextureCount = 0;
+            state.roadTextureData.clear();
+            state.hasWaterSheet = false;
+            state.waterTint[0] = 0.55f; state.waterTint[1] = 0.6f; state.waterTint[2] = 0.65f;
+            state.waterStrength = 0.75f;
+        // The painted terrain (the lot's or the neighborhood's ground).
+        if (scene.terrain && scene.terrain->columns > 1 && scene.terrain->rows > 1) {
+            const scene::PaintedTerrain& t = *scene.terrain;
+            const IndexedMesh grid = terrainGrid(t);
+            if (!grid.indices.empty()) {
+                state.hasTerrain = true;
+                state.terrainPoolStyleSea = t.poolStyleSea;
+                state.terrainVertices = grid.vertices;
+                state.terrainIndices = grid.indices;
+                state.terrainVertexCount = static_cast<std::uint32_t>(grid.vertices.size() / kTerrainFloats);
+                state.terrainPaints = static_cast<std::uint32_t>(t.paints());
+                state.terrainAlphaSize = t.alphaSize;
+                state.terrainCellsX = t.cellsX;
+                state.terrainCellsY = t.cellsY;
+                state.terrainAlphas = t.alphas;
+                state.terrainCells = t.cellTextures;
+                state.terrainPaintCount = static_cast<std::uint32_t>(t.textures.size());
+                state.terrainPaintData.resize(t.textures.size());
+                for (std::size_t i = 0; i < t.textures.size(); ++i) {
+                    scene::Image decoded;
+                    const scene::Image& plain = withPixels(t.textures[i], decoded);
+                    if (complete(plain)) {
+                        state.terrainPaintData[i] = {plain.width, plain.height, plain.rgba};
+                    }
+                }
+                const auto copyImage = [](const scene::Image& image, ImageBytes& out) {
+                    if (complete(image)) {
+                        out = {image.width, image.height, image.rgba};
+                    }
+                };
+                copyImage(t.lightMap, state.terrainLight);
+                copyImage(t.underwaterGradient, state.terrainGradient);
+                TerrainUniforms& u = state.terrainUniforms;
+                u.alphaSize = static_cast<float>(t.alphaSize);
+                u.textureRepeat = t.textureRepeat;
+                u.cellTiles = static_cast<float>(t.cellTiles);
+                u.layers = static_cast<float>(t.paints());
+                u.cellsX = static_cast<float>(t.cellsX);
+                u.cellsY = static_cast<float>(t.cellsY);
+                u.lightMapScale = t.lightMap.width ? t.lightMapScale : 1.0f;
+                u.litFrom = t.litFrom;
+                u.gradientDepth = t.gradientDepth;
+                u.reflected = 0.0f;
+                u.slice = 0.0f;
+                u.passAlpha = 0.0f;
+                u.seaHaze = t.poolStyleSea ? 1.0f : t.seaHazesGround ? 2.0f : 0.0f;
+                u.seaLevel = t.waterLevel;
+                u.seaLight = std::isfinite(t.seaLight) ? t.seaLight : 1.0f;
+                u.breakTiling = 0.0f;
+                u.snowLight[0] = t.snowLight[0];
+                u.snowLight[1] = t.snowLight[1];
+                u.snowLight[2] = t.snowLight[2];
+                u.snowLight[3] = 0.0f;
+            }
+            // T19: the neighborhood's roads (a quad per road tile, blended over the terrain, multiplied
+            // by the terrain light map) and the lots' imposters (flat terrain, wall, object-slice and
+            // roof parts, each part with its texture from imposterTextures).
+            if (!t.roads.empty() && !t.roadTextures.empty()) {
+                const RoadMesh rm = roadQuads(t);
+                if (!rm.mesh.indices.empty() && !rm.mesh.vertices.empty()) {
+                    state.hasRoads = true;
+                    state.roadVertices = rm.mesh.vertices;
+                    state.roadIndices = rm.mesh.indices;
+                    state.roadLightMapSize = t.lightMapScale * t.tileSize;
+                    state.roadTextureCount = static_cast<std::uint32_t>(t.roadTextures.size());
+                    state.roadTextureData.resize(t.roadTextures.size());
+                    for (std::size_t i = 0; i < t.roadTextures.size(); ++i) {
+                        scene::Image decoded;
+                        const scene::Image& plain = withPixels(t.roadTextures[i], decoded);
+                        if (complete(plain)) {
+                            state.roadTextureData[i] = {plain.width, plain.height, plain.rgba};
+                        }
+                    }
+                }
+            }
+            packImposters(t, state);
+            // T19: the neighborhood water sheet (one quad per wet tile at the water level), when the
+            // scene has its six sky faces and its ripple map Ã¢â‚¬â€ the SDL renderer's uploadWater checks.
+            // Repacked into MeshPack's 17-float vertex layout (position, normal up, tile uv, alpha 1,
+            // white colour) so the scene vertex shader draws it into the water shaders' sheet mode.
+            if (!t.poolStyleSea && t.sky.size() == 6 && t.ripples.width) {
+                const IndexedMesh sheet = waterSheet(t);
+                if (!sheet.indices.empty() && !sheet.vertices.empty()) {
+                    state.hasWaterSheet = true;
+                    state.waterTint[0] = t.reflectionTint[0];
+                    state.waterTint[1] = t.reflectionTint[1];
+                    state.waterTint[2] = t.reflectionTint[2];
+                    state.waterStrength = t.reflectionStrength;
+                    const std::size_t count = sheet.vertices.size() / kWaterFloats;
+                    state.waterSheetVertices.assign(count * 17, 0.0f);
+                    for (std::size_t v = 0; v < count; ++v) {
+                        const float* src = &sheet.vertices[v * kWaterFloats];
+                        float* dst = &state.waterSheetVertices[v * 17];
+                        dst[0] = src[0];  // world position x, y, z = water level
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        dst[5] = 1.0f;    // normal (0, 0, 1)
+                        dst[6] = src[3];  // tile coordinates
+                        dst[7] = src[4];
+                        dst[8] = 1.0f;    // vertex alpha
+                        dst[11] = dst[12] = dst[13] = 1.0f;  // vertex colour white
+                    }
+                    state.waterSheetIndices = sheet.indices;
+                }
+            }
+    }
+    }
+
     // All the scene's meshes packed into one vertex/index set, its images decoded to RGBA8 (DXT
     // decoded through withPixels), and its painted terrain gathered; the CPU bytes wait in the
     // state until the buffers and textures are made.
@@ -4765,112 +4895,7 @@ struct NativeDxrRenderer::Impl {
             }
         }
 
-        // The painted terrain (the lot's or the neighborhood's ground).
-        if (scene.terrain && scene.terrain->columns > 1 && scene.terrain->rows > 1) {
-            const scene::PaintedTerrain& t = *scene.terrain;
-            const IndexedMesh grid = terrainGrid(t);
-            if (!grid.indices.empty()) {
-                state->hasTerrain = true;
-                state->terrainPoolStyleSea = t.poolStyleSea;
-                state->terrainVertices = grid.vertices;
-                state->terrainIndices = grid.indices;
-                state->terrainVertexCount = static_cast<std::uint32_t>(grid.vertices.size() / kTerrainFloats);
-                state->terrainPaints = static_cast<std::uint32_t>(t.paints());
-                state->terrainAlphaSize = t.alphaSize;
-                state->terrainCellsX = t.cellsX;
-                state->terrainCellsY = t.cellsY;
-                state->terrainAlphas = t.alphas;
-                state->terrainCells = t.cellTextures;
-                state->terrainPaintCount = static_cast<std::uint32_t>(t.textures.size());
-                state->terrainPaintData.resize(t.textures.size());
-                for (std::size_t i = 0; i < t.textures.size(); ++i) {
-                    scene::Image decoded;
-                    const scene::Image& plain = withPixels(t.textures[i], decoded);
-                    if (complete(plain)) {
-                        state->terrainPaintData[i] = {plain.width, plain.height, plain.rgba};
-                    }
-                }
-                const auto copyImage = [](const scene::Image& image, ImageBytes& out) {
-                    if (complete(image)) {
-                        out = {image.width, image.height, image.rgba};
-                    }
-                };
-                copyImage(t.lightMap, state->terrainLight);
-                copyImage(t.underwaterGradient, state->terrainGradient);
-                TerrainUniforms& u = state->terrainUniforms;
-                u.alphaSize = static_cast<float>(t.alphaSize);
-                u.textureRepeat = t.textureRepeat;
-                u.cellTiles = static_cast<float>(t.cellTiles);
-                u.layers = static_cast<float>(t.paints());
-                u.cellsX = static_cast<float>(t.cellsX);
-                u.cellsY = static_cast<float>(t.cellsY);
-                u.lightMapScale = t.lightMap.width ? t.lightMapScale : 1.0f;
-                u.litFrom = t.litFrom;
-                u.gradientDepth = t.gradientDepth;
-                u.reflected = 0.0f;
-                u.slice = 0.0f;
-                u.passAlpha = 0.0f;
-                u.seaHaze = t.poolStyleSea ? 1.0f : t.seaHazesGround ? 2.0f : 0.0f;
-                u.seaLevel = t.waterLevel;
-                u.seaLight = std::isfinite(t.seaLight) ? t.seaLight : 1.0f;
-                u.breakTiling = 0.0f;
-                u.snowLight[0] = t.snowLight[0];
-                u.snowLight[1] = t.snowLight[1];
-                u.snowLight[2] = t.snowLight[2];
-                u.snowLight[3] = 0.0f;
-            }
-            // T19: the neighborhood's roads (a quad per road tile, blended over the terrain, multiplied
-            // by the terrain light map) and the lots' imposters (flat terrain, wall, object-slice and
-            // roof parts, each part with its texture from imposterTextures).
-            if (!t.roads.empty() && !t.roadTextures.empty()) {
-                const RoadMesh rm = roadQuads(t);
-                if (!rm.mesh.indices.empty() && !rm.mesh.vertices.empty()) {
-                    state->hasRoads = true;
-                    state->roadVertices = rm.mesh.vertices;
-                    state->roadIndices = rm.mesh.indices;
-                    state->roadLightMapSize = t.lightMapScale * t.tileSize;
-                    state->roadTextureCount = static_cast<std::uint32_t>(t.roadTextures.size());
-                    state->roadTextureData.resize(t.roadTextures.size());
-                    for (std::size_t i = 0; i < t.roadTextures.size(); ++i) {
-                        scene::Image decoded;
-                        const scene::Image& plain = withPixels(t.roadTextures[i], decoded);
-                        if (complete(plain)) {
-                            state->roadTextureData[i] = {plain.width, plain.height, plain.rgba};
-                        }
-                    }
-                }
-            }
-            packImposters(t, *state);
-            // T19: the neighborhood water sheet (one quad per wet tile at the water level), when the
-            // scene has its six sky faces and its ripple map Ã¢â‚¬â€ the SDL renderer's uploadWater checks.
-            // Repacked into MeshPack's 17-float vertex layout (position, normal up, tile uv, alpha 1,
-            // white colour) so the scene vertex shader draws it into the water shaders' sheet mode.
-            if (!t.poolStyleSea && t.sky.size() == 6 && t.ripples.width) {
-                const IndexedMesh sheet = waterSheet(t);
-                if (!sheet.indices.empty() && !sheet.vertices.empty()) {
-                    state->hasWaterSheet = true;
-                    state->waterTint[0] = t.reflectionTint[0];
-                    state->waterTint[1] = t.reflectionTint[1];
-                    state->waterTint[2] = t.reflectionTint[2];
-                    state->waterStrength = t.reflectionStrength;
-                    const std::size_t count = sheet.vertices.size() / kWaterFloats;
-                    state->waterSheetVertices.assign(count * 17, 0.0f);
-                    for (std::size_t v = 0; v < count; ++v) {
-                        const float* src = &sheet.vertices[v * kWaterFloats];
-                        float* dst = &state->waterSheetVertices[v * 17];
-                        dst[0] = src[0];  // world position x, y, z = water level
-                        dst[1] = src[1];
-                        dst[2] = src[2];
-                        dst[5] = 1.0f;    // normal (0, 0, 1)
-                        dst[6] = src[3];  // tile coordinates
-                        dst[7] = src[4];
-                        dst[8] = 1.0f;    // vertex alpha
-                        dst[11] = dst[12] = dst[13] = 1.0f;  // vertex colour white
-                    }
-                    state->waterSheetIndices = sheet.indices;
-                }
-            }
-        }
+        packTerrainData(scene, *state);
         state->sceneTerrainSeen = scene.terrain ? &*scene.terrain : nullptr;
         return state;
     }
@@ -4923,6 +4948,215 @@ struct NativeDxrRenderer::Impl {
         state.imposterTextureData.shrink_to_fit();
         diag::info(std::format("dxr: neighborhood: {} road quads ({} indices), {} lot imposter parts ({} textures)", state.roadIndexCount / 6,
                                state.roadIndexCount, state.imposterDraws.size(), uploaded));
+        return true;
+    }
+
+    // Makes the GPU buffers and textures for the packed terrain, roads, lot imposters and water sheet,
+    // and writes their static descriptors. Shared by the full scene upload and the surroundings refresh.
+    bool uploadTerrainData(SceneState& state) {
+    // Terrain: its grid, paint arrays, light map and gradient.
+    if (state.hasTerrain) {
+        const std::size_t tvBytes = state.terrainVertices.size() * sizeof(float);
+        const std::size_t tiBytes = state.terrainIndices.size() * sizeof(std::uint32_t);
+        ComPtr<ID3D12Resource> tv = uploadBuffer(state.terrainVertices.data(), tvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                 "terrain vertex buffer");
+        ComPtr<ID3D12Resource> ti = uploadBuffer(state.terrainIndices.data(), tiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                                                 "terrain index buffer");
+        if (!tv || !ti) {
+            return false;
+        }
+        state.terrainVertexBuffer = tv;
+        state.terrainIndexBuffer = ti;
+        state.terrainVertexView = {tv->GetGPUVirtualAddress(), static_cast<UINT>(tvBytes), kTerrainFloats * sizeof(float)};
+        state.terrainIndexView = {ti->GetGPUVirtualAddress(), static_cast<UINT>(tiBytes), DXGI_FORMAT_R32_UINT};
+        state.terrainIndexCount = static_cast<unsigned>(state.terrainIndices.size());
+        state.terrainVertices.clear();
+        state.terrainVertices.shrink_to_fit();
+        state.terrainIndices.clear();
+        state.terrainIndices.shrink_to_fit();
+
+        const UINT layers = state.terrainPaints;
+        const UINT alphaSize = state.terrainAlphaSize;
+        const UINT cellsX = state.terrainCellsX, cellsY = state.terrainCellsY;
+        const UINT paintCount = static_cast<UINT>(state.terrainPaintData.size());
+        std::vector<TextureJob> jobs;
+        UINT paintW = 0, paintH = 0;
+        for (const ImageBytes& p : state.terrainPaintData) {
+            if (p.width > 0 && p.height > 0) {
+                paintW = p.width;
+                paintH = p.height;
+                break;
+            }
+        }
+        if (paintCount > 0 && paintW > 0) {
+            state.terrainPaintsTex = makeTexture2D(paintW, paintH, DXGI_FORMAT_R8G8B8A8_UNORM, paintCount);
+            if (state.terrainPaintsTex) {
+                for (UINT layer = 0; layer < paintCount; ++layer) {
+                    const ImageBytes& p = state.terrainPaintData[layer];
+                    if (p.width == paintW && p.height == paintH) {
+                        jobs.push_back({state.terrainPaintsTex.Get(), layer, p.rgba.data(), paintW, paintH, paintW * 4});
+                    }
+                }
+            }
+        }
+        if (layers > 0 && alphaSize > 0) {
+            state.terrainAlphasTex = makeTexture2D(alphaSize, alphaSize, DXGI_FORMAT_R8_UNORM, layers);
+            if (state.terrainAlphasTex) {
+                const std::size_t per = static_cast<std::size_t>(alphaSize) * alphaSize;
+                for (UINT layer = 0; layer < layers && (layer + 1) * per <= state.terrainAlphas.size(); ++layer) {
+                    jobs.push_back({state.terrainAlphasTex.Get(), layer, state.terrainAlphas.data() + layer * per, alphaSize, alphaSize, alphaSize});
+                }
+            }
+        }
+        if (layers > 0 && cellsX > 0 && cellsY > 0) {
+            state.terrainCellsTex = makeTexture2D(cellsX, cellsY, DXGI_FORMAT_R8_UNORM, layers);
+            if (state.terrainCellsTex) {
+                const std::size_t per = static_cast<std::size_t>(cellsX) * cellsY;
+                for (UINT layer = 0; layer < layers && (layer + 1) * per <= state.terrainCells.size(); ++layer) {
+                    jobs.push_back({state.terrainCellsTex.Get(), layer, state.terrainCells.data() + layer * per, cellsX, cellsY, cellsX});
+                }
+            }
+        }
+        const std::uint8_t whitePixel[4] = {255, 255, 255, 255};
+        const auto makePlain = [&](const ImageBytes& bytes, ComPtr<ID3D12Resource>& out) {
+            if (bytes.width > 0 && bytes.height > 0 && !bytes.rgba.empty()) {
+                out = makeTexture2D(bytes.width, bytes.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+                if (out) {
+                    jobs.push_back({out.Get(), 0, bytes.rgba.data(), bytes.width, bytes.height, bytes.width * 4});
+                    return false;
+                }
+            }
+            // No image: a 1x1 white texture (the light map and gradient then change nothing).
+            out = makeTexture2D(1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+            if (out) {
+                jobs.push_back({out.Get(), 0, whitePixel, 1, 1, 4});
+            }
+        };
+        makePlain(state.terrainLight, state.terrainLightTex);
+        makePlain(state.terrainGradient, state.terrainGradientTex);
+        if (!uploadTextures(jobs)) {
+            return false;
+        }
+        const auto arraySrv = [&](ID3D12Resource* res, DXGI_FORMAT format, UINT count, UINT slot) {
+            if (!res) {
+                return false;
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+            s.Format = format;
+            s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            s.Texture2DArray.MostDetailedMip = 0;
+            s.Texture2DArray.MipLevels = 1;
+            s.Texture2DArray.FirstArraySlice = 0;
+            s.Texture2DArray.ArraySize = count;
+            device->CreateShaderResourceView(res, &s, srvCpu(slot));
+        };
+        arraySrv(state.terrainPaintsTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, paintCount, kSrvTerrain + 0);
+        arraySrv(state.terrainAlphasTex.Get(), DXGI_FORMAT_R8_UNORM, layers, kSrvTerrain + 1);
+        arraySrv(state.terrainCellsTex.Get(), DXGI_FORMAT_R8_UNORM, layers, kSrvTerrain + 2);
+        if (state.terrainLightTex) {
+            device->CreateShaderResourceView(state.terrainLightTex.Get(), nullptr, srvCpu(kSrvTerrain + 3));
+        }
+        if (state.terrainGradientTex) {
+            device->CreateShaderResourceView(state.terrainGradientTex.Get(), nullptr, srvCpu(kSrvTerrain + 4));
+        }
+        state.terrainPaintData.clear();
+        state.terrainPaintData.shrink_to_fit();
+        state.terrainAlphas.clear();
+        state.terrainAlphas.shrink_to_fit();
+        state.terrainCells.clear();
+        state.terrainCells.shrink_to_fit();
+        state.terrainLight = {};
+        state.terrainGradient = {};
+    }
+    // T19: the roads: their quads and the road texture array.
+    if (state.hasRoads && !state.roadVertices.empty() && !state.roadIndices.empty()) {
+        const std::size_t rvBytes = state.roadVertices.size() * sizeof(float);
+        const std::size_t riBytes = state.roadIndices.size() * sizeof(std::uint32_t);
+        ComPtr<ID3D12Resource> rv = uploadBuffer(state.roadVertices.data(), rvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                 "road vertex buffer");
+        ComPtr<ID3D12Resource> ri = uploadBuffer(state.roadIndices.data(), riBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "road index buffer");
+        if (!rv || !ri) {
+            return false;
+        }
+        state.roadVertexBuffer = rv;
+        state.roadIndexBuffer = ri;
+        state.roadVertexView = {rv->GetGPUVirtualAddress(), static_cast<UINT>(rvBytes), kRoadFloats * sizeof(float)};
+        state.roadIndexView = {ri->GetGPUVirtualAddress(), static_cast<UINT>(riBytes), DXGI_FORMAT_R32_UINT};
+        state.roadIndexCount = static_cast<unsigned>(state.roadIndices.size());
+        state.roadVertexCount = static_cast<std::uint32_t>(state.roadVertices.size() / kRoadFloats);
+        state.roadVertices.clear();
+        state.roadVertices.shrink_to_fit();
+        state.roadIndices.clear();
+        state.roadIndices.shrink_to_fit();
+        std::vector<TextureJob> jobs;
+        UINT tw = 0, th = 0;
+        for (const ImageBytes& p : state.roadTextureData) {
+            if (p.width > 0 && p.height > 0) {
+                tw = p.width;
+                th = p.height;
+                break;
+            }
+        }
+        if (tw > 0 && state.roadTextureCount > 0) {
+            state.roadTexturesTex = makeTexture2D(tw, th, DXGI_FORMAT_R8G8B8A8_UNORM, state.roadTextureCount);
+            if (state.roadTexturesTex) {
+                for (UINT layer = 0; layer < state.roadTextureCount; ++layer) {
+                    const ImageBytes& p = state.roadTextureData[layer];
+                    if (p.width == tw && p.height == th) {
+                        jobs.push_back({state.roadTexturesTex.Get(), layer, p.rgba.data(), tw, th, tw * 4});
+                    }
+                }
+            }
+        }
+        if (!jobs.empty() && !uploadTextures(jobs)) {
+            return false;
+        }
+        state.roadTextureData.clear();
+        state.roadTextureData.shrink_to_fit();
+        // The road pass's two descriptors: the road texture array (t0) and the terrain light map
+        // (t1) the roads are multiplied by. (fillStaticSrvs writes them again if the heap grows.)
+        if (state.roadTexturesTex) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+            s.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            s.Texture2DArray.MipLevels = 1;
+            s.Texture2DArray.ArraySize = state.roadTextureCount;
+            device->CreateShaderResourceView(state.roadTexturesTex.Get(), &s, srvCpu(kSrvRoads));
+        }
+        if (state.terrainLightTex) {
+            device->CreateShaderResourceView(state.terrainLightTex.Get(), nullptr, srvCpu(kSrvRoads + 1));
+        }
+    }
+    // T19: the lot imposters: their vertices and indices, and one texture per picture the parts use.
+    if (!uploadImposters(state)) {
+        return false;
+    }
+    // T19: the neighborhood water sheet's vertex and index buffers.
+    if (state.hasWaterSheet && !state.waterSheetVertices.empty() && !state.waterSheetIndices.empty()) {
+        const std::size_t wvBytes = state.waterSheetVertices.size() * sizeof(float);
+        const std::size_t wiBytes = state.waterSheetIndices.size() * sizeof(std::uint32_t);
+        ComPtr<ID3D12Resource> wv = uploadBuffer(state.waterSheetVertices.data(), wvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                 "water sheet vertex buffer");
+        ComPtr<ID3D12Resource> wi = uploadBuffer(state.waterSheetIndices.data(), wiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                                                 "water sheet index buffer");
+        if (!wv || !wi) {
+            return false;
+        }
+        state.waterSheetVertexBuffer = wv;
+        state.waterSheetIndexBuffer = wi;
+        state.waterSheetVertexView = {wv->GetGPUVirtualAddress(), static_cast<UINT>(wvBytes), kVertexStride};
+        state.waterSheetIndexView = {wi->GetGPUVirtualAddress(), static_cast<UINT>(wiBytes), DXGI_FORMAT_R32_UINT};
+        state.waterSheetIndexCount = static_cast<unsigned>(state.waterSheetIndices.size());
+        state.waterSheetVertices.clear();
+        state.waterSheetVertices.shrink_to_fit();
+        state.waterSheetIndices.clear();
+        state.waterSheetIndices.shrink_to_fit();
+        diag::info(std::format("dxr: neighborhood: water sheet {} quads ({} indices), reflection tint ({:.2f},{:.2f},{:.2f}) strength {:.2f}",
+                               state.waterSheetIndexCount / 6, state.waterSheetIndexCount, state.waterTint[0], state.waterTint[1],
+                               state.waterTint[2], state.waterStrength));
+    }
         return true;
     }
 
@@ -5075,208 +5309,8 @@ struct NativeDxrRenderer::Impl {
             state->imageData.shrink_to_fit();
         }
 
-        // Terrain: its grid, paint arrays, light map and gradient.
-        if (state->hasTerrain) {
-            const std::size_t tvBytes = state->terrainVertices.size() * sizeof(float);
-            const std::size_t tiBytes = state->terrainIndices.size() * sizeof(std::uint32_t);
-            ComPtr<ID3D12Resource> tv = uploadBuffer(state->terrainVertices.data(), tvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                     "terrain vertex buffer");
-            ComPtr<ID3D12Resource> ti = uploadBuffer(state->terrainIndices.data(), tiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
-                                                     "terrain index buffer");
-            if (!tv || !ti) {
-                return;
-            }
-            state->terrainVertexBuffer = tv;
-            state->terrainIndexBuffer = ti;
-            state->terrainVertexView = {tv->GetGPUVirtualAddress(), static_cast<UINT>(tvBytes), kTerrainFloats * sizeof(float)};
-            state->terrainIndexView = {ti->GetGPUVirtualAddress(), static_cast<UINT>(tiBytes), DXGI_FORMAT_R32_UINT};
-            state->terrainIndexCount = static_cast<unsigned>(state->terrainIndices.size());
-            state->terrainVertices.clear();
-            state->terrainVertices.shrink_to_fit();
-            state->terrainIndices.clear();
-            state->terrainIndices.shrink_to_fit();
-
-            const UINT layers = state->terrainPaints;
-            const UINT alphaSize = state->terrainAlphaSize;
-            const UINT cellsX = state->terrainCellsX, cellsY = state->terrainCellsY;
-            const UINT paintCount = static_cast<UINT>(state->terrainPaintData.size());
-            std::vector<TextureJob> jobs;
-            UINT paintW = 0, paintH = 0;
-            for (const ImageBytes& p : state->terrainPaintData) {
-                if (p.width > 0 && p.height > 0) {
-                    paintW = p.width;
-                    paintH = p.height;
-                    break;
-                }
-            }
-            if (paintCount > 0 && paintW > 0) {
-                state->terrainPaintsTex = makeTexture2D(paintW, paintH, DXGI_FORMAT_R8G8B8A8_UNORM, paintCount);
-                if (state->terrainPaintsTex) {
-                    for (UINT layer = 0; layer < paintCount; ++layer) {
-                        const ImageBytes& p = state->terrainPaintData[layer];
-                        if (p.width == paintW && p.height == paintH) {
-                            jobs.push_back({state->terrainPaintsTex.Get(), layer, p.rgba.data(), paintW, paintH, paintW * 4});
-                        }
-                    }
-                }
-            }
-            if (layers > 0 && alphaSize > 0) {
-                state->terrainAlphasTex = makeTexture2D(alphaSize, alphaSize, DXGI_FORMAT_R8_UNORM, layers);
-                if (state->terrainAlphasTex) {
-                    const std::size_t per = static_cast<std::size_t>(alphaSize) * alphaSize;
-                    for (UINT layer = 0; layer < layers && (layer + 1) * per <= state->terrainAlphas.size(); ++layer) {
-                        jobs.push_back({state->terrainAlphasTex.Get(), layer, state->terrainAlphas.data() + layer * per, alphaSize, alphaSize, alphaSize});
-                    }
-                }
-            }
-            if (layers > 0 && cellsX > 0 && cellsY > 0) {
-                state->terrainCellsTex = makeTexture2D(cellsX, cellsY, DXGI_FORMAT_R8_UNORM, layers);
-                if (state->terrainCellsTex) {
-                    const std::size_t per = static_cast<std::size_t>(cellsX) * cellsY;
-                    for (UINT layer = 0; layer < layers && (layer + 1) * per <= state->terrainCells.size(); ++layer) {
-                        jobs.push_back({state->terrainCellsTex.Get(), layer, state->terrainCells.data() + layer * per, cellsX, cellsY, cellsX});
-                    }
-                }
-            }
-            const std::uint8_t whitePixel[4] = {255, 255, 255, 255};
-            const auto makePlain = [&](const ImageBytes& bytes, ComPtr<ID3D12Resource>& out) {
-                if (bytes.width > 0 && bytes.height > 0 && !bytes.rgba.empty()) {
-                    out = makeTexture2D(bytes.width, bytes.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
-                    if (out) {
-                        jobs.push_back({out.Get(), 0, bytes.rgba.data(), bytes.width, bytes.height, bytes.width * 4});
-                        return;
-                    }
-                }
-                // No image: a 1x1 white texture (the light map and gradient then change nothing).
-                out = makeTexture2D(1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
-                if (out) {
-                    jobs.push_back({out.Get(), 0, whitePixel, 1, 1, 4});
-                }
-            };
-            makePlain(state->terrainLight, state->terrainLightTex);
-            makePlain(state->terrainGradient, state->terrainGradientTex);
-            if (!uploadTextures(jobs)) {
-                return;
-            }
-            const auto arraySrv = [&](ID3D12Resource* res, DXGI_FORMAT format, UINT count, UINT slot) {
-                if (!res) {
-                    return;
-                }
-                D3D12_SHADER_RESOURCE_VIEW_DESC s{};
-                s.Format = format;
-                s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-                s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                s.Texture2DArray.MostDetailedMip = 0;
-                s.Texture2DArray.MipLevels = 1;
-                s.Texture2DArray.FirstArraySlice = 0;
-                s.Texture2DArray.ArraySize = count;
-                device->CreateShaderResourceView(res, &s, srvCpu(slot));
-            };
-            arraySrv(state->terrainPaintsTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, paintCount, kSrvTerrain + 0);
-            arraySrv(state->terrainAlphasTex.Get(), DXGI_FORMAT_R8_UNORM, layers, kSrvTerrain + 1);
-            arraySrv(state->terrainCellsTex.Get(), DXGI_FORMAT_R8_UNORM, layers, kSrvTerrain + 2);
-            if (state->terrainLightTex) {
-                device->CreateShaderResourceView(state->terrainLightTex.Get(), nullptr, srvCpu(kSrvTerrain + 3));
-            }
-            if (state->terrainGradientTex) {
-                device->CreateShaderResourceView(state->terrainGradientTex.Get(), nullptr, srvCpu(kSrvTerrain + 4));
-            }
-            state->terrainPaintData.clear();
-            state->terrainPaintData.shrink_to_fit();
-            state->terrainAlphas.clear();
-            state->terrainAlphas.shrink_to_fit();
-            state->terrainCells.clear();
-            state->terrainCells.shrink_to_fit();
-            state->terrainLight = {};
-            state->terrainGradient = {};
-        }
-        // T19: the roads: their quads and the road texture array.
-        if (state->hasRoads && !state->roadVertices.empty() && !state->roadIndices.empty()) {
-            const std::size_t rvBytes = state->roadVertices.size() * sizeof(float);
-            const std::size_t riBytes = state->roadIndices.size() * sizeof(std::uint32_t);
-            ComPtr<ID3D12Resource> rv = uploadBuffer(state->roadVertices.data(), rvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                     "road vertex buffer");
-            ComPtr<ID3D12Resource> ri = uploadBuffer(state->roadIndices.data(), riBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "road index buffer");
-            if (!rv || !ri) {
-                return;
-            }
-            state->roadVertexBuffer = rv;
-            state->roadIndexBuffer = ri;
-            state->roadVertexView = {rv->GetGPUVirtualAddress(), static_cast<UINT>(rvBytes), kRoadFloats * sizeof(float)};
-            state->roadIndexView = {ri->GetGPUVirtualAddress(), static_cast<UINT>(riBytes), DXGI_FORMAT_R32_UINT};
-            state->roadIndexCount = static_cast<unsigned>(state->roadIndices.size());
-            state->roadVertexCount = static_cast<std::uint32_t>(state->roadVertices.size() / kRoadFloats);
-            state->roadVertices.clear();
-            state->roadVertices.shrink_to_fit();
-            state->roadIndices.clear();
-            state->roadIndices.shrink_to_fit();
-            std::vector<TextureJob> jobs;
-            UINT tw = 0, th = 0;
-            for (const ImageBytes& p : state->roadTextureData) {
-                if (p.width > 0 && p.height > 0) {
-                    tw = p.width;
-                    th = p.height;
-                    break;
-                }
-            }
-            if (tw > 0 && state->roadTextureCount > 0) {
-                state->roadTexturesTex = makeTexture2D(tw, th, DXGI_FORMAT_R8G8B8A8_UNORM, state->roadTextureCount);
-                if (state->roadTexturesTex) {
-                    for (UINT layer = 0; layer < state->roadTextureCount; ++layer) {
-                        const ImageBytes& p = state->roadTextureData[layer];
-                        if (p.width == tw && p.height == th) {
-                            jobs.push_back({state->roadTexturesTex.Get(), layer, p.rgba.data(), tw, th, tw * 4});
-                        }
-                    }
-                }
-            }
-            if (!jobs.empty() && !uploadTextures(jobs)) {
-                return;
-            }
-            state->roadTextureData.clear();
-            state->roadTextureData.shrink_to_fit();
-            // The road pass's two descriptors: the road texture array (t0) and the terrain light map
-            // (t1) the roads are multiplied by. (fillStaticSrvs writes them again if the heap grows.)
-            if (state->roadTexturesTex) {
-                D3D12_SHADER_RESOURCE_VIEW_DESC s{};
-                s.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-                s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                s.Texture2DArray.MipLevels = 1;
-                s.Texture2DArray.ArraySize = state->roadTextureCount;
-                device->CreateShaderResourceView(state->roadTexturesTex.Get(), &s, srvCpu(kSrvRoads));
-            }
-            if (state->terrainLightTex) {
-                device->CreateShaderResourceView(state->terrainLightTex.Get(), nullptr, srvCpu(kSrvRoads + 1));
-            }
-        }
-        // T19: the lot imposters: their vertices and indices, and one texture per picture the parts use.
-        if (!uploadImposters(*state)) {
+        if (!uploadTerrainData(*state)) {
             return;
-        }
-        // T19: the neighborhood water sheet's vertex and index buffers.
-        if (state->hasWaterSheet && !state->waterSheetVertices.empty() && !state->waterSheetIndices.empty()) {
-            const std::size_t wvBytes = state->waterSheetVertices.size() * sizeof(float);
-            const std::size_t wiBytes = state->waterSheetIndices.size() * sizeof(std::uint32_t);
-            ComPtr<ID3D12Resource> wv = uploadBuffer(state->waterSheetVertices.data(), wvBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                     "water sheet vertex buffer");
-            ComPtr<ID3D12Resource> wi = uploadBuffer(state->waterSheetIndices.data(), wiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
-                                                     "water sheet index buffer");
-            if (!wv || !wi) {
-                return;
-            }
-            state->waterSheetVertexBuffer = wv;
-            state->waterSheetIndexBuffer = wi;
-            state->waterSheetVertexView = {wv->GetGPUVirtualAddress(), static_cast<UINT>(wvBytes), kVertexStride};
-            state->waterSheetIndexView = {wi->GetGPUVirtualAddress(), static_cast<UINT>(wiBytes), DXGI_FORMAT_R32_UINT};
-            state->waterSheetIndexCount = static_cast<unsigned>(state->waterSheetIndices.size());
-            state->waterSheetVertices.clear();
-            state->waterSheetVertices.shrink_to_fit();
-            state->waterSheetIndices.clear();
-            state->waterSheetIndices.shrink_to_fit();
-            diag::info(std::format("dxr: neighborhood: water sheet {} quads ({} indices), reflection tint ({:.2f},{:.2f},{:.2f}) strength {:.2f}",
-                                   state->waterSheetIndexCount / 6, state->waterSheetIndexCount, state->waterTint[0], state->waterTint[1],
-                                   state->waterTint[2], state->waterStrength));
         }
         // The scene's own skybox (none when the scene has none), as the SDL renderer's upload sets it.
         // The daylight refresh can replace it later through setSkybox.
@@ -5355,9 +5389,9 @@ struct NativeDxrRenderer::Impl {
         if (newCount < oldCount) {
             return fail("mesh count shrank");
         }
-        // Terrain, roads, lot imposters and the water sheet stay as packed. They only change
-        // through setSurroundings (which rebuilds) or a new scene; a changed source pointer or
-        // appearance of a terrain grid falls back.
+        // Terrain, roads, lot imposters and the water sheet stay as packed here. Changes to the
+        // same terrain object are applied separately by refreshSurroundings; a different terrain
+        // object falls back to a full rebuild.
         const scene::PaintedTerrain* terrainNow = scene.terrain ? &*scene.terrain : nullptr;
         if (terrainNow != state.sceneTerrainSeen) {
             return fail("terrain object changed");
@@ -5727,12 +5761,157 @@ struct NativeDxrRenderer::Impl {
         return true;
     }
 
-    // M8-C C1 remainder: incremental surroundings refresh. The app's setSurroundings currently
-    // changes a lot's terrain surroundings: its lot imposters (neighbouring houses' backdrop cards)
-    // and whether the sea hazes the ground. Those alone are refreshed here — the imposter mesh,
-    // its textures and its ray BLAS — leaving terrain paints, roads, the water sheet, the scene's
-    // geometry buffers, images and every static mesh BLAS untouched. Anything else falls back to a
-    // full rebuild in setSurroundings.
+    // M8-C: geometry-only compaction. Replaced meshes leave dead ranges in the shared vertex/index
+    // buffers because existing primitives keep their addresses; once the reserved room is used up
+    // the dead ranges are dropped by repacking every live mesh into new, freshly reserved buffers.
+    // Images, cut-outs, terrain, surroundings and the skinned CPU copies are re-registered from the
+    // packed data; static BLASes are rebuilt against the new addresses. Falls back (returns false)
+    // when something else than geometry changed, leaving the state untouched for a full rebuild.
+    bool compactGeometry(NativeDxrRenderer& r, const scene::Scene& scene) {
+        if (!r.scene_ || lost || !device || !queue) {
+            return false;
+        }
+        SceneState& state = *r.scene_;
+        auto fail = [this](const char* why) {
+            incrementalFailReason = why;
+            return false;
+        };
+        if (!state.uploaded || !state.vertexBuffer || !state.indexBuffer) {
+            return fail("compaction: state not ready");
+        }
+        const scene::PaintedTerrain* terrainNow = scene.terrain ? &*scene.terrain : nullptr;
+        if (terrainNow != state.sceneTerrainSeen) {
+            return fail("compaction: terrain object changed");
+        }
+        if (scene.images.size() != state.images.size()) {
+            return fail("compaction: image count changed");
+        }
+        if (scene.envCubes.size() != state.envCubeValid.size()) {
+            return fail("compaction: env-cube count changed");
+        }
+        MeshData data;
+        std::vector<GpuMesh> meshes;
+        meshes.reserve(scene.meshes.size());
+        for (const auto& mesh : scene.meshes) {
+            meshes.push_back(packMesh(mesh, scene.materials, 0, data));
+        }
+        if (data.tooBig) {
+            return fail("compaction: packed scene exceeds 32-bit buffers");
+        }
+        const std::size_t vertexBytes = data.vertices.size() * sizeof(float);
+        const std::size_t indexBytes = data.indices.size() * sizeof(std::uint32_t);
+        const std::size_t skinBytes = data.skin.size();
+        const std::size_t morphBytes = data.morphs.size() * sizeof(float);
+        if (vertexBytes == 0 || indexBytes == 0) {
+            return fail("compaction: scene has no geometry");
+        }
+        const std::size_t vertexCapacity = geometryBufferCapacity(vertexBytes);
+        const std::size_t indexCapacity = geometryBufferCapacity(indexBytes);
+        const std::size_t skinCapacity = skinBytes > 0 ? geometryBufferCapacity(skinBytes) : 0;
+        const std::size_t morphCapacity = morphBytes > 0 ? geometryBufferCapacity(morphBytes) : 0;
+        const std::uint64_t oldUsedV = state.vertexBytesUsed, oldUsedI = state.indexBytesUsed;
+        const std::uint64_t oldUsedS = state.skinBytes, oldUsedM = state.morphBytes;
+        // uploadBuffer waits for the GPU, so the old buffers stay valid until every new upload succeeded.
+        ComPtr<ID3D12Resource> vb = uploadBuffer(data.vertices.data(), vertexBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                 "compacted scene vertex buffer", vertexCapacity);
+        if (!vb) {
+            return fail("compaction: vertex buffer upload failed");
+        }
+        ComPtr<ID3D12Resource> ib = uploadBuffer(data.indices.data(), indexBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                                                 "compacted scene index buffer", indexCapacity);
+        if (!ib) {
+            return fail("compaction: index buffer upload failed");
+        }
+        ComPtr<ID3D12Resource> sb;
+        if (skinBytes > 0) {
+            sb = uploadBuffer(data.skin.data(), skinBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, "compacted scene skin buffer",
+                              skinCapacity);
+            if (!sb) {
+                return fail("compaction: skin buffer upload failed");
+            }
+        }
+        ComPtr<ID3D12Resource> mb;
+        if (morphBytes > 0) {
+            mb = uploadBuffer(data.morphs.data(), morphBytes, D3D12_RESOURCE_STATE_GENERIC_READ, "compacted scene morph buffer", morphCapacity);
+            if (!mb) {
+                return fail("compaction: morph buffer upload failed");
+            }
+        }
+        if (!waitForGpu()) {
+            return fail("compaction: GPU wait failed");
+        }
+        // The GPU is idle on the old buffers: commit the freshly packed scene.
+        state.meshes = std::move(meshes);
+        state.vertexBuffer = vb;
+        state.indexBuffer = ib;
+        state.vertexBytesUsed = vertexBytes;
+        state.indexBytesUsed = indexBytes;
+        state.vertexCapacityBytes = vertexCapacity;
+        state.indexCapacityBytes = indexCapacity;
+        state.vertexView = {vb->GetGPUVirtualAddress(), static_cast<UINT>(vertexBytes), kVertexFloats * sizeof(float)};
+        state.indexView = {ib->GetGPUVirtualAddress(), static_cast<UINT>(indexBytes), DXGI_FORMAT_R32_UINT};
+        state.skinBuffer = sb;
+        state.skinBytes = skinBytes;
+        state.skinCapacityBytes = skinCapacity;
+        state.skinView = sb ? D3D12_VERTEX_BUFFER_VIEW{sb->GetGPUVirtualAddress(), static_cast<UINT>(skinBytes), kSkinBytes}
+                            : D3D12_VERTEX_BUFFER_VIEW{};
+        state.morphBuffer = mb;
+        state.morphBytes = morphBytes;
+        state.morphCapacityBytes = morphCapacity;
+        state.morphCpu = std::move(data.morphs);
+        // Every static BLAS pointed into the old buffers; the skinned CPU copies and dynamic BLASes
+        // were keyed by the old primitives' addresses. All are rebuilt from the new mesh table.
+        state.blas.clear();
+        state.blasBuilt = 0;
+        state.blasBytes = 0;
+        skinnedBlas.clear();
+        nextSkinnedVertexSlot = 0;
+        state.skinnedCpu.clear();
+        state.primitives = 0;
+        state.triangles = 0;
+        for (GpuMesh& mesh : state.meshes) {
+            state.primitives += mesh.primitives.size();
+            for (GpuPrimitive& p : mesh.primitives) {
+                state.triangles += p.count / 3;
+                if (!p.skinned) {
+                    continue;
+                }
+                SceneState::SkinnedPrimCpu cpu;
+                cpu.vertices.resize(static_cast<std::size_t>(p.vertices) * 6);
+                for (std::uint32_t v = 0; v < p.vertices; ++v) {
+                    const float* src = &data.vertices[(static_cast<std::size_t>(p.firstVertex) + v) * kVertexFloats];
+                    float* dst = &cpu.vertices[static_cast<std::size_t>(v) * 6];
+                    std::copy_n(src, 6, dst);
+                }
+                const std::size_t skinAt = static_cast<std::size_t>(p.firstSkin);
+                if (skinAt + static_cast<std::size_t>(p.vertices) * kSkinBytes <= data.skin.size()) {
+                    cpu.skin.assign(data.skin.begin() + static_cast<std::ptrdiff_t>(skinAt),
+                                    data.skin.begin() + static_cast<std::ptrdiff_t>(skinAt + static_cast<std::size_t>(p.vertices) * kSkinBytes));
+                }
+                state.skinnedCpu.emplace(&p, std::move(cpu));
+            }
+        }
+        state.geometryGeneration += 1;
+        state.meshGeneration += 1;
+        tlasValid = false;
+        sunTlasDirty = true;
+        r.meshesChanged();
+        ++geometryCompactions;
+        diag::info(std::format("dxr: geometry compaction #{}: {} meshes repacked into {:.2f} MB vertices + {:.2f} MB indices (was {:.2f} + {:.2f} MB with dead ranges), "
+                               "skin {:.2f} -> {:.2f} MB, morph {:.2f} -> {:.2f} MB; static BLASes rebuilt; images, cut-outs, terrain and surroundings untouched; "
+                               "generation geometry {} mesh {}",
+                               geometryCompactions, state.meshes.size(), static_cast<double>(vertexBytes) / 1.0e6, static_cast<double>(indexBytes) / 1.0e6,
+                               static_cast<double>(oldUsedV) / 1.0e6, static_cast<double>(oldUsedI) / 1.0e6, static_cast<double>(oldUsedS) / 1.0e6,
+                               static_cast<double>(skinBytes) / 1.0e6, static_cast<double>(oldUsedM) / 1.0e6, static_cast<double>(morphBytes) / 1.0e6,
+                               state.geometryGeneration, state.meshGeneration));
+        prebuildCasterBlas(r);
+        return true;
+    }
+
+    // M8-C C1 remainder: incremental surroundings refresh. setSurroundings replaces the lot's
+    // surroundings (terrain paints, roads, water sheet, lot imposters, sea haze) on the same terrain
+    // object. Everything terrain-related is repacked and uploaded again here; the scene's mesh
+    // geometry buffers, images, static mesh BLASes and skinned ray state are left untouched.
     bool refreshSurroundings(NativeDxrRenderer& r, const scene::Scene& scene) {
         if (!r.scene_ || lost || !device || !queue) {
             return false;
@@ -5752,29 +5931,41 @@ struct NativeDxrRenderer::Impl {
             scene.envCubes.size() != state.envCubeValid.size()) {
             return fail("surroundings: mesh/image/env-cube counts differ");
         }
-        // Everything except the imposters and seaHazesGround must still match the packed terrain.
-        // (The app builds a new margin by replacing imposters and seaHazesGround only.)
-        const bool roadsNow = !t->roads.empty() && !t->roadTextures.empty();
-        const bool sheetNow = !t->poolStyleSea && t->sky.size() == 6 && t->ripples.width != 0;
-        if (state.hasTerrain) {
-            if (static_cast<std::uint32_t>(t->paints()) != state.terrainPaints || t->alphaSize != state.terrainAlphaSize ||
-                t->cellsX != state.terrainCellsX || t->cellsY != state.terrainCellsY ||
-                static_cast<std::uint32_t>(t->textures.size()) != state.terrainPaintCount || roadsNow != state.hasRoads ||
-                (roadsNow && static_cast<std::uint32_t>(t->roadTextures.size()) != state.roadTextureCount) || sheetNow != state.hasWaterSheet) {
-                return fail("surroundings: terrain paints/roads/water sheet changed");
-            }
-        }
-        // A terrain-less lot view packs no terrain grid, roads or water sheet (only its imposters),
-        // so roads/sheet data on its terrain object does not reach the GPU and needs no check.
         if (!waitForGpu()) {
             return fail("surroundings: GPU wait failed");
         }
-        // Drop the old imposters' BLAS and textures first; the wait above makes that safe.
+        // Drop the old terrain resources and their BLASes first; the wait above makes that safe.
+        state.terrainBlasBuffer.Reset();
+        state.terrainBlasAddress = 0;
+        state.terrainBlasTried = false;
+        state.roadBlasBuffer.Reset();
+        state.roadBlasAddress = 0;
+        state.roadBlasTried = false;
         state.imposterBlasBuffer.Reset();
         state.imposterBlasAddress = 0;
         state.imposterBlasTried = false;
+        state.terrainVertexBuffer.Reset();
+        state.terrainIndexBuffer.Reset();
+        state.terrainVertexView = {};
+        state.terrainIndexView = {};
+        state.terrainIndexCount = 0;
+        state.terrainPaintsTex.Reset();
+        state.terrainAlphasTex.Reset();
+        state.terrainCellsTex.Reset();
+        state.terrainLightTex.Reset();
+        state.terrainGradientTex.Reset();
+        state.terrainVertices.clear();
+        state.terrainIndices.clear();
+        state.roadVertexBuffer.Reset();
+        state.roadIndexBuffer.Reset();
+        state.roadTexturesTex.Reset();
+        state.roadVertexView = {};
+        state.roadIndexView = {};
+        state.roadIndexCount = 0;
+        state.roadVertexCount = 0;
+        state.roadVertices.clear();
+        state.roadIndices.clear();
         state.imposterTextures.clear();
-        state.imposterTextureData.clear();
         state.imposterDraws.clear();
         state.imposterVertices.clear();
         state.imposterIndices.clear();
@@ -5784,19 +5975,25 @@ struct NativeDxrRenderer::Impl {
         state.imposterIndexView = {};
         state.imposterVertexCount = 0;
         state.imposterIndexCount = 0;
-        packImposters(*t, state);
-        if (!uploadImposters(state)) {
-            return fail("surroundings: imposter upload failed");
+        state.waterSheetVertexBuffer.Reset();
+        state.waterSheetIndexBuffer.Reset();
+        state.waterSheetVertexView = {};
+        state.waterSheetIndexView = {};
+        state.waterSheetIndexCount = 0;
+        state.waterSheetVertices.clear();
+        state.waterSheetIndices.clear();
+        packTerrainData(scene, state);
+        if (!uploadTerrainData(state)) {
+            return fail("surroundings: terrain upload failed");
         }
-        state.terrainPoolStyleSea = t->poolStyleSea;
-        state.terrainUniforms.seaHaze = t->poolStyleSea ? 1.0f : t->seaHazesGround ? 2.0f : 0.0f;
         state.surroundingsGeneration += 1;
-        tlasValid = false;  // the GI ray scene's imposter stand-in (if any) now points at a new BLAS
+        tlasValid = false;  // the GI ray scene's stand-ins (terrain, roads, imposters) now point at new BLASes
         ++incrementalSurroundingsRefreshes;
-        diag::info(std::format("dxr: incremental surroundings refresh: {} lot imposter parts, {} imposter textures, sea haze {}; terrain, roads, water "
-                               "sheet and scene geometry untouched; generation surroundings {} (refresh #{})",
-                               state.imposterDraws.size(), state.imposterTextures.size(), state.terrainUniforms.seaHaze > 1.5f ? "on" : "off",
-                               state.surroundingsGeneration, incrementalSurroundingsRefreshes));
+        diag::info(std::format("dxr: incremental surroundings refresh: terrain {} ({} layers, {} indices), roads {} quads, water sheet {} quads, {} lot imposter parts "
+                               "({} imposter textures), sea haze {}; scene geometry, images and static mesh BLASes untouched; generation surroundings {} (refresh #{})",
+                               state.hasTerrain ? "yes" : "no", state.terrainPaints, state.terrainIndexCount, state.roadIndexCount / 6,
+                               state.hasWaterSheet ? state.waterSheetIndexCount / 6 : 0u, state.imposterDraws.size(), state.imposterTextures.size(),
+                               state.terrainUniforms.seaHaze > 1.5f ? "on" : "off", state.surroundingsGeneration, incrementalSurroundingsRefreshes));
         return true;
     }
 
@@ -7408,6 +7605,12 @@ void NativeDxrRenderer::updateSceneGeometry(const scene::Scene& scene, const std
     impl_->pendingGeometryEvents = 0;
     impl_->pendingReplacedMeshes.clear();
     if (impl_->tryIncrementalGeometry(*this, scene, replaced)) {
+        impl_->lastGeometryFlushNs = platform::ticksNs();
+        return;
+    }
+    // Dead ranges from earlier replacements are dropped by a geometry-only compaction before
+    // paying for a full rebuild (which would also re-decode every image and repack the terrain).
+    if (impl_->incrementalFailReason == "reserved geometry buffer room exhausted" && impl_->compactGeometry(*this, scene)) {
         impl_->lastGeometryFlushNs = platform::ticksNs();
         return;
     }
