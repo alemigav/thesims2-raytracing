@@ -1,0 +1,146 @@
+# Scope revision — 2026-01-01 (after the external code audit)
+
+The external audit of the public repository is accepted as accurate on every structural point it
+raises. Its central verdict — a credible native DXR foundation that is still a hybrid
+rasterisation/ray-query renderer rather than a physically based, animation-ready ray tracer — is
+correct. This document records the point-by-point assessment, the immediate bug-fix priorities,
+and the revised milestones, task list and acceptance criteria from v0.1.1 onward.
+
+## 1. Point-by-point assessment
+
+| # | Audit finding | Our assessment against the code at v0.1.1 | Scope decision |
+| --- | --- | --- | --- |
+| 1 | Rasterised animation and ray-traced geometry are not synchronised | **Confirmed.** `dxr_skinned.vert.hlsl` poses skinned geometry only for raster; `prepareRayScene` skips `p.skinned`; BLASes are built from the static MeshPack vertex buffer; the TLAS signature has no joint/morph revision. Skinned primitives are therefore missing from sun/AO/reflection rays rather than wrong-pose — a structural gap either way. | **Highest priority.** Deformed position/normal buffer for ray tracing, BLAS build/update from it, independent pose/morph revisions, proper static/rigid/deforming AS classes. This is a root cause of lot-view tree/shadow problems (animated canopy/foliage and skinned objects are not in the ray world). |
+| 2 | TLAS has an unwanted dependency on sun-shadow settings | **Confirmed for ≤ v0.1; partially mitigated in v0.1.1.** `prepareRayScene` used to choose sun casters or the opaque list as the single ray scene. v0.1.1 (`50b2823`) builds one union TLAS with instance masks: sun casters `0x03`, GI-only `0x01`, terrain `0x03`, stand-ins `0x01`, sun rays trace `0x02`, GI traces `0x01`. This restores GI membership but is not yet the independent per-feature classification the audit rightly asks for. | Replace the ad-hoc vector/mask rules with an explicit ray-scene classification (feature × instance-category table) and tests. Keep instance masks as the efficient mechanism; use separate TLAS builds where inclusion differs more deeply. |
+| 3 | Reflections are not physically based | **Confirmed.** `dxr_gi.hlsl` takes the frame's colour copy for visible hits and otherwise uses flat material colour × (ambient + sun × visibility) with only cut-out textures; off-screen hits are not material-evaluated. The screen-space copy is a useful accelerator, not a foundation. | Full ray-hit material evaluation (albedo/base texture, normal maps/world shading normal, metallic, roughness, emission, opacity/alpha mode, later transmission/IOR). Screen-space colour copy demoted to optional visible-hit optimisation. This is the other root cause of the remaining mirror problem: membership alone does not texture or correctly light reflected off-screen surfaces. |
+| 4 | PBR sidecar is metadata, not a complete PBR implementation | **Confirmed.** Roughness widens the primary reflected-ray cone in the G-buffer shader only; ray-hit evaluation does not sample a roughness lobe; IOR only scales dielectric F0 and does not refract. Emission/opacity/cutoff/albedo/metallic work as metadata. | Stop describing the renderer as PBR; call it "optional PBR-style material metadata". Adopt one shared `MaterialGPU`-style representation for raster and ray hits (roughness/metallic/transmission/IOR, texture handles, alpha mode/cutoff). |
+| 5 | Acceleration structures are static-geometry oriented | **Confirmed.** `PREFER_FAST_TRACE` builds, static vertex buffers, no update flags; rigid moving objects rebuild via TLAS signature; deforming geometry is not handled. | Three geometry classes: static (build once), rigid moving (reuse BLAS, update TLAS transform), deforming (deformed buffer + BLAS update/rebuild + TLAS update). Track pose/morph revisions independently of transforms; avoid small animated objects invalidating static architecture. |
+| 6 | Scene updates are expensive and incomplete | **Confirmed.** `addMeshes`/`replaceMeshes` re-pack and re-upload the whole scene; `setImages`, `setImagePixels`, `setLightMapFade`, `setLightMapFadeFrom`, `setTerrainLightMap`, `setSurroundings` are empty. This is also a likely contributor to city-view streaming/pop. | Resource-level versioning/generations for geometry, materials, textures, lights and AS; incremental `replaceMeshes`; dirty uploads; asynchronous upload queue; implement the missing renderer-interface methods. |
+| 7 | Frame scheduler is unnecessarily synchronous | **Confirmed.** One main allocator/list, one AS batch list, `waitForGpu()` after every Present. GPU timings can still look good on a fast GPU, but there is no frames-in-flight pipeline. | Frame-resource ring (start with 3: allocator, descriptors/constants, fence), wait only on resource reuse/lifetime/readback, async uploads. |
+| 8 | Temporal accumulation is only partially developed | **Confirmed.** AO history reprojects by camera + normal + camera distance; sun history by camera distance + G-buffer normal; no motion vectors, no previous depth/normal history, no neighbourhood clamp/variance estimate, no reflection history. | M8 temporal reconstruction: motion vectors for dynamic geometry, previous depth/normals, geometric validation, neighbourhood clamping, variance estimation, temporal denoiser, separate diffuse/specular accumulation policies. Do this before low-sample path tracing. |
+| 9 | Game-renderer compatibility is incomplete | **Confirmed.** `drawInstancesToImage` returns `nullopt` (family cloud/portraits/Sim thumbnails missing), `projectedShadows=false`, environment cubes are placeholders for ray reflections, light-map fades are no-ops, several material/scene branches and effects are missing. `capabilities()` comments were stale after skinning landed. | Maintained compatibility matrix with one test per advertised capability; pre-alpha v0.2 gate covers visible gaps (Sims, family portraits, receivers) and documentation truthfulness. |
+| 10–11 | Evolution to path tracing; modular architecture and staging | **Accepted.** Keep the DXR device/pipeline, AS, shader-table and timing infrastructure; do not stretch the AO/reflection shader into a path tracer. Both raster and ray tracing must consume the same authoritative scene/material/animation data. Gaussian splatting, if ever pursued, belongs in a separate geometry-representation module. | New milestone spine below (M8-A … M8-F, then M9 path tracing). |
+
+Additional documentation drift found in this pass: `capabilities()` comment still says skinning is
+missing; README/alpha notes must stay aligned with the new scope. Fixing comments/docs is included
+under task **A4**.
+
+## 2. Immediate bug-fix priorities (stop feature breadth until these are addressed)
+
+1. **Mirror appearance (still open after v0.1.1).** The v0.1.1 TLAS decoupling restored GI membership
+   but not ray-hit material fidelity. Implement the ray-visible material/texture representation and
+   per-hit evaluation first (D1–D3), then re-test mirrors off-screen and in mirror-bounce views.
+2. **Lot-view tree/fence/shadow artefacts (still open after v0.1.1).** Treat as animated-geometry +
+   temporal correctness: get deformed/animated geometry into the same ray world as raster (B1–B4),
+   add motion-aware history rejection (E1–E3), and test a swaying-tree + skinned-Sim lot view against
+   the SDL reference under `--gpu-debug`.
+3. **P0.3 receiver completion:** residual AO wedges at road bends/terrain breaks (separate from
+   depth-normal clamp), lot imposters and water sheet receivers, neighbourhood sun pass (needs a
+   lighting direction/colour source).
+4. **Compatibility defects from play-test:** city-view family cloud/portraits
+   (`drawInstancesToImage`), white seam at home wall/floor junctions, remaining play-test bugs.
+5. **v0.1.x release hygiene:** every fix gets a clean `--gpu-debug` shot, live-frame check, updated
+   compatibility matrix entry and release notes.
+
+## 3. Revised milestones
+
+The old M7-r2/M8–M11 ordering is superseded. M7 material work continues only as the shared material
+model needed by ray hits; feature breadth waits on the M8 foundation.
+
+| Milestone | Deliverable | Priority | Exit criteria |
+| --- | --- | --- | --- |
+| **M8-A — Unified ray-scene & material classification** | Explicit feature × instance-category classification (sun, AO, reflections, GI); shared ray-visible material record (base colour/texture, shading normal/normal map, metallic, roughness, emission, opacity/alpha mode, transmission/IOR hooks). | Highest | A1–A4 done; no feature reads another feature's inclusion list; capability matrix/comments truthful; mirror/tree regression captures added. |
+| **M8-B — Animated geometry & dynamic acceleration structures** | Deformed position/normal buffer for skinned/morphed/animated geometry; BLAS build/update from deformed data; pose/morph revisions independent of transforms; static/rigid/deforming policy. | Highest | B1–B4 done; raster and RT geometry agree for animated objects; Sim/tree test passes against SDL reference. |
+| **M8-C — Incremental scene updates & frame resources** | Resource-level generations for geometry/materials/textures/lights/AS; incremental `replaceMeshes`; implement no-op renderer methods; async upload queue; 3-frame resource ring with fences; remove per-frame full GPU wait. | High | C1–C4 done; changing a material/texture/pose does not repack/upload the whole scene; GPU timings include update/BLAS/TLAS/dispatch. |
+| **M8-D — Ray-hit material evaluation** | `GiHit` evaluates the shared material record: base/normal textures, metallic/roughness/specular lobe, emission, opacity; screen-space copy only a visible-hit optimisation. | High | D1–D3 done; off-screen mirror/reflection hits textured and lit consistently; PBR wording and sidecar semantics documented honestly. |
+| **M8-E — Motion vectors & temporal reconstruction** | Per-instance motion vectors, previous depth/normals, reprojection validation, neighbourhood clamping, variance estimate, temporal denoiser, separate diffuse/specular accumulation; reflection history. | High | E1–E4 done; animated foliage/Sim history validated without ghosting; AO/sun/reflection temporal tests pass. |
+| **M8-F — Game-renderer compatibility** | `drawInstancesToImage` (portraits/family cloud/Sim thumbnails), projected Sim/object shadows, environment-cube/light-map fade/any remaining interface methods, compatibility matrix with tests. | High before public beta | F1–F3 done; every advertised capability has a test; family cloud and Sims visibly present. |
+| **M9 — Physically based transport** | PBR BSDF evaluation, next-event estimation/MIS, light sampling, one indirect diffuse bounce → progressive path tracing with accumulation. | Next | M9-F/M9-G exits below; reproducible quality/performance vs hybrid renderer. |
+| **M10 — Advanced materials & representation** | Transmission/refraction/IOR, caustics, advanced material branches; optional Gaussian-splatting module with its own intersection/AS/shading path (if pursued). | Later | Material/transport tests; no regression to core renderer. |
+| **M11 — Hardening & release** | GPU budgets, watchdog/TDR soak, device-loss recovery UX, settings persistence, alpha/beta packaging, release automation. | Ongoing | Soak tests, release checklist, source/runtime assets current. |
+
+## 4. Task list (new IDs)
+
+### M8-A — Unified ray-scene & material classification
+- **A1 (Highest):** formal `RaySceneClass` per instance/primitive: feature inclusion bits for sun,
+  AO, reflections, GI; replace ad-hoc `sunCasters`/`giDraws`/mask rules with classified lists and
+  tests. Keep instance masks; document each category (opaque, walls, glass/mirror, animated,
+  raster-only imposters/roads, terrain, water).
+- **A2 (Highest):** shared `MaterialGPU`-style record produced once per material for both raster
+  scene material and ray-hit table; include texture indices, normal-map, alpha mode/cutoff,
+  metallic/roughness/emission/transmission/IOR hooks.
+- **A3:** regression captures for mirror (on-screen/off-screen/bounce) and lot tree/fence views under
+  sun on/off; compare against SDL GPU.
+- **A4:** truthfulness pass: capabilities comments, README/NATIVE wording ("PBR-style metadata",
+  skinning state), compatibility matrix stub with one test per capability.
+
+### M8-B — Animated geometry & dynamic acceleration structures
+- **B1 (Highest):** compute deformed position/normal buffer for skinned (and animated canopy/swing)
+  geometry via GPU skinning/compute or CPU reference; upload as ray vertex stream.
+- **B2 (Highest):** build/refit/update BLAS from deformed geometry for deforming primitives; mark
+  static BLASes immutable, rigid movers reuse BLAS with TLAS transform update; use update-oriented
+  AS flags where appropriate.
+- **B3 (Highest):** pose/morph revision counters per instance independent of transform/scene
+  revisions; rebuild/update only affected BLAS/TLAS ranges.
+- **B4:** include posed skinned/animated geometry in sun/AO/reflection/GI scenes; validate deformed
+  meshes against SDL reference, not only static screenshots.
+
+### M8-C — Incremental scene updates & frame resources
+- **C1 (High):** implement `setImages`, `setImagePixels`, `setLightMapFade`,
+  `setLightMapFadeFrom`, `setTerrainLightMap`, `setSurroundings`; no empty stubs for interface
+  methods.
+- **C2 (High):** resource generations for geometry/materials/textures/lights/AS; incremental
+  `replaceMeshes`/`addMeshes`; dirty-only uploads; no whole-scene repack on sim changes.
+- **C3 (High):** asynchronous upload queue (texture/mesh/AS jobs) with fence-tracked reuse.
+- **C4 (High):** 3-frame resource ring (allocator, descriptors/constants, fence); remove the
+  per-frame `waitForGpu()` after Present except for resource lifetime/readback.
+
+### M8-D — Ray-hit material evaluation
+- **D1 (High):** general ray-visible texture table/array (all caster base textures, later normal
+  maps) with UV tiling; sample for off-screen/occluded hits.
+- **D2 (High):** ray-hit shading evaluates the shared material record — base texture × colour,
+  world shading normal, metallic/roughness specular, emission, opacity/alpha mode; screen-space
+  colour copy remains only an optimisation.
+- **D3 (High):** honest roughness/IOR semantics: sampled roughness lobe in ray-hit reflection;
+  IOR/Fresnel weighting and transmission deferred to M10 where not implemented; sidecar docs and
+  renderer naming updated accordingly.
+
+### M8-E — Motion vectors & temporal reconstruction
+- **E1 (High):** per-instance motion vectors for camera + dynamic geometry (from transforms and
+  pose revisions); previous-depth/normal history.
+- **E2 (High):** motion-aware reprojection with geometric validation for AO, sun and reflection
+  histories; reset rules for camera cuts/scene/lighting changes.
+- **E3 (High):** neighbourhood clamping and variance estimate to prevent history contamination;
+  temporal denoiser; separate diffuse/specular accumulation policies.
+- **E4:** reflection temporal accumulation buffer and tests; animated foliage/Sim history tests.
+
+### M8-F — Game-renderer compatibility
+- **F1 (High):** instances-only off-screen render path (`drawInstancesToImage`) with own lights,
+  game alpha and skinned meshes → family cloud, family pictures, Sim thumbnails, recolour/decor
+  pictures.
+- **F2:** projected Sim/object/lamp shadow compatibility; environment-cube handling; remaining
+  material/effect branches and interface methods surfaced by the compatibility matrix.
+- **F3:** maintained compatibility matrix in `docs/` with automated/manual test evidence per
+  advertised capability; fix capability/README drift.
+
+### Cross-cutting P0 bug-fix queue (v0.1.x)
+- **P0-a:** mirrors (depends on D1–D3; A3 captures).
+- **P0-b:** lot-view tree/fence/shadow artefacts (depends on B1–B4, E2–E3).
+- **P0-c:** receiver wedges at terrain/road breaks; lot imposters and water-sheet AO/sun; neighbourhood
+  sun pass (needs lighting direction/colour).
+- **P0-d:** family cloud/portraits (F1); white seam at wall/floor junctions; play-test regressions.
+- **P0-e:** release hygiene: direct-file executable assets on GitHub, clean debug checks, updated
+  notes and docs per fix.
+
+## 5. Recommended sequence (commitment)
+
+1. **M8-A** (classification + shared material record + truthfulness) — small, unblocks others.
+2. **M8-B** (animated geometry + dynamic AS) in parallel with **M8-D** (ray-hit materials) — the two
+   root causes of the mirror and tree problems.
+3. **M8-C** (incremental updates + frame resources) — needed for streaming stability and performance.
+4. **M8-E** (motion vectors + temporal reconstruction) — before any low-sample path tracing.
+5. **M8-F** (game-renderer compatibility) — public-alpha gate.
+6. Then **M9/M10** physically based transport and advanced materials; **M11** hardening/release.
+
+Do not start M9 path tracing before M8-A/B/D acceptance criteria are met: building impressive
+shaders on inconsistent geometry and material data is explicitly out of scope.

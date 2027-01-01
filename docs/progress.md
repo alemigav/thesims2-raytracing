@@ -1,7 +1,17 @@
 # The Sims 2 Ray Tracing [NeoTS2] — Progress
 
 Snapshot: 2026-12-30 audit pass against upstream `main` @ `1b67a931c3cab7180922a30505b5bc3db409cb8b`.
-Branch: `feature/native-dxr-renderer` (local only; nothing pushed).
+Branch: `main` / tag `v0.1.1` published at <https://github.com/alemigav/thesims2-raytracing>.
+
+> **SCOPE REVISED 2026-01-01 — external code audit accepted.** The project is re-scoped from
+> feature breadth to a unified, animation-correct, material-complete ray world. The authoritative
+> analysis, new milestones (M8-A … M8-F, then M9/M10/M11) and task list (A1–A4, B1–B4, C1–C4,
+> D1–D3, E1–E4, F1–F3, P0-a…P0-e) are in
+> **[docs/scope-revision-2026-01-01.md](scope-revision-2026-01-01.md)**. The old T20–T24 task board
+> below is kept as history; where it differs, the scope revision wins. Immediate top priority:
+> M8-A (independent ray-scene classification + shared material record), M8-B (animated geometry in
+> the ray scene with dynamic BLAS/TLAS) and M8-D (ray-hit material/texture evaluation) — the root
+> causes of the still-open mirror and lot-view tree/shadow problems.
 
 Status labels: `NOT STARTED` · `IN PROGRESS` · `BLOCKED` · `IMPLEMENTED — NOT VERIFIED` · `VERIFIED` · `REGRESSION`
 
@@ -92,5 +102,7 @@ Every new task is built so that it can evolve into full path tracing (M9) withou
 - **Transparency in the hit test.** Cut-out and wall-mask opacity are already evaluated in the shared closest-hit; blended/water opacity and refraction should join it there (so reflection/refraction rays and later path tracing reuse the same test) rather than only in raster passes.
 
 ## Next smallest task
+
+**Revised 2026-01-01:** start with **M8-A**: A1 independent ray-scene classification, A2 shared ray-visible material record, A3 mirror/tree regression captures, A4 documentation truthfulness; then M8-B (animated geometry + dynamic AS) and M8-D (ray-hit material evaluation). Full task list and acceptance criteria: `docs/scope-revision-2026-01-01.md` §4. The paragraph below is the pre-audit pointer kept for history.
 
 P0.3 first increment landed: ray-traced sun shadows are now the default sun path for native DXR even when the game's Sun Shadows setting is Classic (the native backend has no projected-shadow path): `app/game_graphics.cpp` keeps the sun apart for any renderer with the `sunShadows` capability, `app/main.cpp` does the same for the `--renderer dxr` lot CLI and gives the sun-caster set for both the shot and live window. The sun pass (`dxr_sun.hlsl`) now accumulates visibility over frames through a ping-pong RGBA16F history (camera-distance rejection, reset on sun direction/target change, sun-disc pattern rotated every frame), with a 192-byte `SunConstants`, two new root tables and descriptors 24/25. Measured at 1280×800 release: single-frame raw output unchanged (`C0998A70…` default lot with ray sun, `FAD016FF…` sun+full AO, `--gpu-debug` 0 errors/0 warnings); live lot 300 frames with temporal sun 2.9 ms/frame, and 278 frames with sun+AO strength 3 full-size at 8.49 ms total (sun 2.5 ms, AO 2.7 ms), 0 debug errors. Sun history now also validates the oriented G-buffer normal (octahedral in history gb, g = -1 sentinel where no normal; sun root signature gained t6 + descriptor table 10; raw baselines `C0998A70…` / `FAD016FF…` unchanged with `--gpu-debug` clean, live 264 frames clean and 6 debug frames with 0 errors/warnings). Next: P0.3 remainder — terrain, roads, lot imposters and the water sheet receiving the ray sun/AO (they still do not; they are drawn after the ray passes without depth/G-buffer entries, so this needs them in the pre-ray visibility pass), motion vectors for moving casters, neighbourhood sun pass; then P1.1 material texture array for mirrors, reflection temporal filter, TDR soak with the pass log (`docs/audit-visual-fidelity.md` §8).

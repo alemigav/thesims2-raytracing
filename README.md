@@ -84,24 +84,42 @@ The modification is made of:
   being tuned.
 - **Bug-fix wave against the SDL GPU reference:** see [docs/bugfix-p0.md](docs/bugfix-p0.md).
 
-## What is planned next
+## What is planned next (scope revised after the 2026-01-01 external code audit)
 
-1. **Finish P0.3 shadows and receivers:** clean up the terrain/road AO wedge edges, bring lot
-   imposters and the water sheet into the receiver path, add a traced sun pass to the neighbourhood
-   overview, and add motion vectors so moving/animated casters stop smearing in the histories.
-2. **Reach visual parity with the SDL GPU renderer:** verify and finish skinned Sims, implement the
-   off-screen `drawInstancesToImage` path so family/Sim portrait pictures and the city-view family
-   preview appear, fix the white seam at home wall/floor junctions, and clear the remaining
-   play-test bugs.
-3. **Accurate mirrors (P1):** a general material-texture array so off-screen reflection hits are
-   textured, mirrors in the ray scene during sun-traced frames, and linear/HDR reflection colour.
-4. **Performance and hardening (P2):** investigate the high-resolution device-hang risk, cheaper
-   live-scene uploads (delta/dirty uploads instead of whole-scene re-uploads), temporal filtering for
-   reflections, budgets, device-loss recovery and long soak tests.
-5. **Longer-term research:** indirect lighting / path tracing, dynamic geometry and effects, and an
-   optional denoiser evaluation (NRD).
+An external source-level audit confirmed the project has a credible native DXR foundation but is
+still a hybrid rasterisation/ray-query renderer. Its findings are accepted in full; the detailed
+response, revised milestones and task list are in
+[docs/scope-revision-2026-01-01.md](docs/scope-revision-2026-01-01.md). Feature breadth is paused in
+favour of a unified, animation-correct, material-complete ray world:
 
-The detailed milestone register and evidence live in [docs/progress.md](docs/progress.md) and
+1. **M8-A — Unified ray-scene and material classification:** explicit per-feature inclusion
+   (sun / AO / reflections / GI) per instance category, one shared ray-visible material record, and
+   mirror/tree regression captures. The v0.1.1 instance-mask union TLAS is the first step; it
+   restored GI membership but did not by itself fix mirror shading or animated geometry.
+2. **M8-B — Animated geometry and dynamic acceleration structures:** deformed position/normal
+   buffers for skinned/morphed geometry in the ray scene, BLAS build/update from them, pose/morph
+   revisions independent of model transforms, and static/rigid/deforming update policies.
+3. **M8-D — Ray-hit material evaluation:** general material textures and normal maps in the hit
+   shader, metallic/roughness/emission/opacity evaluation independent of camera visibility, with
+   the screen-space colour copy kept only as an optimisation. These two tracks (M8-B and M8-D) are
+   the root-cause fixes for the still-open mirror and lot-view tree/shadow problems.
+4. **M8-C — Incremental scene updates and frame resources:** resource generations and dirty-only
+   uploads, incremental `replaceMeshes`, implemented renderer-interface methods (image/light-map
+   fade/surroundings updates), asynchronous uploads and a multi-frame resource ring. This also
+   targets city-view streaming and the high-resolution watchdog risk.
+5. **M8-E — Motion vectors and temporal reconstruction:** motion-aware history validation for AO,
+   sun and reflections, neighbourhood clamping, variance estimation, temporal denoising and
+   separate diffuse/specular accumulation — before low-sample path tracing.
+6. **M8-F — Game-renderer compatibility:** off-screen `drawInstancesToImage` (family cloud,
+   portraits, Sim thumbnails), projected Sim/object/lamp shadows, remaining material/effect
+   branches, and a maintained capability-by-capability compatibility matrix.
+7. **Then M9–M11:** physically based transport (BSDF evaluation, next-event estimation/MIS, diffuse
+   GI, progressive path tracing), advanced materials (transmission/caustics; Gaussian splatting
+   only as a separate representation module), and release hardening.
+
+Immediate bug-fix queue in parallel: mirrors, lot-view tree/fence shadows, receiver wedges and
+lot-imposter/water-sheet receivers, neighbourhood traced sun, family cloud/portraits, and the
+wall/floor seam. Detailed evidence lives in [docs/progress.md](docs/progress.md) and
 [NATIVE_DXR_ALPHA.md](NATIVE_DXR_ALPHA.md).
 
 ## Requirements
@@ -171,9 +189,12 @@ timed frame and every 180 frames. A device-hang/timeout risk at 3440×1440-class
 full-size AO plus reflections is still under investigation; if you hit a driver timeout
 (`DXGI_ERROR_DEVICE_HUNG`), choose AO Quality "Half Size" or turn AO off.
 
-## Optional PBR metadata (sidecar)
+## Optional PBR-style material metadata (sidecar)
 
-Set `NEOTS2_PBR_MATERIALS` to a plain-text file, one material per line (`#` comments allowed):
+This is a material-metadata extension, not a complete PBR renderer yet: roughness currently widens
+the primary reflection cone rather than driving a sampled specular lobe, and IOR scales dielectric
+F0 rather than refracting. Full physically based material evaluation is M8-D/M10 in the revised
+scope. Set `NEOTS2_PBR_MATERIALS` to a plain-text file, one material per line (`#` comments allowed):
 
 ```
 # <material name, or * for every material without its own entry>   key=value ...
