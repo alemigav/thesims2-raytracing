@@ -104,9 +104,9 @@ reports it):
 - **Ray-traced sun shadows** (default sun path for native DXR; the CLI lot path uses them by
   default too, `--sun-shadows` is still accepted): BLAS/TLAS cache, soft sun disc, cut-out and
   wall-mask aware. The visibility is accumulated over live frames through an RGBA16F history
-  (camera-distance rejection, resets when the sun direction or target size changes, sun-disc
-  pattern rotated every frame by the golden angle) so penumbrae integrate many more disc samples
-  than the eight traced per frame.
+  (camera-distance rejection, oriented G-buffer normal agreement where the scene has one, resets
+  when the sun direction or target size changes, sun-disc pattern rotated every frame by the golden
+  angle) so penumbrae integrate many more disc samples than the eight traced per frame.
 - **Reflections and AO through one shared ray path** (`dxr_gi.hlsl`): ray-traced AO (optional,
   8 samples, half-size option), environment-cube / mirror / glossy specular reflections, textured
   and sun-masked hit fallback, mirror bounces, screen-space colour copy for visible hits,
@@ -149,8 +149,9 @@ curated metadata free of proprietary content.
   over live frames (ping-pong RGBA16F history, reprojection by the previous view-projection,
   rejection by camera distance and oriented surface normal, sample pattern rotated every frame),
   which smooths AO grain on still and slowly moving views. Ray-traced sun visibility is accumulated
-  the same way (camera-distance rejection only, sun-disc pattern rotated every frame, history reset
-  on sun-direction/target change). There are no motion vectors yet, so a moving object can briefly
+  the same way (camera-distance rejection plus the oriented G-buffer normal where the surface has
+  one, sun-disc pattern rotated every frame, history reset on sun-direction/target change). There
+  are no motion vectors yet, so a moving object can briefly
   keep a stale-AO or stale-sun trail, animated foliage shadows smooth with the ~10-frame history,
   and camera cuts restart the histories. Reflections remain single-sample per frame (roughness-cone
   grain, shimmer) and no temporal filter is applied to them yet. No spatial-only blur is baked in by

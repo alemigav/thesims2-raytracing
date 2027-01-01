@@ -7,8 +7,9 @@
 // docs/hard-shadows-m5.md because any-hit shaders have no effect on this runtime/driver).
 // Output: SunMask[pixel] = fraction of samples that saw the sun (1 = lit, 0 = shadowed).
 // P0.3: the visibility is accumulated over frames through a ping-pong RGBA16F history (r visibility,
-// a camera distance), with the golden-angle sun-disc pattern rotated every frame, so soft penumbrae
-// integrate many more disc samples than the eight traced per frame; SunMask holds the accumulated value.
+// gb octahedral oriented normal where the G-buffer has one, a camera distance), with the golden-angle
+// sun-disc pattern rotated every frame, so soft penumbrae integrate many more disc samples than the
+// eight traced per frame; SunMask holds the accumulated value.
 //
 // Vertex stream: MeshPack's 17 floats per vertex: position 0..2, normal 3..5, uv 6..7, alpha 8,
 // light-map uv 9..10, colour 11..13, tangent 14..16.
@@ -26,6 +27,7 @@ StructuredBuffer<uint> Indices : register(t2, space0);
 Texture2D<float> DepthTexture : register(t3, space0);
 Texture2DArray<float4> CutoutTextures : register(t4, space0);
 StructuredBuffer<float4> Draws : register(t5, space0);
+Texture2D<float4> GbufferTexture : register(t6, space0);   // P0.3: xyz oriented world normal, w reflection flag (valid when history.w > 0.5)
 RWTexture2D<unorm float> SunMask : register(u0, space0);
 Texture2D<float4> SunHistory : register(t10, space0);       // P0.3: previous frame's accumulated visibility (r) and camera distance (a)
 RWTexture2D<float4> SunHistoryOut : register(u1, space0);   // P0.3: this frame's accumulated visibility history
@@ -38,7 +40,7 @@ cbuffer Sun : register(b0) {
     float4 sunDirection;                        // xyz: unit vector toward the sun, w: origin bias in world units
     float4 params;                              // x: sun-disc samples, y: tan(half angle)
     row_major float4x4 prevViewProjection;      // P0.3: previous sun frame's view-projection (reprojection into its history)
-    float4 history;                             // P0.3: x 1 when the previous history is valid, y weight of the new sample, z sun frame index
+    float4 history;                             // P0.3: x 1 when the previous history is valid, y weight of the new sample, z sun frame index, w 1 when the G-buffer is bound
 };
 
 struct Payload {
@@ -105,6 +107,26 @@ void RayGen() {
     // agrees with this surface (disocclusion / camera-cut rejection). The light direction/reset is
     // handled by the renderer through history.x.
     const float camDist = length(pos - eye.xyz);
+    // P0.3: the oriented surface normal from the G-buffer, stored octahedrally (g, b) with the history
+    // so stale visibility is rejected where the geometry turned or different geometry moved in front.
+    // Pixels without a G-buffer normal (raster-only passes, or no G-buffer this frame) store g = -1.
+    float3 sn = float3(0.0, 0.0, 0.0);
+    if (history.w > 0.5) {
+        const float4 gb = GbufferTexture.Load(int3(id, 0));
+        if (dot(gb.xyz, gb.xyz) > 1e-12) {
+            sn = normalize(gb.xyz);
+            if (dot(sn, eye.xyz - pos) < 0.0) {
+                sn = -sn;
+            }
+        }
+    }
+    const bool hasNormal = dot(sn, sn) > 0.5;
+    float2 octEnc = float2(-1.0, 0.0);
+    if (hasNormal) {
+        const float invL1 = 1.0 / (abs(sn.x) + abs(sn.y) + abs(sn.z));
+        const float3 o = sn * invL1;
+        octEnc = (o.z >= 0.0 ? o.xy : (1.0 - abs(o.yx)) * float2(o.x >= 0.0 ? 1.0 : -1.0, o.y >= 0.0 ? 1.0 : -1.0)) * 0.5 + 0.5;
+    }
     float accumulated = lit;
     if (history.x > 0.5) {
         const float4 pc = mul(prevViewProjection, float4(pos, 1.0));
@@ -113,14 +135,27 @@ void RayGen() {
             if (puv.x > 0.0 && puv.x < 1.0 && puv.y > 0.0 && puv.y < 1.0) {
                 const float4 hst = SunHistory.SampleLevel(maskSampler, puv, 0);
                 const float tol = max(0.05, camDist * 0.02);
-                if (abs(hst.a - camDist) <= tol) {
+                bool normalOk = !hasNormal;  // no current normal: nothing to compare
+                if (hasNormal) {
+                    if (hst.g < 0.0) {
+                        normalOk = false;  // the previous frame had no normal here: do not trust it
+                    } else {
+                        const float2 e = hst.gb * 2.0 - 1.0;
+                        float3 pn = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+                        if (pn.z < 0.0) {
+                            pn.xy = (1.0 - abs(pn.yx)) * float2(pn.x >= 0.0 ? 1.0 : -1.0, pn.y >= 0.0 ? 1.0 : -1.0);
+                        }
+                        normalOk = dot(normalize(pn), sn) >= 0.99;  // ~8 degree tolerance
+                    }
+                }
+                if (abs(hst.a - camDist) <= tol && normalOk) {
                     accumulated = lerp(hst.r, lit, saturate(history.y));
                 }
             }
         }
     }
     SunMask[id] = accumulated;
-    SunHistoryOut[id] = float4(accumulated, 0.0, 0.0, camDist);
+    SunHistoryOut[id] = float4(accumulated, octEnc.x, octEnc.y, camDist);
 }
 
 [shader("miss")]

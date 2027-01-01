@@ -2166,7 +2166,7 @@ struct NativeDxrRenderer::Impl {
         cutoutRange.NumDescriptors = 1;
         cutoutRange.BaseShaderRegister = 4;
         cutoutRange.RegisterSpace = 0;
-        D3D12_ROOT_PARAMETER params[10]{};
+        D3D12_ROOT_PARAMETER params[11]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants = {0, 0, static_cast<UINT>(sizeof(SunConstants) / sizeof(float))};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -2207,6 +2207,15 @@ struct NativeDxrRenderer::Impl {
         params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[9].DescriptorTable = {1, &historyOutRange};
         params[9].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        // P0.3: the geometry pre-pass G-buffer (t6) for the oriented surface normal kept in the sun history.
+        D3D12_DESCRIPTOR_RANGE gbufRange{};
+        gbufRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        gbufRange.NumDescriptors = 1;
+        gbufRange.BaseShaderRegister = 6;
+        gbufRange.RegisterSpace = 0;
+        params[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[10].DescriptorTable = {1, &gbufRange};
+        params[10].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -2223,7 +2232,7 @@ struct NativeDxrRenderer::Impl {
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samplers[1].ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC rs{};
-        rs.NumParameters = 10;
+        rs.NumParameters = 11;
         rs.pParameters = params;
         rs.NumStaticSamplers = 2;
         rs.pStaticSamplers = samplers;
@@ -3448,6 +3457,10 @@ struct NativeDxrRenderer::Impl {
                 hs.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 hs.Texture2D.MipLevels = 1;
                 device->CreateShaderResourceView(sunHistory[histPrev].Get(), &hs, srvCpu(kSrvSunHistPrev));
+                // P0.3: the G-buffer's oriented normals for the history's normal validation.
+                if (gbuffer) {
+                    device->CreateShaderResourceView(gbufferTarget.Get(), &hs, srvCpu(kSrvGbuf));
+                }
             }
             SunConstants c{};
             std::memcpy(c.inverseViewProjection, viewProjection.inverse().m.data(), sizeof c.inverseViewProjection);
@@ -3465,6 +3478,7 @@ struct NativeDxrRenderer::Impl {
             c.history[0] = lightSame ? 1.0f : 0.0f;
             c.history[1] = 0.10f;  // weight of the new sample: ~10 frames to converge, 90 % history
             c.history[2] = sunFrame;
+            c.history[3] = gbuffer ? 1.0f : 0.0f;  // P0.3: G-buffer normals bound for history validation
             cmd->SetComputeRootSignature(sunRootSignature.Get());
             list4->SetPipelineState1(sunState.Get());
             cmd->SetComputeRoot32BitConstants(0, static_cast<UINT>(sizeof(SunConstants) / sizeof(float)), &c, 0);
@@ -3477,6 +3491,7 @@ struct NativeDxrRenderer::Impl {
             cmd->SetComputeRootDescriptorTable(7, srvGpu(kSrvSunUav));
             cmd->SetComputeRootDescriptorTable(8, srvGpu(kSrvSunHistPrev));
             cmd->SetComputeRootDescriptorTable(9, srvGpu(kSrvSunHistOut));
+            cmd->SetComputeRootDescriptorTable(10, srvGpu(gbuffer ? kSrvGbuf : kSrvWhite));
             const D3D12_GPU_VIRTUAL_ADDRESS tva = sunShaderTable->GetGPUVirtualAddress();
             D3D12_DISPATCH_RAYS_DESC dr{};
             dr.RayGenerationShaderRecord = {tva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};

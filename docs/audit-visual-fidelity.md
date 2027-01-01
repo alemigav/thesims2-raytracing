@@ -305,3 +305,40 @@ Verification (RTX 2070, release build unless noted; `artifacts/dxr-m6/`):
   above and `menu.cpp` already feeds the casters when `lotLight_.sunApart` is set. The scripted
   menu tour stays in the neighbourhood (no traced sun pass there), so the frame-level evidence
   above comes from the lot path; the menu lot view was not separately captured in this run.
+### 8.1 Follow-up (landed): normal validation in the sun history
+
+The sun pass now also binds the geometry pre-pass G-buffer (`t6`; the sun root signature grew an
+eleventh parameter, descriptor table 10, bound to `kSrvGbuf` when the G-buffer exists for the frame
+and `kSrvWhite` otherwise; `SunConstants.history.w` tells the shader which). The ray generator reads
+the oriented world normal at its pixel, turns it toward the camera and stores it octahedrally in the
+history's g/b channels (16-bit floats); pixels without a G-buffer normal (the raster-only passes, or
+a frame without a G-buffer) store `g = −1` as the sentinel. History is accepted only when the camera
+distance agrees **and** the stored normal agrees with the current one (`dot ≥ 0.99`, about 8°); a
+previous sentinel or a turned/different surface rejects and falls back to the raw sample. This closes
+the "distance-only validation" gap for the opaque/layered geometry the G-buffer covers. Motion vectors
+for moving casters are still open, as are the raster-only receivers.
+
+Verification (same RTX 2070, release build unless noted, `artifacts/dxr-m6/`):
+
+- Default lot `--renderer dxr`: `C0998A70…` unchanged. Default lot with `--gpu-debug` and
+  `--ambient-occlusion 1.4 --full-size-occlusion` (`p03c_lot_sun_ao_dbg.png`, log
+  `neots2-20261231-232952.log`): `FAD016FF…` unchanged, 1 sun frame, 1 AO frame, `0 debug errors,
+  0 debug warnings`. The single raw frame is unaffected by the extra G-buffer read and normal
+  packing.
+- Live lot with AO 1.4 full-size (`p03c_lot_live_sun_ao.png`, log `neots2-20261231-233013.log`):
+  264 frames presented, frame 1 sun 3.99 ms / AO 2.67 ms / total 11.90 ms, frame 180 sun 2.57 ms /
+  AO 2.22 ms / total 8.04 ms, `0 debug errors, 0 debug warnings` — the normal-validated history is
+  accepted across frames without breaking the temporal result.
+- Live lot with `--gpu-debug` (log `neots2-20261231-233035.log`): 6 frames presented under the
+  debug layer, no D3D12 messages, `0 debug errors, 0 debug warnings`, confirming the additional root
+  parameter, descriptor table and history writes validate on the GPU.
+
+Why the receivers are still open (evidence from the draw order): terrain, lot imposters, roads and
+the water sheet are drawn **after** the ray passes in `drawScene3D` (the geometry pre-pass and
+therefore depth, the G-buffer and both ray passes only see the opaque list plus pond/pool water).
+AO rays skip pixels without a G-buffer normal and the sun mask only covers geometry present in the
+depth buffer at ray time, so those raster-only passes currently receive neither. Giving them ray
+sun/AO requires entering them into the pre-ray visibility pass (terrain/road/imposter G-buffer and
+depth entries, plus native variants of their shaders that sample the sun mask/AO buffer), and a
+neighbourhood sun pass needs a lighting direction/light colour for the overview; that is the next
+P0.3 slice.
