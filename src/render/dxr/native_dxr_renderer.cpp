@@ -581,6 +581,9 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12StateObjectProperties> sunProps;
     ComPtr<ID3D12Resource> sunShaderTable;          // RayGen, Miss, SunHitGroup (64-byte records)
     ComPtr<ID3D12PipelineState> sceneDepthOnly;     // the opaque list's depth pre-pass (no render target)
+    ComPtr<ID3D12PipelineState> sceneDepthOnlySkinned;   // the same for skinned (Sim) primitives
+    ComPtr<ID3D12PipelineState> sceneGbufferSkinned;     // skinned G-buffer pre-pass with cut-outs/wall masks
+    ComPtr<ID3D12PipelineState> sceneGbufferSolidSkinned;  // skinned G-buffer pre-pass, solid materials
     ComPtr<ID3D12GraphicsCommandList4> list4;       // the frame list as a DXR-capable list
     ComPtr<ID3D12CommandAllocator> asAllocator;     // for caster BLAS batches (executed and waited)
     ComPtr<ID3D12GraphicsCommandList4> asList;
@@ -1587,6 +1590,76 @@ struct NativeDxrRenderer::Impl {
             hr = device->CreateGraphicsPipelineState(&gbufPso, IID_PPV_ARGS(&sceneGbufferSolid));
             if (FAILED(hr)) {
                 throw std::runtime_error("native dxr: creating the solid scene geometry pre-pass pipeline failed (" + hrText(hr) + ")");
+            }
+        }
+        // Skinned (Sim) variants of the depth and G-buffer pre-pass pipelines: dxr_skinned.vert poses
+        // the vertices exactly as the raster skinned scene pipelines do, so Sim pixels write their own
+        // depth, world normal and reflection flag. The reflection composite and AO then see the Sim
+        // surface instead of the background behind it.
+        {
+            const std::vector<std::uint8_t> skinnedVs = readFile(shaderFolder / "dxr_skinned.vert.dxil");
+            const std::vector<std::uint8_t> depthPs = readFile(shaderFolder / "dxr_depth.frag.dxil");
+            const std::vector<std::uint8_t> gbufferPs = readFile(shaderFolder / "dxr_gbuffer.frag.dxil");
+            const std::vector<std::uint8_t> gbufSolidPs = readFile(shaderFolder / "dxr_gbuffer_solid.frag.dxil");
+            if (skinnedVs.empty() || depthPs.empty() || gbufferPs.empty() || gbufSolidPs.empty()) {
+                throw std::runtime_error("native dxr: missing compiled shader for the skinned pre-pass pipelines");
+            }
+            const D3D12_INPUT_ELEMENT_DESC skinLayout[] = {
+                {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 44, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"TANGENT", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 56, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"JOINTS", 0, DXGI_FORMAT_R8G8B8A8_UINT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"WEIGHTS", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 4, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"MORPHVER", 0, DXGI_FORMAT_R32_UINT, 1, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"EYEUV", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            };
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC skinnedPre{};
+            skinnedPre.pRootSignature = sceneRootSignature.Get();
+            skinnedPre.VS = {skinnedVs.data(), skinnedVs.size()};
+            skinnedPre.SampleMask = UINT_MAX;
+            skinnedPre.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            skinnedPre.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            skinnedPre.RasterizerState.DepthClipEnable = TRUE;
+            skinnedPre.DepthStencilState.DepthEnable = TRUE;
+            skinnedPre.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            skinnedPre.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+            skinnedPre.InputLayout = {skinLayout, static_cast<UINT>(std::size(skinLayout))};
+            skinnedPre.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            skinnedPre.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            skinnedPre.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            skinnedPre.SampleDesc = {1, 0};
+            // Depth-only pre-pass.
+            skinnedPre.PS = {depthPs.data(), depthPs.size()};
+            skinnedPre.NumRenderTargets = 0;
+            hr = device->CreateGraphicsPipelineState(&skinnedPre, IID_PPV_ARGS(&sceneDepthOnlySkinned));
+            if (FAILED(hr)) {
+                throw std::runtime_error("native dxr: creating the skinned depth pre-pass pipeline failed (" + hrText(hr) + ")");
+            }
+            // G-buffer pre-pass: cut-out shader and solid shader.
+            skinnedPre.PS = {gbufferPs.data(), gbufferPs.size()};
+            skinnedPre.BlendState.RenderTarget[0].BlendEnable = FALSE;
+            skinnedPre.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+            skinnedPre.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+            skinnedPre.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+            skinnedPre.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+            skinnedPre.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+            skinnedPre.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            skinnedPre.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            skinnedPre.NumRenderTargets = 2;
+            skinnedPre.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            skinnedPre.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            hr = device->CreateGraphicsPipelineState(&skinnedPre, IID_PPV_ARGS(&sceneGbufferSkinned));
+            if (FAILED(hr)) {
+                throw std::runtime_error("native dxr: creating the skinned geometry pre-pass pipeline failed (" + hrText(hr) + ")");
+            }
+            skinnedPre.PS = {gbufSolidPs.data(), gbufSolidPs.size()};
+            hr = device->CreateGraphicsPipelineState(&skinnedPre, IID_PPV_ARGS(&sceneGbufferSolidSkinned));
+            if (FAILED(hr)) {
+                throw std::runtime_error("native dxr: creating the skinned solid geometry pre-pass pipeline failed (" + hrText(hr) + ")");
             }
         }
         // T14: water surfaces (dxr_water.frag / dxr_water_gbuffer.frag) on the scene vertex shader and
@@ -4070,44 +4143,79 @@ struct NativeDxrRenderer::Impl {
             cmd->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
         }
         cmd->SetGraphicsRootSignature(sceneRootSignature.Get());
-        cmd->SetPipelineState(gbuffer ? sceneGbuffer.Get() : sceneDepthOnly.Get());
+        // The skinned pre-pass pipelines read the same joint/morph table and vertex/skin streams as
+        // the skinned scene pipelines.
+        const bool skinBound = state.skinBuffer && state.skinView.SizeInBytes > 0 && jointGpuBuffer && jointGpuMapped;
+        if (skinBound) {
+            cmd->SetGraphicsRootShaderResourceView(7, jointGpuBuffer->GetGPUVirtualAddress());
+            cmd->SetGraphicsRootShaderResourceView(8, (state.morphBuffer ? state.morphBuffer : jointGpuBuffer)->GetGPUVirtualAddress());
+        }
         cmd->IASetVertexBuffers(0, 1, &state.vertexView);
         cmd->IASetIndexBuffer(&state.indexView);
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ID3D12PipelineState* boundPso = gbuffer ? sceneGbuffer.Get() : sceneDepthOnly.Get();
+        ID3D12PipelineState* boundPso = nullptr;
+        const auto setPrePso = [&](ID3D12PipelineState* pso) {
+            if (pso != boundPso) {
+                cmd->SetPipelineState(pso);
+                boundPso = pso;
+            }
+        };
+        bool skinnedVbBound = false;
         std::size_t index = 0;
         for (const Draw& d : opaque) {
             if (d.material && (d.material->pondWater || d.material->poolSurface || d.material->skirtSea)) {
                 continue;
             }
-            // P0 bug fix: skinned primitives are posed only by the skinned scene pipeline; the
-            // geometry pre-pass (and the ray passes that read its depth/G-buffer) uses the static
-            // vertex shader, so they stay out of it (and out of the ray scene) for now. Their draw
-            // constants still occupy their index in the upload list.
-            if (d.primitive->skinned) {
-                ++index;
-                continue;
-            }
-            if (gbuffer) {
-                // Materials with a wall mask or an alpha test need the shader that discards; the rest
-                // take the solid shader without texture reads (as the SDL AO pass splits solid/holes).
-                const DxrMaterial& mat =
-                    *reinterpret_cast<const DxrMaterial*>(drawConstantsMapped + static_cast<std::size_t>(index) * kDrawConstantStride + kMaterialOffset);
-                const bool holes = mat.wallMask[0] > 0.5f || mat.extra[3] > 0.0f;
-                ID3D12PipelineState* const pso = holes ? sceneGbuffer.Get() : sceneGbufferSolid.Get();
-                if (pso != boundPso) {
-                    cmd->SetPipelineState(pso);
-                    boundPso = pso;
+            const bool skinned = d.primitive->skinned && skinBound;
+            const UINT64 base = drawConstants->GetGPUVirtualAddress() + static_cast<std::size_t>(index) * kDrawConstantStride;
+            if (skinned) {
+                ID3D12PipelineState* pso;
+                if (gbuffer) {
+                    const DxrMaterial& mat = *reinterpret_cast<const DxrMaterial*>(drawConstantsMapped + static_cast<std::size_t>(index) * kDrawConstantStride + kMaterialOffset);
+                    const bool holes = mat.wallMask[0] > 0.5f || mat.extra[3] > 0.0f;
+                    pso = holes ? sceneGbufferSkinned.Get() : sceneGbufferSolidSkinned.Get();
+                } else {
+                    pso = sceneDepthOnlySkinned.Get();
                 }
+                setPrePso(pso);
+                const UINT64 vertexOffset = static_cast<UINT64>(d.primitive->firstVertex) * kVertexStride;
+                const D3D12_VERTEX_BUFFER_VIEW streams[2] = {
+                    {state.vertexView.BufferLocation + vertexOffset, state.vertexView.SizeInBytes - static_cast<UINT>(vertexOffset), kVertexStride},
+                    {state.skinView.BufferLocation + d.primitive->firstSkin, state.skinView.SizeInBytes - d.primitive->firstSkin, kSkinBytes},
+                };
+                cmd->IASetVertexBuffers(0, 2, streams);
+                skinnedVbBound = true;
+                cmd->SetGraphicsRootConstantBufferView(0, base);
+                cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
+                cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw));
+                cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(drawSamplers[index]));
+                cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw + 3));
+                cmd->DrawIndexedInstanced(d.count(), 1, d.firstIndex(), 0, 0);
+            } else {
+                if (skinnedVbBound) {
+                    cmd->IASetVertexBuffers(0, 1, &state.vertexView);
+                    skinnedVbBound = false;
+                }
+                if (gbuffer) {
+                    // Materials with a wall mask or an alpha test need the shader that discards; the rest
+                    // take the solid shader without texture reads (as the SDL AO pass splits solid/holes).
+                    const DxrMaterial& mat = *reinterpret_cast<const DxrMaterial*>(drawConstantsMapped + static_cast<std::size_t>(index) * kDrawConstantStride + kMaterialOffset);
+                    const bool holes = mat.wallMask[0] > 0.5f || mat.extra[3] > 0.0f;
+                    setPrePso(holes ? sceneGbuffer.Get() : sceneGbufferSolid.Get());
+                } else {
+                    setPrePso(sceneDepthOnly.Get());
+                }
+                cmd->SetGraphicsRootConstantBufferView(0, base);
+                cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
+                cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw));
+                cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(drawSamplers[index]));
+                cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw + 3));
+                cmd->DrawIndexedInstanced(d.count(), 1, d.firstIndex(), d.primitive->firstVertex, 0);
             }
-            const UINT64 base = drawConstants->GetGPUVirtualAddress() + static_cast<UINT64>(index) * kDrawConstantStride;
-            cmd->SetGraphicsRootConstantBufferView(0, base);
-            cmd->SetGraphicsRootConstantBufferView(1, base + kMaterialOffset);
-            cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw));
-            cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(drawSamplers[index]));
-            cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvDynamicBase + static_cast<UINT>(index) * kSrvPerDraw + 3));
-            cmd->DrawIndexedInstanced(d.count(), 1, d.firstIndex(), d.primitive->firstVertex, 0);
             ++index;
+        }
+        if (skinnedVbBound) {
+            cmd->IASetVertexBuffers(0, 1, &state.vertexView);
         }
         // T14: the water surfaces into the G-buffer, right after the opaque geometry: depth test
         // against the opaque depth (the water surface is nearer than the pool floor it covers), no
@@ -5022,7 +5130,9 @@ struct NativeDxrRenderer::Impl {
         {
             std::vector<int> wanted;
             for (const auto& m : scene.materials) {
-                if (m.alpha == scene::AlphaMode::Mask && m.image >= 0) {
+                // Masked base textures AND blended-hair textures: both are alpha-tested sun/AO casters
+                // (sunCasterUniforms gives blended hair a 0.5 cutoff), so both need cut-out slices.
+                if ((m.alpha == scene::AlphaMode::Mask || m.blendedHair) && m.image >= 0) {
                     wanted.push_back(m.image);
                 }
                 if (m.mask >= 0) {
@@ -5663,7 +5773,7 @@ struct NativeDxrRenderer::Impl {
         // pixels, so that needs a full rebuild.
         std::vector<int> wanted;
         for (const auto& material : scene.materials) {
-            if (material.alpha == scene::AlphaMode::Mask && material.image >= 0) {
+            if ((material.alpha == scene::AlphaMode::Mask || material.blendedHair) && material.image >= 0) {
                 wanted.push_back(material.image);
             }
             if (material.mask >= 0) {

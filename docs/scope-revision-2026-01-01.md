@@ -440,3 +440,33 @@ Verification (temporary hooks removed before commit; logs under `build/Release/l
 | Temporary swap hook forcing a refresh of the uploaded neighborhood terrain and of the lot terrain (`terr_swap2`, `neots2-20270101-175251.log`) | Neighborhood: `incremental surroundings refresh: terrain yes (5 layers, 98304 indices), roads 306 quads, water sheet 0 quads, 187 lot imposter parts (146 imposter textures) … generation surroundings 1`; lot: `terrain no … 93 lot imposter parts … (refresh #2)`. Both succeeded with geometry/images/static BLASes untouched, no D3D12 errors, no device loss. The hook toggled sea haze/reflection strength and one alpha byte. Water sheet was 0 quads in this neighborhood and was not separately exercised live. |
 | Temporary hook forcing vertex room exhaustion on a later live update (`comp_live3`, `neots2-20270101-175919.log`, `--gpu-debug`) | `geometry compaction #1: 1435 meshes repacked into 80.01 MB vertices + 6.62 MB indices (was 79.83 + 6.61 MB with dead ranges), skin … morph …; static BLASes rebuilt; images, cut-outs, terrain and surroundings untouched`; subsequent updates continued incrementally; no D3D12 errors, no device loss. The run had no replaced meshes before the forced trigger, so reclamation of a measured dead range was not separately observed; the live log shows the repack including the pending appended meshes. |
 | Live N002 lot 10, 1920×1080, unpaused high speed, 50 s, `--gpu-debug`, async uploads (`c3live2`, `neots2-20270101-181228.log`) | 6 incremental geometry updates applied, 1 first-terrain fallback; no D3D12 errors, no device loss, no upload-fence timeout. |
+
+## 14. Visual fixes — skinned pre-pass and shadow cut-outs (2027-01-01)
+
+- **Skinned Sim primitives now write depth and the G-buffer.** `Impl` creates three skinned pre-pass
+  pipelines (`sceneDepthOnlySkinned`, `sceneGbufferSkinned`, `sceneGbufferSolidSkinned`) from
+  `dxr_skinned.vert.dxil` + `dxr_depth.frag.dxil` / `dxr_gbuffer.frag.dxil` /
+  `dxr_gbuffer_solid.frag.dxil`. `recordPreSceneRays` no longer skips skinned draws: it binds the
+  joint/morph table (root SRV tables 7/8) and the vertex + skin streams with the primitive's own
+  offsets, exactly as the raster skinned scene pass does. Sim pixels therefore carry their own
+  depth, world normal and reflection flag into the reflection composite and AO, instead of leaving
+  the background surface's G-buffer under them (which made Sims look transparent in front of
+  mirrors, water and glossy floors).
+- **Shadow cut-outs include blended-hair casters.** `packScene` and `tryIncrementalGeometry` now add
+  base images of `blendedHair` materials to the cut-out image set (previously only `AlphaMode::Mask`
+  base images and wall masks). Sun caster uniforms already give blended hair a 0.5 alpha cutoff, so
+  those cards are now alpha-tested in sun rays instead of casting their whole rectangular card as an
+  opaque shadow. Other caster classes keep their existing behaviour (sun casters admit only Opaque,
+  Mask and blendedHair; other blended materials cast no shadow).
+- **New default-lot baseline.** Default lot 82 off-screen 1280×800 `--renderer dxr --gpu-debug`
+  (`simfix_shot.png`, `neots2-20270101-191509.log`): hash `3E92D4262FBDDB50BAECB7DFAD015FED6EBE9F5C937FCCB2C973196C85476149`
+  (changed from `EE930246…` because Sim pixels now write their own depth/G-buffer and shade against
+  their own AO/reflections), `0 debug errors, 0 debug warnings`, 2,097 BLAS, 3 skinned BLAS builds,
+  51 cut-out textures.
+- **Live check.** N002 lot 10, 1920×1080, 50 s, unpaused high speed, `--gpu-debug`
+  (`simfix_live`, `neots2-20270101-191542.log`): 4 incremental geometry updates applied, first
+  terrain fallback only; no D3D12 errors, no device loss, no upload-fence timeout.
+- **Caveat.** The cut-out widening covers the blended-hair caster gap in the code; if a rectangular
+  ground shadow still appears under a specific tree, that tree's leaf material is in another
+  category (for example a non-Mask, non-hair blended card that is not in the sun-caster list, or a
+  caster with cutoff zero) and its material flags need to be captured from the live scene.
