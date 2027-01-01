@@ -177,3 +177,38 @@ Verification at this point: default lot `--renderer dxr --gpu-debug`
 / 0 debug warnings, 7398-instance union TLAS, sun/reflection frames clean; sun + AO 1.4 full-size
 `--gpu-debug` (`m8a_lot_sunao_dbg.png`, log `neots2-20270101-131021.log`) gives `B4D4A5CD…`,
 1 sun / 1 reflection / 1 AO frame, `0 debug errors, 0 debug warnings`.
+
+## 7. M8-B implementation progress (started 2026-01-01)
+
+- **B1 — first pass landed (deformed ray positions):** CPU copies of each skinned primitive's
+  bind-pose positions and per-vertex skin stream (plus the morph deltas) are retained at scene
+  upload. Every frame `deformSkinnedPrimitive` applies the same morph deltas and weighted four-joint
+  matrices as `dxr_skinned.vert` for each visible skinned ray instance, writing model-space
+  positions into a persistent mapped `float3` upload buffer (`skinnedRayPositions`). Normals and
+  tangents are not yet written to a deformed buffer; ray-hit shading of skinned surfaces still
+  reads bind-pose normals from the original vertex stream (M8-D will consume deformed shading data).
+- **B2 — dynamic BLAS landed:** each `(instance, primitive)` owns a dynamic BLAS created with
+  `PREFER_FAST_BUILD | ALLOW_UPDATE` from the deformed position slice (stride 12, original index
+  buffer at `firstIndex`) and updated with `PERFORM_UPDATE` when its pose changes. Result and update
+  scratch buffers are persistent per key; the frame-list build/update is recorded before the TLAS
+  build and followed by a UAV barrier per BLAS. Static geometry keeps the existing immutable
+  `state.blas` cache; `prepareRayScene` no longer puts skinned primitives in the static build list.
+  Dynamic build/update counters are logged in the ray summary.
+- **B3 — pose revisions landed (first pass):** `poseHashForInstance` hashes an instance's joint
+  matrices and morph weights independently of its model transform; the TLAS signature mixes each
+  skinned instance's pose hash and BLAS address, so the TLAS rebuilds when a pose changes and is
+  reused when nothing moved. Still to do: split TLAS into static/deforming ranges or update only
+  dirty instances, and track canopy/swing/non-skinned animated objects.
+- **B4 — included in the ray world:** skinned draws appear in both the GI list and (where the frame
+  planner includes them) the sun-caster list; both copies reference the posed dynamic BLAS, so sun
+  shadows, AO and reflection rays now see the posed geometry instead of bind-pose or missing
+  triangles.
+
+Verification so far: default lot `--renderer dxr --gpu-debug` (`artifacts/dxr-m6/m8b_lot_dbg.png`,
+log `neots2-20270101-132256.log`): unchanged baseline `EE930246…`, 0 debug errors / 0 warnings,
+static BLAS 2097, union TLAS 7398 instances. Live lot at 1280×800 with AO 1.4 full-size
+(`m8b_lot_live.png`, log `neots2-20270101-132359.log`): 116 frames presented, 6 skinned BLAS
+builds, 0 skinned BLAS updates, 0 debug errors / 0 warnings — the static-pose lot did not change
+joints during this run, so the PERFORM_UPDATE path is implemented but still needs validation in a
+live animated household. Sun/AO/reflection screenshots of an animated Sim are still to be captured;
+the exact mirror/tree play-test views remain to be recorded under A3.
