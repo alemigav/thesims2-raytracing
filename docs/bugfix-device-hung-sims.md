@@ -102,5 +102,7 @@ Repro script and logs are local artefacts (`artifacts/repro.ps1`, `artifacts/rep
 - The coalescing layer began as a crash/stall mitigation. M8-C/C2 has since added the incremental
   path behind it (reserved geometry buffers, dirty-only mesh/image/cut-out uploads, resource
   generations, in-place mesh replacement; see `docs/scope-revision-2026-01-01.md` §9 and §11).
-  `setSurroundings` still uses the full rebuild fallback; C3 (async uploads) and C4 (frame ring)
-  remain open.
+  `setSurroundings` now refreshes terrain/roads/water sheet/imposters incrementally and C3 async
+  uploads are implemented (see `docs/scope-revision-2026-01-01.md` §13); C4 (frame ring) remains
+  open, and a single-frame Present-deferral experiment was reverted after intermittent device
+  hangs under `--gpu-debug`.

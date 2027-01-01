@@ -311,14 +311,21 @@ the exact mirror/tree play-test views remain to be recorded under A3.
     `appearanceGeneration` increment with incremental updates; diagnostics count applied updates and
     fallbacks. The log line is `dxr: incremental geometry update: +N meshes, M replaced; … generation
     geometry X mesh Y appearance Z (update #K)`; a fallback logs why.
-  - Still open (C1 remainder/C2 follow-up): terrain paints, roads or the water sheet changing in
-    `setSurroundings` still need a full rebuild; replaced meshes leave dead ranges until a full
-    rebuild compacts them (or reserved room runs out and triggers that rebuild); material-only
-    changes still rely on the existing `addMaterials` copy path.
-- **C3 — not started:** uploads are still synchronous (`uploadTextures`/`uploadBuffer` wait on their
-  own command lists); no asynchronous upload queue.
-- **C4 — not started:** single frame allocator/list with `waitForGpu()` after every Present; the
-  3-frame resource ring/fences are not implemented.
+  - Closed in §13: terrain paints, roads and the water sheet are refreshed incrementally by
+    `setSurroundings` (`packTerrainData`/`uploadTerrainData`), and dead ranges from replaced meshes
+    are dropped by a geometry-only compaction (`compactGeometry`) when the reserved room runs out.
+    Material-only changes still rely on the existing `addMaterials` copy path.
+- **C3 — implemented (§13):** asynchronous upload queue. `uploadBuffer`, `uploadTextures` and
+  `appendBuffer` record their copies on a 4-slot ring of dedicated allocators/lists and return
+  without waiting for the copies; staging buffers are retired by the upload fence. Uploads execute
+  on the same direct queue, ordered ahead of the next frame, and wait only for the most recently
+  presented frame to finish before touching live resources. The explicit `onAllocator`/`onList`
+  path used during renderer init stays synchronous.
+- **C4 — still open:** one frame allocator/list and a single set of per-frame render/upload
+  resources; `waitForGpu()` still runs after every Present, so only one frame is in flight. The
+  3-frame resource ring/fences are not implemented. A single-frame deferral experiment (waiting at
+  the start of the next Present instead of after the current one) produced intermittent
+  `DXGI_ERROR_DEVICE_HUNG` during lot load under `--gpu-debug` and was reverted.
 
 Verification: rebuilt cleanly; default lot `--renderer dxr --gpu-debug` (`artifacts/dxr-m6/m8c_lot_dbg.png`,
 log `neots2-20270101-134006.log`) keeps baseline `EE930246…`, 0 debug errors / 0 debug warnings,
@@ -388,5 +395,48 @@ Verification (local):
 
 The test hook was removed before commit. A real UI margin change (`Game::showMargin`) was not
 scripted in this pass; it calls the same `setSurroundings(lot_)` path the hook exercised.
-Remaining: terrain paint/road/water-sheet changes still take the full rebuild path, dead ranges are
-compacted by a full rebuild, then C4 (frame resource ring/fences) and C3 (asynchronous uploads).
+Terrain paint/road/water-sheet refresh, dead-range compaction and C3 followed in §13; C4 remains open.
+
+## 13. M8-C — full terrain refresh, geometry compaction, async uploads (2027-01-01)
+
+Implemented in `src/render/dxr/native_dxr_renderer.cpp`:
+
+- **Terrain/surroundings refresh (C1 remainder).** The terrain block of `packScene` and the
+  terrain/road/imposter/water-sheet block of `ensureSceneUploaded` were extracted into
+  `Impl::packTerrainData` and `Impl::uploadTerrainData`, shared by the full pack/upload and by
+  `Impl::refreshSurroundings`. A `setSurroundings` call on the same terrain object now waits for the
+  GPU, drops the old terrain/road/imposter/water-sheet buffers, textures and BLASes, repacks and
+  uploads all of it (paints, alphas, cells, light map, gradient, road quads and textures, imposters,
+  water sheet and its tint/strength, terrain uniforms), rewrites the terrain/road static SRVs,
+  bumps `surroundingsGeneration`, invalidates the TLAS and logs `dxr: incremental surroundings
+  refresh: terrain … roads … water sheet … lot imposter parts …`. Mesh geometry buffers, images,
+  static mesh BLASes and skinned ray state stay untouched. Remaining fallbacks: different terrain
+  object, changed mesh/image/env-cube counts, GPU wait or upload failure.
+- **Geometry-only compaction.** When an incremental update fails with `reserved geometry buffer
+  room exhausted`, `Impl::compactGeometry` repacks every live mesh into new vertex/index/skin/morph
+  buffers with fresh reserved slack, drops the old buffers (dead ranges included), rebuilds the
+  skinned CPU copies and static caster BLASes, resets the dynamic skinned BLAS slots, invalidates
+  the TLAS and logs `dxr: geometry compaction #N: … (was … with dead ranges) …`. It applies only
+  while images, env cubes and the terrain object are unchanged; otherwise the full rebuild runs.
+  `updateSceneGeometry` counts a successful compaction instead of a fallback.
+- **Async upload queue (C3).** Uploads now use `Impl::UploadSlot` × 4 (dedicated direct command
+  allocators/lists), a dedicated `uploadFence`/`uploadEvent` and a deferred `uploadStaging` list
+  retired by fence value. `uploadBuffer`, `uploadTextures` (default path) and `appendBuffer` submit
+  and return; copies are ordered before the next frame on the direct queue. They wait only for
+  `lastPresentedFence` (the most recently presented frame) before touching live resources.
+  Diagnostics counter `uploadsQueued` exists in `Impl`; the explicit `onAllocator`/`onList` upload
+  path used during init stays synchronous.
+- **C4 (frame ring) not done.** Present still signals the frame fence and calls `waitForGpu()`
+  right after Present. Deferring that wait to the next Present was tried and reverted: with
+  `--gpu-debug` two of three live runs hit `nvlddmkm` 153 and `DXGI_ERROR_DEVICE_HUNG` during lot
+  load (`neots2-20270101-180636.log`, `neots2-20270101-181025.log`). A real multi-frame ring needs
+  per-slot copies of the mapped upload buffers, descriptor heaps and every GPU render target.
+
+Verification (temporary hooks removed before commit; logs under `build/Release/logs/`):
+
+| Run | Result |
+| --- | --- |
+| Default lot 82 off-screen, `--renderer dxr --gpu-debug`, 1280×800 after C3/compaction (`c3shot.png`, `neots2-20270101-180409.log`) | Hash `EE930246…` unchanged, `0 debug errors, 0 debug warnings`. |
+| Temporary swap hook forcing a refresh of the uploaded neighborhood terrain and of the lot terrain (`terr_swap2`, `neots2-20270101-175251.log`) | Neighborhood: `incremental surroundings refresh: terrain yes (5 layers, 98304 indices), roads 306 quads, water sheet 0 quads, 187 lot imposter parts (146 imposter textures) … generation surroundings 1`; lot: `terrain no … 93 lot imposter parts … (refresh #2)`. Both succeeded with geometry/images/static BLASes untouched, no D3D12 errors, no device loss. The hook toggled sea haze/reflection strength and one alpha byte. Water sheet was 0 quads in this neighborhood and was not separately exercised live. |
+| Temporary hook forcing vertex room exhaustion on a later live update (`comp_live3`, `neots2-20270101-175919.log`, `--gpu-debug`) | `geometry compaction #1: 1435 meshes repacked into 80.01 MB vertices + 6.62 MB indices (was 79.83 + 6.61 MB with dead ranges), skin … morph …; static BLASes rebuilt; images, cut-outs, terrain and surroundings untouched`; subsequent updates continued incrementally; no D3D12 errors, no device loss. The run had no replaced meshes before the forced trigger, so reclamation of a measured dead range was not separately observed; the live log shows the repack including the pending appended meshes. |
+| Live N002 lot 10, 1920×1080, unpaused high speed, 50 s, `--gpu-debug`, async uploads (`c3live2`, `neots2-20270101-181228.log`) | 6 incremental geometry updates applied, 1 first-terrain fallback; no D3D12 errors, no device loss, no upload-fence timeout. |

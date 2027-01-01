@@ -486,6 +486,27 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12Fence> fence;
     HANDLE fenceEvent = nullptr;
     UINT64 fenceValue = 0;
+    // M8-C/C3: asynchronous upload queue. Uploads are recorded on their own ring of command
+    // allocators/lists and executed on the same direct queue ahead of the next frame; the CPU does
+    // not wait for them. Staging buffers are retired by the upload fence once the GPU copied them.
+    struct UploadSlot {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        UINT64 fenceValue = 0;
+    };
+    static constexpr UINT kUploadSlots = 4;
+    UploadSlot uploadSlots[kUploadSlots];
+    UINT uploadSlotNext = 0;
+    ComPtr<ID3D12Fence> uploadFence;
+    HANDLE uploadEvent = nullptr;
+    UINT64 uploadFenceValue = 0;
+    struct UploadStaging {
+        UINT64 fenceValue = 0;
+        ComPtr<ID3D12Resource> resource;
+    };
+    std::vector<UploadStaging> uploadStaging;
+    UINT64 uploadsQueued = 0;
+    UINT64 lastPresentedFence = 0;  // main-fence value signalled for the most recent Present
     ComPtr<IDXGISwapChain4> swapchain;
     ComPtr<ID3D12DescriptorHeap> rtvHeap;          // the swapchain's two back buffers
     ComPtr<ID3D12DescriptorHeap> offscreenHeap;    // one descriptor, reused by each off-screen draw
@@ -2076,6 +2097,114 @@ struct NativeDxrRenderer::Impl {
         return out;
     }
 
+    // M8-C/C3: makes the upload queue's fence, event and slot ring on first use.
+    bool ensureUploadQueue() {
+        if (uploadFence) {
+            return true;
+        }
+        if (device == nullptr || queue == nullptr) {
+            return false;
+        }
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&uploadFence)))) {
+            uploadFence.Reset();
+            return false;
+        }
+        uploadEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (uploadEvent == nullptr) {
+            uploadFence.Reset();
+            return false;
+        }
+        for (UploadSlot& slot : uploadSlots) {
+            if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator))) ||
+                FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr, IID_PPV_ARGS(&slot.list))) ||
+                FAILED(slot.list->Close())) {
+                diag::error("dxr: making the asynchronous upload queue failed");
+                uploadFence.Reset();
+                return false;
+            }
+        }
+        uploadSlotNext = 0;
+        uploadFenceValue = 0;
+        return true;
+    }
+
+    // Releases the staging buffers whose upload fence value the GPU has passed.
+    void retireUploadStaging() {
+        if (uploadStaging.empty() || !uploadFence) {
+            return;
+        }
+        const UINT64 done = uploadFence->GetCompletedValue();
+        for (std::size_t i = 0; i < uploadStaging.size();) {
+            if (uploadStaging[i].fenceValue <= done) {
+                uploadStaging[i] = std::move(uploadStaging.back());
+                uploadStaging.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    // Waits until the frame most recently presented has finished on the GPU (the upload queue may
+    // still hold earlier uploads; they are ordered before the next frame on the same queue).
+    bool waitForPresentedFrames() {
+        if (lost || device == nullptr || queue == nullptr || fence == nullptr) {
+            return false;
+        }
+        const UINT64 value = lastPresentedFence;
+        if (value == 0 || fence->GetCompletedValue() >= value) {
+            return true;
+        }
+        if (FAILED(fence->SetEventOnCompletion(value, fenceEvent))) {
+            return false;
+        }
+        if (WaitForSingleObject(fenceEvent, 20000) != WAIT_OBJECT_0) {
+            diag::error("dxr: timed out waiting for the GPU fence");
+            return false;
+        }
+        return true;
+    }
+
+    // Takes the next upload slot, waiting for its previous submission only if the GPU has not
+    // reached it yet, and resets its allocator and list for a new batch of copies.
+    UploadSlot* beginUploadSlot() {
+        if (!ensureUploadQueue()) {
+            return nullptr;
+        }
+        retireUploadStaging();
+        UploadSlot& slot = uploadSlots[uploadSlotNext];
+        uploadSlotNext = (uploadSlotNext + 1) % kUploadSlots;
+        if (slot.fenceValue != 0 && uploadFence->GetCompletedValue() < slot.fenceValue) {
+            if (FAILED(uploadFence->SetEventOnCompletion(slot.fenceValue, uploadEvent))) {
+                return nullptr;
+            }
+            if (WaitForSingleObject(uploadEvent, 20000) != WAIT_OBJECT_0) {
+                diag::error("dxr: timed out waiting for the upload queue fence");
+                return nullptr;
+            }
+        }
+        if (FAILED(slot.allocator->Reset()) || FAILED(slot.list->Reset(slot.allocator.Get(), nullptr))) {
+            return nullptr;
+        }
+        return &slot;
+    }
+
+    // Closes and submits the slot's list on the direct queue (ordered before the next frame) and
+    // signals the upload fence for it. The CPU does not wait for the copies to complete.
+    bool submitUploadSlot(UploadSlot& slot) {
+        if (FAILED(slot.list->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[] = {slot.list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        ++uploadFenceValue;
+        if (FAILED(queue->Signal(uploadFence.Get(), uploadFenceValue))) {
+            return false;
+        }
+        slot.fenceValue = uploadFenceValue;
+        ++uploadsQueued;
+        return true;
+    }
+
     // Uploads every job through one staging buffer and one command list (rows are copied into the
     // copyable footprint), leaving every texture in PIXEL_SHADER_RESOURCE.
     bool uploadTextures(std::vector<TextureJob>& jobs, ID3D12CommandAllocator* onAllocator = nullptr,
@@ -2083,7 +2212,8 @@ struct NativeDxrRenderer::Impl {
         if (jobs.empty()) {
             return true;
         }
-        if (!waitForGpu()) {
+        const bool async = onAllocator == nullptr && onList == nullptr;
+        if (!(async ? waitForPresentedFrames() : waitForGpu())) {
             return false;
         }
         std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(jobs.size());
@@ -2135,7 +2265,15 @@ struct NativeDxrRenderer::Impl {
         staging->Unmap(0, nullptr);
         ID3D12CommandAllocator* useAllocator = onAllocator != nullptr ? onAllocator : allocator.Get();
         ID3D12GraphicsCommandList* cmd = onList != nullptr ? onList : list.Get();
-        if (FAILED(useAllocator->Reset()) || FAILED(cmd->Reset(useAllocator, nullptr))) {
+        UploadSlot* slot = nullptr;
+        if (async) {
+            slot = beginUploadSlot();
+            if (slot == nullptr) {
+                return false;
+            }
+            useAllocator = slot->allocator.Get();
+            cmd = slot->list.Get();
+        } else if (FAILED(useAllocator->Reset()) || FAILED(cmd->Reset(useAllocator, nullptr))) {
             return false;
         }
         for (const TextureJob& job : jobs) {
@@ -2156,6 +2294,14 @@ struct NativeDxrRenderer::Impl {
         }
         for (const TextureJob& job : jobs) {
             transition(cmd, job.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, job.subresource);
+        }
+        if (async) {
+            if (!submitUploadSlot(*slot)) {
+                diag::error("dxr: submitting a texture upload command list failed");
+                return false;
+            }
+            uploadStaging.push_back({slot->fenceValue, staging});
+            return true;
         }
         if (FAILED(cmd->Close())) {
             diag::error("dxr: closing a texture upload command list failed");
@@ -4471,7 +4617,7 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12Resource> uploadBuffer(const void* data, std::size_t bytes, D3D12_RESOURCE_STATES after, const char* what,
                                         std::size_t capacity = 0) {
         ComPtr<ID3D12Resource> out;
-        if (bytes == 0 || !waitForGpu()) {
+        if (bytes == 0 || !waitForPresentedFrames()) {
             return out;
         }
         D3D12_HEAP_PROPERTIES defaultHeap{};
@@ -4517,26 +4663,24 @@ struct NativeDxrRenderer::Impl {
         }
         std::memcpy(mapped, data, bytes);
         staging->Unmap(0, nullptr);
-        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) {
+        UploadSlot* slot = beginUploadSlot();
+        if (slot == nullptr) {
             if (!lost) {
-                diag::error("dxr: resetting the command list for an upload failed");
+                diag::error(std::format("dxr: no upload slot for the {}", what));
             }
             return {};
         }
-        transition(list.Get(), out.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(out.Get(), 0, staging.Get(), 0, bytes);
-        transition(list.Get(), out.Get(), D3D12_RESOURCE_STATE_COPY_DEST, after);
-        if (FAILED(list->Close())) {
+        ID3D12GraphicsCommandList* cmd = slot->list.Get();
+        transition(cmd, out.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyBufferRegion(out.Get(), 0, staging.Get(), 0, bytes);
+        transition(cmd, out.Get(), D3D12_RESOURCE_STATE_COPY_DEST, after);
+        if (!submitUploadSlot(*slot)) {
             if (!lost) {
-                diag::error(std::format("dxr: closing the upload command list for the {} failed", what));
+                diag::error(std::format("dxr: submitting the upload command list for the {} failed", what));
             }
             return {};
         }
-        ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1, lists);
-        if (!waitForGpu()) {
-            return {};
-        }
+        uploadStaging.push_back({slot->fenceValue, staging});
         return out;
     }
 
@@ -5336,7 +5480,7 @@ struct NativeDxrRenderer::Impl {
         if (bytes == 0) {
             return true;
         }
-        if (buffer == nullptr || data == nullptr || !waitForGpu()) {
+        if (buffer == nullptr || data == nullptr || !waitForPresentedFrames()) {
             return false;
         }
         ComPtr<ID3D12Resource> staging;
@@ -5352,18 +5496,19 @@ struct NativeDxrRenderer::Impl {
         }
         std::memcpy(mapped, data, bytes);
         staging->Unmap(0, nullptr);
-        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) {
+        UploadSlot* slot = beginUploadSlot();
+        if (slot == nullptr) {
             return false;
         }
-        transition(list.Get(), buffer, state, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(buffer, offset, staging.Get(), 0, bytes);
-        transition(list.Get(), buffer, D3D12_RESOURCE_STATE_COPY_DEST, state);
-        if (FAILED(list->Close())) {
+        ID3D12GraphicsCommandList* cmd = slot->list.Get();
+        transition(cmd, buffer, state, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyBufferRegion(buffer, offset, staging.Get(), 0, bytes);
+        transition(cmd, buffer, D3D12_RESOURCE_STATE_COPY_DEST, state);
+        if (!submitUploadSlot(*slot)) {
             return false;
         }
-        ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1, lists);
-        return waitForGpu() && checkRemoved("after a geometry append");
+        uploadStaging.push_back({slot->fenceValue, staging});
+        return true;
     }
 
     // Tries to apply the scene's mesh growth and replacements (and any new images) without
@@ -6950,6 +7095,7 @@ struct NativeDxrRenderer::Impl {
                 return false;
             }
         }
+        retireUploadStaging();
         return true;
     }
 
@@ -7038,6 +7184,13 @@ struct NativeDxrRenderer::Impl {
         }
         const UINT syncInterval = waitForScreen ? 1 : 0;
         const UINT flags = waitForScreen ? 0 : DXGI_PRESENT_ALLOW_TEARING;
+        // The frame's fence value is signalled after the frame list (and every earlier upload) so
+        // the asynchronous upload queue knows which work may still touch live scene resources.
+        ++fenceValue;
+        if (FAILED(queue->Signal(fence.Get(), fenceValue))) {
+            return false;
+        }
+        lastPresentedFence = fenceValue;
         const HRESULT hr = swapchain->Present(syncInterval, flags);
         if (FAILED(hr)) {
             diag::error(std::format("dxr: Present failed ({})", hrText(hr)));
