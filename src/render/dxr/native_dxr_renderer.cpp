@@ -303,6 +303,14 @@ struct NativeDxrRenderer::SceneState {
     D3D12_VERTEX_BUFFER_VIEW skinView{};
     D3D12_INDEX_BUFFER_VIEW indexView{};
     std::uint64_t skinBytes = 0, morphBytes = 0;
+    // M8-B: CPU copies of the skinned primitives' positions/skin stream and the morph deltas, kept
+    // after upload so the per-frame deformation into the ray-tracing position buffer can be done.
+    struct SkinnedPrimCpu {
+        std::vector<float> positions;      // 3 floats per vertex, MeshPack model space (bind pose)
+        std::vector<std::uint8_t> skin;    // kSkinBytes per vertex
+    };
+    std::unordered_map<const GpuPrimitive*, SkinnedPrimCpu> skinnedCpu;
+    std::vector<float> morphCpu;
     std::size_t primitives = 0;
     std::size_t triangles = 0;
     bool uploaded = false;
@@ -474,6 +482,35 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12Resource> jointGpuBuffer;                  // mapped upload of RendererState::jointData_ (joints + morph weights)
     float* jointGpuMapped = nullptr;
     std::size_t jointGpuBytes = 0;
+
+    // M8-B: dynamic ray geometry for animated (skinned) instances. The per-frame CPU deformation
+    // writes model-space positions into mapped slices; each (instance, primitive) owns a dynamic
+    // BLAS created with ALLOW_UPDATE and updated with PERFORM_UPDATE while its pose revision changes.
+    struct SkinnedKey {
+        const GpuPrimitive* primitive = nullptr;
+        const scene::Instance* instance = nullptr;
+        bool operator==(const SkinnedKey& o) const { return primitive == o.primitive && instance == o.instance; }
+    };
+    struct SkinnedKeyHash {
+        std::size_t operator()(const SkinnedKey& k) const {
+            return std::hash<const void*>{}(k.primitive) ^ (std::hash<const void*>{}(k.instance) * 1099511628211ull);
+        }
+    };
+    struct DynamicBlas {
+        ComPtr<ID3D12Resource> result;
+        ComPtr<ID3D12Resource> scratch;
+        UINT64 address = 0;
+        UINT64 poseHash = 0;
+        std::uint32_t vertexSlot = 0;  // in vertices (float3 stride 12) in skinnedRayPositions
+        std::uint32_t vertexCount = 0;
+        bool valid = false;
+    };
+    std::unordered_map<SkinnedKey, DynamicBlas, SkinnedKeyHash> skinnedBlas;
+    ComPtr<ID3D12Resource> skinnedRayPositions;   // mapped upload: model-space float3 per skinned ray vertex
+    float* skinnedRayPositionsMapped = nullptr;
+    std::size_t skinnedRayPositionBytes = 0;
+    std::uint32_t nextSkinnedVertexSlot = 0;
+    std::uint64_t skinnedBlasBuilds = 0, skinnedBlasUpdates = 0;
     ComPtr<ID3D12Resource> windowDepth;            // the swapchain-sized depth buffer (reversed-Z, D32)
     UINT windowDepthWidth = 0, windowDepthHeight = 0;
     ComPtr<ID3D12Resource> drawConstants;          // mapped upload buffer: one stride of constants per draw
@@ -3176,6 +3213,193 @@ struct NativeDxrRenderer::Impl {
         }
     }
 
+    // ---- M8-B: animated (skinned) ray geometry ------------------------------------------------
+    static constexpr UINT64 kFnvOffset = 1469598103934665603ull;
+    static constexpr UINT64 kFnvPrime = 1099511628211ull;
+    static void fnvMix(std::uint64_t& h, const void* data, std::size_t bytes) {
+        const auto* b = static_cast<const unsigned char*>(data);
+        for (std::size_t k = 0; k < bytes; ++k) {
+            h ^= b[k];
+            h *= kFnvPrime;
+        }
+    }
+    // Pose/morph revision hash of one skinned instance: its joint matrices and morph weights,
+    // independent of its model transform (which the TLAS signature already tracks).
+    std::uint64_t poseHashForInstance(const NativeDxrRenderer& r, std::size_t instance) const {
+        if (instance >= r.jointBase_.size() || r.jointBase_[instance] < 0) {
+            return 0;
+        }
+        std::uint64_t h = kFnvOffset;
+        const int base = r.jointBase_[instance];
+        const int count = instance < r.jointCount_.size() ? r.jointCount_[instance] : 0;
+        const std::uint32_t morphRow = r.morphRow(instance);
+        fnvMix(h, &base, sizeof base);
+        fnvMix(h, &count, sizeof count);
+        fnvMix(h, &morphRow, sizeof morphRow);
+        const std::size_t first = static_cast<std::size_t>(base) * 12;
+        const std::size_t floats = static_cast<std::size_t>(std::max(count, 0)) * 12;
+        if (first + floats <= r.jointData_.size()) {
+            fnvMix(h, r.jointData_.data() + first, floats * sizeof(float));
+        }
+        if (morphRow != 0xFFFFFFFFu) {
+            const std::size_t mfirst = static_cast<std::size_t>(morphRow) * 4;
+            if (mfirst < r.jointData_.size()) {
+                const std::size_t mfloats = std::min<std::size_t>(256, r.jointData_.size() - mfirst);
+                fnvMix(h, r.jointData_.data() + mfirst, mfloats * sizeof(float));
+            }
+        }
+        return h;
+    }
+    // Deforms one skinned primitive's bind-pose positions into model space exactly as
+    // dxr_skinned.vert does (morph deltas, then four weighted joint matrices).
+    bool deformSkinnedPrimitive(const NativeDxrRenderer& r, const Draw& d, float* out) const {
+        SceneState& state = *r.scene_;
+        const auto cpuIt = state.skinnedCpu.find(d.primitive);
+        if (cpuIt == state.skinnedCpu.end()) {
+            return false;
+        }
+        const SceneState::SkinnedPrimCpu& cpu = cpuIt->second;
+        if (d.instance < r.instances_.data() || d.instance >= r.instances_.data() + r.instances_.size()) {
+            return false;
+        }
+        const std::size_t inst = static_cast<std::size_t>(d.instance - r.instances_.data());
+        if (inst >= r.jointBase_.size() || r.jointBase_[inst] < 0) {
+            return false;
+        }
+        const int jointBase = r.jointBase_[inst];
+        const int jointCount = inst < r.jointCount_.size() ? r.jointCount_[inst] : 0;
+        const std::uint32_t morphRow = r.morphRow(inst);
+        const float* jd = r.jointData_.data();
+        const std::size_t jdSize = r.jointData_.size();
+        const float* morphs = state.morphCpu.data();
+        const std::size_t morphFloats = state.morphCpu.size();
+        const std::uint32_t vertexCount = d.primitive->vertices;
+        for (std::uint32_t v = 0; v < vertexCount; ++v) {
+            float px = cpu.positions[static_cast<std::size_t>(v) * 3 + 0];
+            float py = cpu.positions[static_cast<std::size_t>(v) * 3 + 1];
+            float pz = cpu.positions[static_cast<std::size_t>(v) * 3 + 2];
+            const std::uint8_t* sk = (static_cast<std::size_t>(v) + 1) * kSkinBytes <= cpu.skin.size() ? &cpu.skin[static_cast<std::size_t>(v) * kSkinBytes] : nullptr;
+            if (sk != nullptr && morphs != nullptr && morphRow != 0xFFFFFFFFu) {
+                std::uint32_t mv = 0;
+                std::memcpy(&mv, sk + 20, sizeof mv);
+                if (mv != kNoMorphVertex && static_cast<std::size_t>(mv) * kMorphVertexFloats + kMorphVertexFloats <= morphFloats) {
+                    const std::size_t row = static_cast<std::size_t>(mv) * kMorphVertexFloats;
+                    for (std::uint32_t s = 0; s < scene::Primitive::kMorphStreams; ++s) {
+                        const float* move = morphs + row + s * 4;
+                        const std::uint32_t morph = static_cast<std::uint32_t>(move[3]);
+                        const std::size_t wi = static_cast<std::size_t>(morphRow) * 4 + morph;
+                        const float w = wi < jdSize ? jd[wi] : 0.0f;
+                        px += w * move[0];
+                        py += w * move[1];
+                        pz += w * move[2];
+                    }
+                }
+            }
+            float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+            bool posed = false;
+            if (sk != nullptr) {
+                float wt[4];
+                std::memcpy(wt, sk + 4, sizeof wt);
+                for (int k = 0; k < 4; ++k) {
+                    const std::uint8_t j = sk[k];
+                    if (j == 255 || wt[k] <= 0.0f || j >= jointCount) {
+                        continue;
+                    }
+                    const std::size_t row = static_cast<std::size_t>(jointBase + j) * 12;
+                    if (row + 11 >= jdSize) {
+                        continue;
+                    }
+                    const float* m = jd + row;
+                    const float w = wt[k];
+                    ox += w * (m[0] * px + m[1] * py + m[2] * pz + m[3]);
+                    oy += w * (m[4] * px + m[5] * py + m[6] * pz + m[7]);
+                    oz += w * (m[8] * px + m[9] * py + m[10] * pz + m[11]);
+                    posed = true;
+                }
+            }
+            out[static_cast<std::size_t>(v) * 3 + 0] = posed ? ox : px;
+            out[static_cast<std::size_t>(v) * 3 + 1] = posed ? oy : py;
+            out[static_cast<std::size_t>(v) * 3 + 2] = posed ? oz : pz;
+        }
+        return true;
+    }
+    bool ensureSkinnedRayPositions(std::size_t vertices) {
+        const std::size_t bytes = std::max<std::size_t>(vertices * 3 * sizeof(float), 4096);
+        if (skinnedRayPositions && skinnedRayPositionBytes >= bytes) {
+            return true;
+        }
+        if (!waitForGpu()) {
+            return false;
+        }
+        skinnedRayPositions.Reset();
+        skinnedRayPositionsMapped = nullptr;
+        skinnedRayPositionBytes = 0;
+        if (!makeMappedUpload(bytes, skinnedRayPositions, reinterpret_cast<void**>(&skinnedRayPositionsMapped), "skinned ray positions")) {
+            return false;
+        }
+        skinnedRayPositionBytes = bytes;
+        // Vertex-buffer addresses changed: every dynamic BLAS is rebuilt against the new buffer.
+        skinnedBlas.clear();
+        nextSkinnedVertexSlot = 0;
+        return true;
+    }
+    // Builds (first pose / new geometry) or updates (same geometry, new pose) one dynamic BLAS of a
+    // skinned primitive from its deformed positions in skinnedRayPositions. Recorded on the frame
+    // list, before the TLAS build that references it.
+    bool recordSkinnedBlas(ID3D12GraphicsCommandList* cmd, DynamicBlas& dyn, const GpuPrimitive& p, const SceneState& state, UINT64 poseHash) {
+        D3D12_RAYTRACING_GEOMETRY_DESC g{};
+        g.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        g.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        g.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+        g.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        g.Triangles.IndexCount = p.count;
+        g.Triangles.VertexCount = p.vertices;
+        g.Triangles.IndexBuffer = state.indexBuffer->GetGPUVirtualAddress() + static_cast<UINT64>(p.firstIndex) * 4;
+        g.Triangles.VertexBuffer.StartAddress = skinnedRayPositions->GetGPUVirtualAddress() + static_cast<UINT64>(dyn.vertexSlot) * 12;
+        g.Triangles.VertexBuffer.StrideInBytes = 12;
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in{};
+        in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        in.NumDescs = 1;
+        in.pGeometryDescs = &g;
+        const bool build = !dyn.valid || !dyn.result || !dyn.scratch;
+        if (build) {
+            in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+            device5->GetRaytracingAccelerationStructurePrebuildInfo(&in, &info);
+            if (info.ResultDataMaxSizeInBytes == 0) {
+                return false;
+            }
+            const UINT64 scratchBytes = std::max<std::uint64_t>({info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes, 256});
+            if (!makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, dyn.result, "skinned BLAS result") ||
+                !makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, scratchBytes, D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, dyn.scratch, "skinned BLAS scratch")) {
+                dyn.result.Reset();
+                dyn.scratch.Reset();
+                return false;
+            }
+            dyn.address = dyn.result->GetGPUVirtualAddress();
+        } else {
+            in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        }
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC b{};
+        b.DestAccelerationStructureData = dyn.address;
+        b.Inputs = in;
+        b.ScratchAccelerationStructureData = dyn.scratch->GetGPUVirtualAddress();
+        list4->BuildRaytracingAccelerationStructure(&b, 0, nullptr);
+        uavBarrier(cmd, dyn.result.Get());
+        dyn.valid = true;
+        dyn.poseHash = poseHash;
+        if (build) {
+            ++skinnedBlasBuilds;
+        } else {
+            ++skinnedBlasUpdates;
+        }
+        return true;
+    }
+
     // T16/T19: builds one BLAS over a single mesh buffer whose vertices start with the position and
     // have a fixed stride Ã¢â‚¬â€ the terrain grid (8 floats: position, normal, grid coordinates), the lot
     // imposters' mesh (7 floats) and the road quads (6 floats). Their vertices are not MeshPack's, so
@@ -3278,7 +3502,8 @@ struct NativeDxrRenderer::Impl {
     // glass and other GI-only geometry). Sun rays trace with mask 0x02 and see only casters; AO and
     // reflection rays trace with mask 0x01 and see the whole GI scene, exactly as they did before
     // ray-traced sun became the default on lots. The terrain grid takes part in both.
-    bool prepareRayScene(NativeDxrRenderer& r, UINT w, UINT h, const std::vector<Draw>& sunCasters, const std::vector<Draw>& giDraws) {
+    bool prepareRayScene(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, UINT w, UINT h, const std::vector<Draw>& sunCasters,
+                         const std::vector<Draw>& giDraws) {
         if ((sunCasters.empty() && giDraws.empty()) || !r.scene_) {
             return false;
         }
@@ -3308,7 +3533,8 @@ struct NativeDxrRenderer::Impl {
         std::vector<const GpuPrimitive*> missing;
         for (const RayEntry& e : entries) {
             const Draw& d = *e.d;
-            if (d.primitive == nullptr || d.primitive->count < 3 || d.primitive->vertices == 0) {
+            // M8-B: skinned primitives use the dynamic per-pose BLAS path below, never the static cache.
+            if (d.primitive == nullptr || d.primitive->skinned || d.primitive->count < 3 || d.primitive->vertices == 0) {
                 continue;
             }
             if (state.blas.find(d.primitive) == state.blas.end() &&
@@ -3348,8 +3574,71 @@ struct NativeDxrRenderer::Impl {
         }
         const bool imposterRay = giScene && imposterMesh && state.imposterBlasAddress != 0;
         const bool roadRay = giScene && roadMesh && state.roadBlasAddress != 0;
-        // The TLAS and the per-caster tables only change when the caster draws do: a static frame
-        // reuses the ones already uploaded.
+        // M8-B: dynamic ray geometry for skinned (animated) draws. Collect the unique (instance,
+        // primitive) pairs this frame needs, deform their bind-pose positions on the CPU exactly as
+        // dxr_skinned.vert poses the raster vertices, write them into the persistent mapped slices
+        // and build/update each pair's BLAS only when its pose revision changed. Static draws keep
+        // their cached BLASes untouched.
+        struct SkinnedWork {
+            SkinnedKey key;
+            const GpuPrimitive* primitive = nullptr;
+            const Draw* draw = nullptr;
+            std::size_t instance = 0;
+            std::uint64_t poseHash = 0;
+        };
+        std::vector<SkinnedWork> skinnedWork;
+        std::size_t totalSkinnedVertices = 0;
+        for (const RayEntry& e : entries) {
+            const Draw& d = *e.d;
+            if (d.primitive == nullptr || !d.primitive->skinned || d.primitive->count < 3 || d.primitive->vertices == 0) {
+                continue;
+            }
+            const SkinnedKey key{d.primitive, d.instance};
+            bool seen = false;
+            for (const SkinnedWork& sw : skinnedWork) {
+                if (sw.key == key) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) {
+                continue;
+            }
+            if (d.instance < r.instances_.data() || d.instance >= r.instances_.data() + r.instances_.size()) {
+                continue;
+            }
+            const std::size_t inst = static_cast<std::size_t>(d.instance - r.instances_.data());
+            skinnedWork.push_back({key, d.primitive, &d, inst, poseHashForInstance(r, inst)});
+            totalSkinnedVertices += d.primitive->vertices;
+        }
+        if (!skinnedWork.empty()) {
+            if (!ensureSkinnedRayPositions(static_cast<std::size_t>(nextSkinnedVertexSlot) + totalSkinnedVertices)) {
+                return false;
+            }
+            for (const SkinnedWork& sw : skinnedWork) {
+                DynamicBlas& dyn = skinnedBlas[sw.key];
+                if (!dyn.result) {
+                    dyn.vertexSlot = nextSkinnedVertexSlot;
+                    dyn.vertexCount = sw.primitive->vertices;
+                    nextSkinnedVertexSlot += sw.primitive->vertices;
+                    dyn.poseHash = 0;
+                    dyn.valid = false;
+                }
+                const std::size_t base = static_cast<std::size_t>(dyn.vertexSlot) * 3;
+                if (!deformSkinnedPrimitive(r, *sw.draw, skinnedRayPositionsMapped + base)) {
+                    return false;
+                }
+                if (!dyn.valid || dyn.poseHash != sw.poseHash) {
+                    if (!recordSkinnedBlas(cmd, dyn, *sw.primitive, state, sw.poseHash)) {
+                        return false;
+                    }
+                }
+            }
+            // The dynamic BLAS builds/updates above must complete before the TLAS build later on
+            // this list reads them (the per-result UAV barriers were recorded in recordSkinnedBlas).
+        }
+        // The TLAS and the per-caster tables only change when the caster draws or poses do: a static
+        // frame reuses the ones already uploaded.
         std::uint64_t signature = 1469598103934665603ull;
         const auto mix = [&signature](const void* data, std::size_t bytes) {
             const auto* bytesAt = static_cast<const unsigned char*>(data);
@@ -3376,6 +3665,13 @@ struct NativeDxrRenderer::Impl {
             mixValue(d.primitive);
             mixValue(d.material);
             mix(d.instance->transform.m.data(), sizeof(float) * 12);
+            if (d.primitive != nullptr && d.primitive->skinned) {
+                const auto dyn = skinnedBlas.find(SkinnedKey{d.primitive, d.instance});
+                if (dyn != skinnedBlas.end()) {
+                    mixValue(dyn->second.poseHash);
+                    mixValue(dyn->second.address);
+                }
+            }
         }
         // The instances after the draws: the terrain grid, then the lot imposters and roads.
         UINT nextInstance = static_cast<UINT>(entries.size());
@@ -3406,7 +3702,15 @@ struct NativeDxrRenderer::Impl {
             desc.InstanceMask = entries[i].mask;
             desc.InstanceContributionToHitGroupIndex = 0;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
-            desc.AccelerationStructure = state.blas.at(d.primitive).address;
+            if (d.primitive->skinned) {
+                const auto dyn = skinnedBlas.find(SkinnedKey{d.primitive, d.instance});
+                if (dyn == skinnedBlas.end() || !dyn->second.valid) {
+                    return false;
+                }
+                desc.AccelerationStructure = dyn->second.address;
+            } else {
+                desc.AccelerationStructure = state.blas.at(d.primitive).address;
+            }
             ShadowDraw& sd = shadowDrawsMapped[i];
             std::memset(&sd, 0, sizeof sd);
             const scene::Material* mat = d.material;
@@ -4535,6 +4839,29 @@ struct NativeDxrRenderer::Impl {
             state->indexBuffer = ib;
             state->vertexView = {vb->GetGPUVirtualAddress(), static_cast<UINT>(vertexBytes), 17 * sizeof(float)};
             state->indexView = {ib->GetGPUVirtualAddress(), static_cast<UINT>(indexBytes), DXGI_FORMAT_R32_UINT};
+            // M8-B: keep CPU copies only for skinned primitives (positions + skin stream) and the
+            // morph deltas before the big upload vectors are released.
+            state->skinnedCpu.clear();
+            for (const GpuMesh& mesh : state->meshes) {
+                for (const GpuPrimitive& p : mesh.primitives) {
+                    if (!p.skinned) {
+                        continue;
+                    }
+                    SceneState::SkinnedPrimCpu c;
+                    c.positions.resize(static_cast<std::size_t>(p.vertices) * 3);
+                    for (unsigned v = 0; v < p.vertices; ++v) {
+                        const float* src = &state->vertices[(static_cast<std::size_t>(p.firstVertex) + v) * kVertexFloats];
+                        c.positions[static_cast<std::size_t>(v) * 3 + 0] = src[0];
+                        c.positions[static_cast<std::size_t>(v) * 3 + 1] = src[1];
+                        c.positions[static_cast<std::size_t>(v) * 3 + 2] = src[2];
+                    }
+                    if (p.firstSkin + static_cast<std::size_t>(p.vertices) * kSkinBytes <= state->skin.size()) {
+                        c.skin.assign(state->skin.begin() + p.firstSkin, state->skin.begin() + p.firstSkin + static_cast<std::size_t>(p.vertices) * kSkinBytes);
+                    }
+                    state->skinnedCpu.emplace(&p, std::move(c));
+                }
+            }
+            state->morphCpu = state->morphs;
             state->vertices.clear();
             state->vertices.shrink_to_fit();
             state->indices.clear();
@@ -5201,7 +5528,7 @@ struct NativeDxrRenderer::Impl {
                         }
                     }
                 }
-                if ((!casters.empty() || !giDraws.empty()) && constantsOk && srvOk && prepareRayScene(r, w, h, casters, giDraws)) {
+                if ((!casters.empty() || !giDraws.empty()) && constantsOk && srvOk && prepareRayScene(r, cmd, w, h, casters, giDraws)) {
                     raysOk = true;
                     giOn = giPossible && gbufferTarget && giRtvHeap;
                 } else {
@@ -5993,8 +6320,8 @@ struct NativeDxrRenderer::Impl {
             info.drain("shutdown");
         }
         if (sunFrames > 0 || giFrames > 0) {
-            diag::info(std::format("dxr: rays: {} sun frames, {} reflection frames, {} AO frames, {} TLAS builds of {} instances, {} BLAS built",
-                                   sunFrames, giReflFrames, giAoFrames, sunTlasBuilds, tlasInstances, sunBlasTotal));
+            diag::info(std::format("dxr: rays: {} sun frames, {} reflection frames, {} AO frames, {} TLAS builds of {} instances, {} BLAS built, {} skinned BLAS builds, {} skinned BLAS updates",
+                                   sunFrames, giReflFrames, giAoFrames, sunTlasBuilds, tlasInstances, sunBlasTotal, skinnedBlasBuilds, skinnedBlasUpdates));
         }
         if (framesPresented > 0 && presentEndNs > presentStartNs) {
             const double seconds = static_cast<double>(presentEndNs - presentStartNs) / 1e9;
