@@ -203,7 +203,7 @@ Details: [docs/materials-m7.md](docs/materials-m7.md).
 - **Temporal filters:** no motion vectors yet; animated foliage shadows and fast disocclusions can
   blend with history or restart the history. Reflections remain single-sample per frame
   (roughness-cone grain/shimmer); off-screen reflection hits are flat-shaded without general
-  material textures; mirrors are not in the ray scene during sun-traced frames.
+  material textures.
 - **Visual bug under investigation:** a thin white background leak at some wall/floor junctions in
   home interiors.
 - **Stability:** high-resolution (3440×1440-class) full-size AO + reflections can hit a GPU watchdog

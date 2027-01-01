@@ -3199,13 +3199,31 @@ struct NativeDxrRenderer::Impl {
     // terrain grid is always one more instance (when the scene has one). T19: while the ray scene is
     // the GI scene (`sunScene` false, sun shadows off) the neighborhood's raster-only lot imposters
     // and road quads join as opaque stand-in instances, so reflections and AO see the houses and roads.
-    bool prepareRayScene(NativeDxrRenderer& r, UINT w, UINT h, const std::vector<Draw>& casters, bool sunScene) {
-        if (casters.empty() || !r.scene_) {
+    // P0.3 decoupling: one TLAS holds the union of the sun-caster list (instance-mask bit 0x02, also
+    // 0x01 so they take part in GI) and the full GI scene list (bit 0x01: the opaque list, mirror
+    // glass and other GI-only geometry). Sun rays trace with mask 0x02 and see only casters; AO and
+    // reflection rays trace with mask 0x01 and see the whole GI scene, exactly as they did before
+    // ray-traced sun became the default on lots. The terrain grid takes part in both.
+    bool prepareRayScene(NativeDxrRenderer& r, UINT w, UINT h, const std::vector<Draw>& sunCasters, const std::vector<Draw>& giDraws) {
+        if ((sunCasters.empty() && giDraws.empty()) || !r.scene_) {
             return false;
         }
         SceneState& state = *r.scene_;
+        struct RayEntry {
+            const Draw* d;
+            std::uint8_t mask;  // TLAS InstanceMask: bit 0 GI (AO/reflections), bit 1 sun shadow rays
+        };
+        std::vector<RayEntry> entries;
+        entries.reserve(sunCasters.size() + giDraws.size());
+        for (const Draw& d : sunCasters) {
+            entries.push_back({&d, 3});
+        }
+        for (const Draw& d : giDraws) {
+            entries.push_back({&d, 1});
+        }
+        const bool giScene = !giDraws.empty();
         // T16/T19: extra slots for the terrain grid's, the lot imposters' and the roads' instances.
-        if (!ensureSunMask(w, h) || !ensureCutoutArray(state) || !ensureShadowUpload(static_cast<UINT>(casters.size()) + 3)) {
+        if (!ensureSunMask(w, h) || !ensureCutoutArray(state) || !ensureShadowUpload(static_cast<UINT>(entries.size()) + 3)) {
             return false;
         }
         // GI targets are best effort: without them the rays still run for the sun shadows.
@@ -3214,7 +3232,8 @@ struct NativeDxrRenderer::Impl {
             diag::warnOnce("reflections/AO: no video memory for its targets, so they are left out");
         }
         std::vector<const GpuPrimitive*> missing;
-        for (const Draw& d : casters) {
+        for (const RayEntry& e : entries) {
+            const Draw& d = *e.d;
             if (d.primitive == nullptr || d.primitive->count < 3 || d.primitive->vertices == 0) {
                 continue;
             }
@@ -3245,7 +3264,7 @@ struct NativeDxrRenderer::Impl {
         const bool imposterMesh = state.hasTerrain && state.imposterVertexCount > 0 && state.imposterIndexCount >= 3 && state.imposterVertexBuffer &&
                                   state.imposterIndexBuffer;
         const bool roadMesh = state.hasTerrain && state.roadVertexCount > 0 && state.roadIndexCount >= 3 && state.roadVertexBuffer && state.roadIndexBuffer;
-        if (!sunScene) {
+        if (giScene) {
             if (imposterMesh && !state.imposterBlasTried && !buildImposterBlas(state)) {
                 diag::warnOnce("dxr: the lot imposters could not be added to the ray scene");
             }
@@ -3253,8 +3272,8 @@ struct NativeDxrRenderer::Impl {
                 diag::warnOnce("dxr: the roads could not be added to the ray scene");
             }
         }
-        const bool imposterRay = !sunScene && imposterMesh && state.imposterBlasAddress != 0;
-        const bool roadRay = !sunScene && roadMesh && state.roadBlasAddress != 0;
+        const bool imposterRay = giScene && imposterMesh && state.imposterBlasAddress != 0;
+        const bool roadRay = giScene && roadMesh && state.roadBlasAddress != 0;
         // The TLAS and the per-caster tables only change when the caster draws do: a static frame
         // reuses the ones already uploaded.
         std::uint64_t signature = 1469598103934665603ull;
@@ -3268,22 +3287,24 @@ struct NativeDxrRenderer::Impl {
         const auto mixValue = [&mix](const auto& value) { mix(&value, sizeof value); };
         const std::uintptr_t sceneBits = reinterpret_cast<std::uintptr_t>(&state);
         mixValue(sceneBits);
-        const std::size_t casterCount = casters.size();
-        mixValue(casterCount);
+        const std::size_t entryCount = entries.size();
+        mixValue(entryCount);
         const std::uint8_t terrainFlag = terrainRay ? 1 : 0;
         const std::uint8_t imposterFlag = imposterRay ? 1 : 0;
         const std::uint8_t roadFlag = roadRay ? 1 : 0;
         mixValue(terrainFlag);
         mixValue(imposterFlag);
         mixValue(roadFlag);
-        for (const Draw& d : casters) {
+        for (const RayEntry& e : entries) {
+            const Draw& d = *e.d;
+            mixValue(e.mask);
             mixValue(d.instance);
             mixValue(d.primitive);
             mixValue(d.material);
             mix(d.instance->transform.m.data(), sizeof(float) * 12);
         }
-        // The instances after the casters' draws: the terrain grid, then the lot imposters and roads.
-        UINT nextInstance = static_cast<UINT>(casters.size());
+        // The instances after the draws: the terrain grid, then the lot imposters and roads.
+        UINT nextInstance = static_cast<UINT>(entries.size());
         const UINT terrainIndex = terrainRay ? nextInstance++ : 0u;
         const UINT imposterIndex = imposterRay ? nextInstance++ : 0u;
         const UINT roadIndex = roadRay ? nextInstance++ : 0u;
@@ -3297,8 +3318,8 @@ struct NativeDxrRenderer::Impl {
         tlasSignature = signature;
         tlasInstances = instanceCount;
         tlasValid = true;
-        for (std::size_t i = 0; i < casters.size(); ++i) {
-            const Draw& d = casters[i];
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const Draw& d = *entries[i].d;
             const auto& m = d.instance->transform.m;
             D3D12_RAYTRACING_INSTANCE_DESC& desc = shadowInstancesMapped[i];
             std::memset(&desc, 0, sizeof desc);
@@ -3308,7 +3329,7 @@ struct NativeDxrRenderer::Impl {
                 }
             }
             desc.InstanceID = static_cast<UINT>(i);
-            desc.InstanceMask = 0x01;
+            desc.InstanceMask = entries[i].mask;
             desc.InstanceContributionToHitGroupIndex = 0;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = state.blas.at(d.primitive).address;
@@ -3394,6 +3415,7 @@ struct NativeDxrRenderer::Impl {
         };
         if (terrainRay) {
             fixedInstance(terrainIndex, state.terrainBlasAddress, 8.0f, 0.33f, 0.40f, 0.22f);  // flags bit 3: the terrain grid
+            shadowInstancesMapped[terrainIndex].InstanceMask = 0x03;  // terrain blocks sun as well as AO/reflection rays
         }
         if (imposterRay) {
             // T19: the lot imposters' mesh (flag bit 5); flat fallback a light warm wall tone.
@@ -5086,15 +5108,19 @@ struct NativeDxrRenderer::Impl {
             bool giOn = false;
             bool raysOk = false;
             if (sunOn || giPossible) {
-                if (!sunOn) {
-                    casters.clear();
+                // P0.3 decoupling: the sun-caster list (`casters`) and the full GI scene list (`giDraws`)
+                // are both handed to prepareRayScene, which packs them into one TLAS with instance
+                // masks: sun rays see only casters, AO/reflection rays see the whole GI scene.
+                thread_local std::vector<Draw> giDraws;
+                giDraws.clear();
+                if (giPossible) {
                     for (const Draw& d : opaque) {
                         if (!skipped(d)) {
-                            casters.push_back(d);
+                            giDraws.push_back(d);
                         }
                     }
                 }
-                if (!casters.empty() && constantsOk && srvOk && prepareRayScene(r, w, h, casters, sunOn)) {
+                if ((!casters.empty() || !giDraws.empty()) && constantsOk && srvOk && prepareRayScene(r, w, h, casters, giDraws)) {
                     raysOk = true;
                     giOn = giPossible && gbufferTarget && giRtvHeap;
                 } else {

@@ -90,7 +90,9 @@ void RayGen() {
             Payload p;
             p.t = 0.0;
             p.opaque = 0u;
-            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 0, 0, 0, ray, p);
+            // P0.3 decoupling: mask 0x02 selects the sun-caster instances of the shared TLAS (the
+            // GI scene's instances carry bit 0x01 and are invisible to sun rays).
+            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x02, 0, 0, 0, ray, p);
             if (p.t <= 0.0) {
                 break;  // this sample sees the sun
             }

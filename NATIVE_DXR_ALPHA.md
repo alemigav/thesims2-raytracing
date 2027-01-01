@@ -163,10 +163,11 @@ curated metadata free of proprietary content.
   than SDL's mirrored render (ponds reflect traced sky/trees; pool reflections now carry all three
   colour channels — the earlier red/mauve pool cast was a channel-packing bug fixed in `0824ffd`,
   see `docs/pool-reflection-fix.md`). Pool-style sea has no screen-space mirror blur.
-- **Ray scene limits:** on lots the ray scene is the sun-caster set, so mirrors and the
-  imposter/road stand-ins are not in it; terrain, roads and lot imposters do not receive the
-  ray-traced sun or AO yet (the lot's light-mapped floors and walls do); the water sheet is not in
-  the ray scene. Sun shadows are traced on lots; the neighbourhood overview has no traced sun pass.
+- **Ray scene:** one TLAS holds both the sun casters (InstanceMask bit 0x02) and the full GI scene
+  (bit 0x01, including mirror glass and the neighbourhood imposter/road stand-ins); sun rays trace
+  only casters while AO/reflection rays trace the full GI scene. Terrain and roads receive AO (and
+  ray sun when a sun pass runs) through the first receiver increment; lot imposters and the water
+  sheet do not yet; the neighbourhood overview has no traced sun pass.
 - **Stability:** the renderer ran the menu, neighbourhood and lots on the development machine; one
   live GPU watchdog timeout was reproduced at 3422×1338 with full-size AO + reflections in the
   neighbourhood. The automatic half-size cap that briefly mitigated it was removed again (P0.1)
