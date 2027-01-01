@@ -235,6 +235,9 @@ Details: [docs/materials-m7.md](docs/materials-m7.md).
 
 - `src/render/dxr/` — the native Direct3D 12 / DXR renderer backend (`native_dxr_renderer.*`).
 - `src/render/shaders/dxr_*.hlsl` — the backend's HLSL shaders.
+- `prebuilt/shaders/` — compiled DXIL shaders for the v0.1.1 Windows executable; copy this folder
+  next to the downloaded `neots2.exe` (the release page carries the executable, launcher and DLL
+  directly; GitHub's own source archives include this folder).
 - [NATIVE_DXR_ALPHA.md](NATIVE_DXR_ALPHA.md) — alpha source-drop notes: build, run, verification,
   limits, credits.
 - [docs/progress.md](docs/progress.md) — milestone status, task board and path-tracing rules.
