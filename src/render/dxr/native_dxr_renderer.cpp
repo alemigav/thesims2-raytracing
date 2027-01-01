@@ -469,6 +469,7 @@ struct NativeDxrRenderer::Impl {
     UINT64 drawConstantsCapacity = 0;
     ComPtr<ID3D12RootSignature> skyRootSignature, terrainRootSignature, spriteRootSignature;
     ComPtr<ID3D12PipelineState> skyPipeline, terrainPipeline, spritePipeline;
+    ComPtr<ID3D12PipelineState> terrainDepthPipeline, roadDepthPipeline;  // P0.3 receiver visibility pre-pass (depth only)
     ComPtr<ID3D12DescriptorHeap> srvHeap;          // shader-visible textures (slots at kSrv*)
     UINT srvCapacity = 0;
     ComPtr<ID3D12DescriptorHeap> samplerHeap;      // shader-visible samplers (slots at kSampler*)
@@ -1500,7 +1501,7 @@ struct NativeDxrRenderer::Impl {
         const std::vector<std::uint8_t> skyVs = requireShader("sky.vert.dxil");
         const std::vector<std::uint8_t> skyPs = requireShader("sky.frag.dxil");
         const std::vector<std::uint8_t> terrainVs = requireShader("terrain.vert.dxil");
-        const std::vector<std::uint8_t> terrainPs = requireShader("terrain.frag.dxil");
+        const std::vector<std::uint8_t> terrainPs = requireShader("dxr_terrain.frag.dxil");  // P0.3 native receiver variant (AO + sun)
         const std::vector<std::uint8_t> spriteVs = requireShader("ui.vert.dxil");
         const std::vector<std::uint8_t> spritePs = requireShader("ui.frag.dxil");
 
@@ -1529,7 +1530,7 @@ struct NativeDxrRenderer::Impl {
 
         // Terrain root signature: view-projection (b0 space1), TerrainUniforms (b0 space3, 20
         // floats), five textures (t0..t4 space2) and their samplers (s0..s4 space2).
-        D3D12_ROOT_PARAMETER terrainParams[4]{};
+        D3D12_ROOT_PARAMETER terrainParams[8]{};
         terrainParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         terrainParams[0].Constants = {0, 1, 16};
         terrainParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
@@ -1552,7 +1553,25 @@ struct NativeDxrRenderer::Impl {
         terrainParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         terrainParams[3].DescriptorTable = {1, &terrainSmpRange};
         terrainParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        terrainRootSignature = createRootSignature(terrainParams, 4, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "terrain");
+        // P0.3 native receiver visibility: the frame's AO buffer (t5) and sun mask (t6), plus the
+        // visibility constants (b1 space3: AO strength, AO half-size flag, sun traced flag).
+        D3D12_DESCRIPTOR_RANGE terrainAoRange{};
+        terrainAoRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        terrainAoRange.NumDescriptors = 1;
+        terrainAoRange.BaseShaderRegister = 5;
+        terrainAoRange.RegisterSpace = 2;
+        terrainParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        terrainParams[4].DescriptorTable = {1, &terrainAoRange};
+        terrainParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE terrainSunRange = terrainAoRange;
+        terrainSunRange.BaseShaderRegister = 6;
+        terrainParams[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        terrainParams[5].DescriptorTable = {1, &terrainSunRange};
+        terrainParams[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        terrainParams[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        terrainParams[6].Constants = {1, 3, 4};
+        terrainParams[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        terrainRootSignature = createRootSignature(terrainParams, 7, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, "terrain");
 
         // Sprite root signature: screen size (b0 space1), picture (b0 space3), texture (t0 space2),
         // sampler (s0 space2).
@@ -1586,7 +1605,7 @@ struct NativeDxrRenderer::Impl {
         // (b0 space3, pixel: 4 floats for Road, 12 for Part), the textures (t0.. space2) and a pair of
         // samplers (s0..s1 space2).
         const auto neighborhoodRoot = [&](UINT pixelConstants, UINT srvTables, const char* what) {
-            D3D12_ROOT_PARAMETER params[5]{};
+            D3D12_ROOT_PARAMETER params[7]{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             params[0].Constants = {0, 1, 16};
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
@@ -1629,6 +1648,27 @@ struct NativeDxrRenderer::Impl {
             params[samplerParam].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             params[samplerParam].DescriptorTable = {1, &smpRange};
             params[samplerParam].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            // P0.3: roads (srvTables == 1) also receive the frame's AO buffer (t5) and sun mask (t6)
+            // plus the visibility constants (b1 space3). Imposters keep the old four-parameter shape.
+            if (srvTables == 1) {
+                D3D12_DESCRIPTOR_RANGE aoRange{};
+                aoRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                aoRange.NumDescriptors = 1;
+                aoRange.BaseShaderRegister = 5;
+                aoRange.RegisterSpace = 2;
+                params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[4].DescriptorTable = {1, &aoRange};
+                params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                D3D12_DESCRIPTOR_RANGE sunRange = aoRange;
+                sunRange.BaseShaderRegister = 6;
+                params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[5].DescriptorTable = {1, &sunRange};
+                params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                params[6].Constants = {1, 3, 4};
+                params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                return createRootSignature(params, 7, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, what);
+            }
             return createRootSignature(params, samplerParam + 1, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, what);
         };
         roadRootSignature = neighborhoodRoot(4, 1, "road");
@@ -1672,6 +1712,38 @@ struct NativeDxrRenderer::Impl {
             }
             return out;
         };
+        // P0.3 receivers: depth-only variants of a pass's own pipeline, writing only the depth buffer
+        // so the sun/AO rays see raster-only geometry (no colour targets; the pixel shader's output is
+        // discarded, alpha discards still apply).
+        const auto makeDepthPso = [&](const char* what, ID3D12RootSignature* rootSignature, const std::vector<std::uint8_t>& vs,
+                                      const std::vector<std::uint8_t>& ps, const D3D12_INPUT_ELEMENT_DESC* layout, UINT layoutCount) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+            d.pRootSignature = rootSignature;
+            d.VS = {vs.data(), vs.size()};
+            (void)ps;  // no pixel shader: terrain and roads discard nothing, depth only
+            d.BlendState.RenderTarget[0].BlendEnable = FALSE;
+            d.BlendState.RenderTarget[0].RenderTargetWriteMask = 0;
+            d.SampleMask = UINT_MAX;
+            d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            d.RasterizerState.DepthClipEnable = TRUE;
+            d.DepthStencilState.DepthEnable = TRUE;
+            d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+            d.DepthStencilState.StencilEnable = FALSE;
+            d.InputLayout = {layout, layoutCount};
+            d.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            d.NumRenderTargets = 0;
+            d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            d.SampleDesc = {1, 0};
+            ComPtr<ID3D12PipelineState> out;
+            const HRESULT hr2 = device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out));
+            if (FAILED(hr2)) {
+                throw std::runtime_error(std::string("native dxr: creating the ") + what + " depth-only pipeline failed (" + hrText(hr2) + ")");
+            }
+            return out;
+        };
         skyPipeline = makePso("sky", skyRootSignature.Get(), skyVs, skyPs, nullptr, 0, D3D12_CULL_MODE_NONE, false, false, false);
         const D3D12_INPUT_ELEMENT_DESC terrainLayout[] = {
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
@@ -1680,6 +1752,7 @@ struct NativeDxrRenderer::Impl {
         };
         terrainPipeline = makePso("terrain", terrainRootSignature.Get(), terrainVs, terrainPs, terrainLayout, 3, D3D12_CULL_MODE_NONE,
                                   true, true, false);
+        terrainDepthPipeline = makeDepthPso("terrain", terrainRootSignature.Get(), terrainVs, terrainPs, terrainLayout, 3);  // P0.3 receiver visibility
         const D3D12_INPUT_ELEMENT_DESC spriteLayout[] = {
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
@@ -1695,7 +1768,7 @@ struct NativeDxrRenderer::Impl {
         // imposter's walls and roofs blend by their alpha without depth writes.
         {
             const std::vector<std::uint8_t> roadVs = requireShader("road.vert.dxil");
-            const std::vector<std::uint8_t> roadPs = requireShader("road.frag.dxil");
+            const std::vector<std::uint8_t> roadPs = requireShader("dxr_road.frag.dxil");  // P0.3 native receiver variant (AO + sun)
             const std::vector<std::uint8_t> imposterVs = requireShader("imposter.vert.dxil");
             const std::vector<std::uint8_t> imposterPs = requireShader("imposter.frag.dxil");
             const auto makeNeighborhoodPso = [&](const char* what, ID3D12RootSignature* root, const std::vector<std::uint8_t>& vs,
@@ -1752,6 +1825,7 @@ struct NativeDxrRenderer::Impl {
             };
             roadPipeline = makeNeighborhoodPso("road", roadRootSignature.Get(), roadVs, roadPs, roadLayout, 3, true, D3D12_BLEND_SRC_ALPHA,
                                                D3D12_BLEND_INV_SRC_ALPHA, true, D3D12_CULL_MODE_NONE, false);
+            roadDepthPipeline = makeDepthPso("road", roadRootSignature.Get(), roadVs, roadPs, roadLayout, 3);  // P0.3 receiver visibility
             imposterLightPipeline = makeNeighborhoodPso("imposter light map", imposterRootSignature.Get(), imposterVs, imposterPs, imposterLayout, 3,
                                                         true, D3D12_BLEND_DEST_COLOR, D3D12_BLEND_INV_SRC_ALPHA, false, D3D12_CULL_MODE_BACK, true);
             imposterTerrainPipeline = makeNeighborhoodPso("imposter terrain", imposterRootSignature.Get(), imposterVs, imposterPs, imposterLayout, 3,
@@ -3451,6 +3525,12 @@ struct NativeDxrRenderer::Impl {
                 cmd->IASetIndexBuffer(&state.indexView);
             }
         }
+        // P0.3 receivers: terrain and roads depth-only into the frame's depth buffer, so the sun and AO
+        // ray passes see the raster-only ground and roads (their final draws sample the results).
+        if (gbuffer && (terrainDepthPipeline || roadDepthPipeline)) {
+            cmd->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+            recordReceiverDepth(r, cmd, viewProjection);
+        }
         transition(cmd, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (gbuffer) {
             transition(cmd, gbufferTarget.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -4808,8 +4888,9 @@ struct NativeDxrRenderer::Impl {
 
     // T19: the neighborhood roads: one draw of all the road quads with the road texture array (t0)
     // and the terrain light map (t1), blended over the terrain.
-    void drawRoads(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection) {
+    void drawRoads(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection, bool sunOn) {
         const SceneState& s = *r.scene_;
+        const bool aoOn = giAoSrvValid && aoStrength > 0.0f;
         cmd->SetGraphicsRootSignature(roadRootSignature.Get());
         cmd->SetPipelineState(roadPipeline.Get());
         cmd->SetGraphicsRoot32BitConstants(0, 16, viewProjection.m.data(), 0);
@@ -4817,10 +4898,61 @@ struct NativeDxrRenderer::Impl {
         cmd->SetGraphicsRoot32BitConstants(1, 4, road, 0);
         cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvRoads));
         cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(0));
+        // P0.3 native receiver visibility: AO buffer, sun mask and their constants.
+        cmd->SetGraphicsRootDescriptorTable(4, srvGpu(aoOn ? kSrvAo : kSrvWhite));
+        cmd->SetGraphicsRootDescriptorTable(5, srvGpu(sunOn ? kSrvSunMask : kSrvWhite));
+        const float vis[4] = {aoOn ? aoStrength : 0.0f, aoHalf ? 1.0f : 0.0f, sunOn ? 1.0f : 0.0f, 0.0f};
+        cmd->SetGraphicsRoot32BitConstants(6, 4, vis, 0);
         cmd->IASetVertexBuffers(0, 1, &s.roadVertexView);
         cmd->IASetIndexBuffer(&s.roadIndexView);
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         cmd->DrawIndexedInstanced(s.roadIndexCount, 1, 0, 0, 0);
+    }
+
+    // P0.3 receivers: draws terrain and roads depth-only into the frame's depth buffer before the
+    // sun and AO ray passes, so those passes see the raster-only ground and roads. Their final draws
+    // (dxr_terrain.frag / dxr_road.frag) sample the resulting AO buffer and sun mask. The bound
+    // visibility constants are zero here: nothing is shaded in this pass.
+    void recordReceiverDepth(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, const Mat4& viewProjection) {
+        SceneState& s = *r.scene_;
+        const float vis[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (terrainDepthPipeline && s.hasTerrain && s.terrainIndexCount > 0 && s.terrainIndexBuffer && s.terrainVertexBuffer) {
+            TerrainUniforms tu = s.terrainUniforms;
+            if (r.terrainTiles_ > 0) {
+                tu.textureRepeat = r.terrainTiles_;
+                tu.breakTiling = 1.0f;
+            }
+            tu.reflected = 0.0f;
+            cmd->SetGraphicsRootSignature(terrainRootSignature.Get());
+            cmd->SetPipelineState(terrainDepthPipeline.Get());
+            cmd->SetGraphicsRoot32BitConstants(0, 16, viewProjection.m.data(), 0);
+            cmd->SetGraphicsRoot32BitConstants(1, 20, &tu, 0);
+            cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvTerrain));
+            cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(kSamplerTerrain));
+            cmd->SetGraphicsRootDescriptorTable(4, srvGpu(kSrvWhite));
+            cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvWhite));
+            cmd->SetGraphicsRoot32BitConstants(6, 4, vis, 0);
+            cmd->IASetVertexBuffers(0, 1, &s.terrainVertexView);
+            cmd->IASetIndexBuffer(&s.terrainIndexView);
+            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmd->DrawIndexedInstanced(s.terrainIndexCount, 1, 0, 0, 0);
+        }
+        if (roadDepthPipeline && s.hasRoads && s.roadIndexCount > 0 && s.roadVertexBuffer && s.roadTexturesTex) {
+            cmd->SetGraphicsRootSignature(roadRootSignature.Get());
+            cmd->SetPipelineState(roadDepthPipeline.Get());
+            cmd->SetGraphicsRoot32BitConstants(0, 16, viewProjection.m.data(), 0);
+            const float road[4] = {s.roadLightMapSize, 0.0f, 0.0f, 0.0f};
+            cmd->SetGraphicsRoot32BitConstants(1, 4, road, 0);
+            cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvRoads));
+            cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(0));
+            cmd->SetGraphicsRootDescriptorTable(4, srvGpu(kSrvWhite));
+            cmd->SetGraphicsRootDescriptorTable(5, srvGpu(kSrvWhite));
+            cmd->SetGraphicsRoot32BitConstants(6, 4, vis, 0);
+            cmd->IASetVertexBuffers(0, 1, &s.roadVertexView);
+            cmd->IASetIndexBuffer(&s.roadIndexView);
+            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmd->DrawIndexedInstanced(s.roadIndexCount, 1, 0, 0, 0);
+        }
     }
 
     // Records one complete frame into `cmd`: the clear, the sky, the frame plan's opaque list, the
@@ -5307,6 +5439,12 @@ struct NativeDxrRenderer::Impl {
                     cmd->SetGraphicsRoot32BitConstants(1, 20, &tu, 0);
                     cmd->SetGraphicsRootDescriptorTable(2, srvGpu(kSrvTerrain));
                     cmd->SetGraphicsRootDescriptorTable(3, samplerGpu(kSamplerTerrain));
+                    // P0.3 native receiver visibility: the AO buffer, sun mask and their constants.
+                    const bool terrainAo = drewAo && aoStrength > 0.0f;
+                    cmd->SetGraphicsRootDescriptorTable(4, srvGpu(terrainAo ? kSrvAo : kSrvWhite));
+                    cmd->SetGraphicsRootDescriptorTable(5, srvGpu(sunOn ? kSrvSunMask : kSrvWhite));
+                    const float terrainVis[4] = {terrainAo ? aoStrength : 0.0f, aoHalf ? 1.0f : 0.0f, sunOn ? 1.0f : 0.0f, 0.0f};
+                    cmd->SetGraphicsRoot32BitConstants(6, 4, terrainVis, 0);
                     cmd->IASetVertexBuffers(0, 1, &r.scene_->terrainVertexView);
                     cmd->IASetIndexBuffer(&r.scene_->terrainIndexView);
                     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -5322,7 +5460,7 @@ struct NativeDxrRenderer::Impl {
                     drawImposterParts(r, cmd, view.viewProjection, false, imposterSrvBase);
                 }
                 if (r.scene_->hasRoads && r.scene_->roadIndexCount > 0 && r.scene_->roadVertexBuffer && r.scene_->roadTexturesTex) {
-                    drawRoads(r, cmd, view.viewProjection);
+                    drawRoads(r, cmd, view.viewProjection, sunOn);
                 }
                 if (impostersDrawable) {
                     drawImposterParts(r, cmd, view.viewProjection, true, imposterSrvBase);

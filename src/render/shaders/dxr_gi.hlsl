@@ -84,6 +84,19 @@ float SceneDistance(int2 px) {
     return length(w.xyz / w.w - eye.xyz);
 }
 
+// P0.3 receivers: the world position the frame's depth buffer holds at a pixel (eye when background).
+float3 WorldAtPixel(int2 px, out bool valid) {
+    px = clamp(px, int2(0, 0), int2(screen.xy) - 1);
+    const float d = DepthTexture.Load(int3(px, 0));
+    valid = d > 0.0;
+    if (!valid) {
+        return eye.xyz;
+    }
+    const float2 c = float2(((float)px.x + 0.5) / screen.x * 2.0 - 1.0, 1.0 - ((float)px.y + 0.5) / screen.y * 2.0);
+    const float4 w = mul(inverseViewProjection, float4(c, d, 1.0));
+    return w.xyz / w.w;
+}
+
 [shader("raygeneration")]
 void RayGen() {
     const uint2 id = DispatchRaysIndex().xy;
@@ -120,16 +133,42 @@ void RayGen() {
     const int maxRetrace = max(1, (int)params.w);
 
     if (params.z > 0.5) {
-        // T19: only pixels the G-buffer prepass wrote a normal for have ambient visibility. The
-        // raster-only passes (terrain, roads, lot imposters, water sheet) write depth but no normal,
-        // and nothing reads their AO value; leaving them out also stops normalize(0) from turning
-        // each of their rays into a NaN direction (8 undefined TraceRays per pixel at full AO size).
-        if (dot(gb.xyz, gb.xyz) < 1e-12) {
-            return;  // AoOut was set to 1.0 above
+        // P0.3 receivers: pixels without a G-buffer normal (the raster-only terrain and roads that
+        // were drawn into the depth pre-pass) derive their normal from the depth buffer's world
+        // positions; the former NaN guard still applies to pixels where no surface normal can be
+        // reconstructed (background, silhouettes with too few valid neighbours).
+        float3 n;
+        if (dot(gb.xyz, gb.xyz) > 1e-12) {
+            n = normalize(gb.xyz);
+        } else {
+            bool vR = false, vL = false, vU = false, vD = false;
+            const float3 pR = WorldAtPixel(full + int2(1, 0), vR);
+            const float3 pL = WorldAtPixel(full - int2(1, 0), vL);
+            const float3 pU = WorldAtPixel(full + int2(0, 1), vU);
+            const float3 pD = WorldAtPixel(full - int2(0, 1), vD);
+            float3 tx = float3(0.0, 0.0, 0.0), ty = float3(0.0, 0.0, 0.0);
+            if (vR && vL && length(pR - pL) < 4.0) {
+                tx = pR - pL;
+            } else if (vR && length(pR - pos) < 2.0) {
+                tx = pR - pos;
+            } else if (vL && length(pos - pL) < 2.0) {
+                tx = pos - pL;
+            }
+            if (vU && vD && length(pU - pD) < 4.0) {
+                ty = pU - pD;
+            } else if (vU && length(pU - pos) < 2.0) {
+                ty = pU - pos;
+            } else if (vD && length(pos - pD) < 2.0) {
+                ty = pos - pD;
+            }
+            const float3 cn = cross(ty, tx);
+            if (dot(tx, tx) < 1e-10 || dot(ty, ty) < 1e-10 || dot(cn, cn) < 1e-12) {
+                return;  // AoOut was set to 1.0 above; no surface orientation here
+            }
+            n = normalize(cn);
         }
         // The drawn normal, turned toward the camera, so the hemisphere stays on the visible side of
         // the surface whatever its winding or stored normal direction.
-        float3 n = normalize(gb.xyz);
         if (dot(n, eye.xyz - pos) < 0.0) {
             n = -n;
         }
