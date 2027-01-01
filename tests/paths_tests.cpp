@@ -290,6 +290,13 @@ void launcherSettingsRoundTrip() {
     CHECK(drawn && drawn->renderer == "sdlgpu");
     const auto unknown = parseLauncherSettings("NeoTS2 launcher settings 1\nrenderer=metal\n");
     CHECK(unknown && unknown->renderer.empty());
+    // An explicit "Automatic" choice is kept apart from a file that never chose a renderer.
+    const auto automatic = parseLauncherSettings("NeoTS2 launcher settings 1\nrenderer=auto\n");
+    CHECK(automatic && automatic->renderer == "auto");
+    LauncherSettings autoSettings;
+    autoSettings.renderer = "auto";
+    const auto autoKept = parseLauncherSettings(formatLauncherSettings(autoSettings));
+    CHECK(autoKept && autoKept->renderer == "auto");
     LauncherSettings invalid;
     invalid.renderer = "metal";
     CHECK(formatLauncherSettings(invalid).find("renderer") == std::string::npos);

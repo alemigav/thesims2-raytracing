@@ -16,7 +16,7 @@ struct LauncherSettings {
     std::vector<std::filesystem::path> addedSaveFolders;  // save folders the player picked by hand
     bool backupReminderSeen = false;  // the player was reminded to back up their saves and went on
     // What draws the game: "sdlgpu" (Direct3D 12 or Vulkan), "gl2" (OpenGL 2.1), "dxr" (native Direct3D 12 / DXR),
-    // or empty for the game's own choice.
+    // "auto" for explicitly the game's own choice, or empty when no choice has been saved yet.
     std::string renderer;
     // The camera glides after a followed Sim instead of moving in the game's steps. Not in the
     // original game, so off unless the player turns it on.

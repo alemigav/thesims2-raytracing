@@ -26,6 +26,9 @@ namespace fs = std::filesystem;
 // `name` when the game has that renderer, else nothing, which is the game's own choice. A setting made
 // with a build that had OpenGL 2 must not make the game of one without it stop at every start.
 std::string builtRenderer(const std::string& name) {
+    if (name == "auto") {
+        return {};  // explicitly the game's own choice
+    }
 #ifndef NEOTS2_GL2
     if (name == "gl2") {
         return {};
@@ -37,6 +40,17 @@ std::string builtRenderer(const std::string& name) {
     }
 #endif
     return name;
+}
+
+// The renderer a fresh launcher configuration starts with: the DXR build asks for the native
+// Direct3D 12 / DXR backend by default. An explicitly remembered "auto" (the game's own choice)
+// and builds without DXR still leave the choice to the game.
+std::string defaultRenderer() {
+#ifdef NEOTS2_DXR
+    return "dxr";
+#else
+    return {};
+#endif
 }
 
 void heading(const LauncherFonts& fonts, const char* text) {
@@ -157,7 +171,9 @@ settings::LauncherSettings chosenSettings(const LauncherState& state) {
     out.addedInstalls = state.addedInstalls;
     out.addedSaveFolders = state.addedSaveFolders;
     out.backupReminderSeen = state.backupReminderSeen;
-    out.renderer = state.renderer;
+    // Empty in the UI is the "Automatic" choice; saved as "auto" so a saved choice is told apart
+    // from a configuration that has never chosen a renderer.
+    out.renderer = state.renderer.empty() ? "auto" : state.renderer;
     out.smoothFollow = state.smoothFollow;
     out.smoothLotSkirts = state.smoothLotSkirts;
     out.softSkinLight = state.softSkinLight;
@@ -855,7 +871,7 @@ void findInstalls(LauncherState& state, const settings::LauncherSettings& rememb
         }
     }
     state.backupReminderSeen = remembered.backupReminderSeen;
-    state.renderer = builtRenderer(remembered.renderer);
+    state.renderer = remembered.renderer.empty() ? defaultRenderer() : builtRenderer(remembered.renderer);
     state.smoothFollow = remembered.smoothFollow;
     state.smoothLotSkirts = remembered.smoothLotSkirts;
     state.softSkinLight = remembered.softSkinLight;

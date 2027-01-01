@@ -82,7 +82,7 @@ std::optional<LauncherSettings> parseLauncherSettings(std::string_view text) {
         }
         if (key == "renderer") {
             const std::string_view value = line.substr(equals + 1);
-            if (value == "sdlgpu" || value == "gl2" || value == "dxr") {
+            if (value == "sdlgpu" || value == "gl2" || value == "dxr" || value == "auto") {
                 settings.renderer = value;
             }
             continue;
@@ -173,7 +173,7 @@ std::string formatLauncherSettings(const LauncherSettings& settings) {
     if (settings.backupReminderSeen) {
         out += "backup-reminder=seen\n";
     }
-    if (settings.renderer == "sdlgpu" || settings.renderer == "gl2" || settings.renderer == "dxr") {
+    if (settings.renderer == "sdlgpu" || settings.renderer == "gl2" || settings.renderer == "dxr" || settings.renderer == "auto") {
         out.append("renderer=").append(settings.renderer).append("\n");
     }
     if (settings.smoothFollow) {

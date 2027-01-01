@@ -5,6 +5,8 @@ Hardware ray tracing for The Sims 2. This is the first core release of the proje
 the earlier v0.1 and v0.1.1 alpha builds, which had a crash during play and have been withdrawn.
 
 Project page: https://github.com/alemigav/thesims2-raytracing
+Showcase video: https://youtu.be/WP82kE5O2xI
+  "I Added Ray Tracing to The Sims 2. It Looks Like a Different Game!"
 
 
 WHAT YOU NEED
@@ -37,7 +39,8 @@ HOW TO PLAY (recommended: use the launcher)
 3. If your Sims 2 folder is not listed, click "Add another install..." and select it
    (for Steam this is usually:
     C:\Program Files (x86)\Steam\steamapps\common\The Sims 2 Legacy Collection).
-4. Under "Graphics", set "Renderer" to "Native DXR (experimental, Direct3D 12)".
+4. Under "Graphics", "Renderer" already defaults to "Native DXR (experimental, Direct3D 12)".
+   Leave it selected (if it was changed, choose it again).
 5. Choose or create a save folder, then click "Play".
 
 
@@ -70,6 +73,8 @@ shaders\ next to neots2.exe exactly as extracted.
 
 WHAT IS NEW IN v0.0.1
 ---------------------
+- The launcher now selects the Native DXR renderer by default on a fresh configuration. Picking
+  "Automatic (Direct3D 12)" is still possible and is remembered.
 - Fixed the crash while playing a household (DXGI_ERROR_DEVICE_HUNG) that came from the skinned
   Sim animation BLAS update path. Sim poses are now rebuilt safely and verified in a live,
   animated household at 1920x1080 in normal and debug-layer runs with no device loss and no

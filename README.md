@@ -9,6 +9,8 @@ source tree — not the official NeoTS2 project — and it is **alpha software**
 neighbourhood and lots, with real ray-traced reflections, ambient occlusion, sun shadows and water,
 but it does not yet reach full visual parity with NeoTS2's SDL GPU renderer.
 
+**Showcase video (YouTube):** [I Added Ray Tracing to The Sims 2. It Looks Like a Different Game!](https://youtu.be/WP82kE5O2xI)
+
 > **You need your own copy of The Sims 2** (Legacy Collection / Ultimate Collection). Neither NeoTS2
 > nor this project includes any game files. The upstream NeoTS2 README is kept unaltered as
 > [README.NeoTS2.md](README.NeoTS2.md) for attribution.
@@ -137,8 +139,9 @@ It replaces the earlier `v0.1` and `v0.1.1` builds, which have been withdrawn.
 2. Extract the whole zip to a new folder. It already contains everything needed to run:
    `neots2.exe`, `neots2-launcher.exe`, `SDL3.dll`, the `shaders\` folder with all 61 compiled
    shaders, and `README.txt`. Nothing else has to be downloaded or copied.
-3. Run `neots2-launcher.exe`; if your Sims 2 folder is not listed, add it; set **Graphics →
-   Renderer** to **Native DXR (experimental, Direct3D 12)**; choose a save folder and click **Play**.
+3. Run `neots2-launcher.exe`; if your Sims 2 folder is not listed, add it; **Native DXR
+   (experimental, Direct3D 12)** is already selected under **Graphics → Renderer** on a fresh
+   configuration (pick it if you changed it); choose a save folder and click **Play**.
 
 You need your own Sims 2 Legacy/Ultimate Collection copy and a DXR-capable NVIDIA GPU. The
 complete first-run steps, command-line form, switches and troubleshooting are in the packaged
