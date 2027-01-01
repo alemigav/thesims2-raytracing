@@ -147,9 +147,74 @@ two history textures (`giAoHistory[2]`):
 
 Verification (`artifacts/dxr-m6/`, `artifacts/dxr-t19/`): lot default `--gpu-debug` unchanged
 `83C04A28…` (AO off, history unused); lot `--ambient-occlusion 1.4 --full-size-occlusion --gpu-debug`
-`424DD1C8…` with 0 debug errors/warnings (AO pass 2.05 ms; first frame raw, later frames blend);
+`424DD1C8…` with 0 debug errors/warnings (AO pass 2.05 ms). Note added with §7: `--shot` renders a
+single off-screen frame, so every off-screen shot is the raw first-frame sample; the temporal blend
+only appears in live frames.
 neighbourhood F001 with the same AO options `--gpu-debug` clean (`p02_hood_ao_dbg.png`, AO 4.25 ms
 on the first timed frame, no D3D12 messages, no state/validation errors). Grain and swimming under
 trees are now averaged across frames at full resolution whenever the view is still or moving
 slowly; large camera cuts intentionally restart the history. Per-frame rotated sample patterns and
 a spatial pass are not added — the temporal filter is the denoiser base for M8.
+
+
+## 7. P0.2 second increment (landed): rotated AO samples + normal-validated history
+
+The first temporal increment averaged one fixed screen-space pattern, so it converged to the same
+8-sample value. This increment makes the accumulation integrate genuinely different samples and
+hardens its rejection; no new target, pass or root parameter was added.
+
+- **Per-frame rotated sample pattern.** The renderer keeps an AO frame counter (`giAoFrame`, wrapped
+  at 1024 so its float fraction stays exact) and passes it in `GiConstants.history.z`. The ray
+  generator shifts the interleaved-gradient-noise offset by `frame × 0.618…` (golden ratio), so
+  every frame traces a different 8-ray cosine pattern per pixel; after convergence the history holds
+  the average of roughly 40 samples (exponential weights, new-sample weight 0.10).
+- **History layout** (RGBA16F): `r` accumulated visibility, `gb` octahedral encoding of the oriented
+  world normal, `a` camera distance. Pixels without ambient occlusion output (background, and the
+  raster-only terrain / road / imposter / water-sheet pixels that carry no normal) write the
+  sentinel `(1, 0, 0, −1)`; a camera distance of −1 can never pass the tolerance, so they cannot
+  validate stale history on the next frame.
+- **Rejection** now requires the stored normal to agree with the current pixel's oriented normal
+  (`dot ≥ 0.99`, about 8°) in addition to the camera-distance tolerance (`max(0.05 m, 2 %)`). A
+  surface that turned, or different geometry that moved into the pixel, rejects instead of keeping
+  the old AO.
+- **Still open in P0.2 / M8:** there are no motion vectors. A moving object that keeps its normal
+  and stays within the distance tolerance (for example a Sim walking across the view) can accept
+  stale history briefly; the stale value decays with the 0.10 weight (about 10 frames per e-fold).
+  Reflections are still one raw sample per frame with a static per-pixel roughness jitter, so
+  roughness-cone grain and reflection shimmer are unchanged; their temporal filter and per-frame
+  jitter rotation are the next M8-GI increment.
+
+Verification (`artifacts/dxr-m6/`, `artifacts/dxr-t19/`, RTX 2070, release build):
+
+- Lot default `--renderer dxr` and `--renderer dxr --gpu-debug`: `83C04A28…` unchanged, 0 debug
+  errors, 0 debug warnings (`p02b_lot_default`, `p02c_lot_default`).
+- Lot `--ambient-occlusion 1.4 --full-size-occlusion --gpu-debug`: `424DD1C8…` unchanged with 0
+  debug errors / 0 debug warnings (`p02c_lot_ao_dbg`). A single off-screen frame is the raw frame-0
+  sample, so this confirms the new history encoding and normal packing leave the raw AO output
+  exactly as before.
+- Neighbourhood F001 `--ambient-occlusion 3 --full-size-occlusion --gpu-debug` (`p02c_hood_ao_dbg.png`):
+  same view as the earlier `p02_hood_ao_dbg.png`; the PNG hash differs because live content differs
+  slightly between runs (1360 vs 1357 scene draws), not because of AO. No D3D12 error entries in
+  stdout/stderr (only the known debug-layer live-object termination warnings on stderr).
+- **Live frames** are now captured on request: `artifacts/dxr-m6/live_shot.ps1` starts the game in
+  the scripted neighbourhood tour at 1280×800, waits, grabs its own window with
+  `tools/dxr_probe/grab_window.py` and closes only its own process. `p02c_hood_live.png` (final
+  build, AO strength 3 full-size, after roughly 360 frames) is smooth: roofs, walls, grass under
+  trees and the water-tower tank show even ambient shading without visible grain. Log
+  `neots2-20261231-230116.log`: frame 1 geometry 5.03 / AO 17.46 / scene 15.87 / reflections 19.37 /
+  total 58.69 ms; frame 180 geometry 0.87 / TLAS 0.42 / AO 5.16 / scene 1.65 / reflections 0.30 /
+  total 8.40 ms; frame 360 geometry 0.47 / TLAS 0.32 / AO 5.50 / scene 0.95 / reflections 0.19 /
+  total 7.44 ms. The extra history fetch did not measurably raise steady AO cost (5.2–5.5 ms at
+  1280×800; the first frame is warm-up).
+- **Raw-only A/B:** a temporary diagnostic build with the new-sample weight at 1.0 (the source was
+  restored to 0.10 and rebuilt straight afterwards; the shipped binary is the 0.10 build) was
+  captured the same way as `p02b_hood_raw.png`. Zoomed crops `p02b_cmp_houses.png` and
+  `p02b_cmp_tower.png` put the raw capture on the left and the temporal capture on the right: the
+  raw side shows fine AO grain on flat lit surfaces (water-tower tank, house walls and porches),
+  the temporal side is smooth. Caveat: the tour camera pans and zooms, so the two captures are not
+  pixel-identical (different pose and zoom, the hot-air balloon is in a different place); this is a
+  visual before/after, not a per-pixel variance measurement.
+- What `--shot` does and does not show: off-screen shots render exactly one frame, so AO hashes
+  from them are raw single-sample results and temporal behaviour can only be judged from live
+  frames. The earlier §6 wording implying the off-screen neighbourhood shot exercised the blend is
+  corrected here.

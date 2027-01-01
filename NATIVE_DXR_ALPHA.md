@@ -74,14 +74,17 @@ at start-up; it cannot switch renderers mid-session. After a GPU device loss it 
 
 ### Performance and GPU watchdog
 
-Full-size 8-sample AO plus reflections at 1440p-class resolutions is heavy. **Above ~2.6 megapixels
-(2560×1080 and up, including 3440×1440 / 3422×1338) a requested full-size AO pass is traced at half
-size automatically** (bilinearly upsampled, like the game's Half Size option) to keep one GPU
-submission inside the Windows watchdog; the log notes it once. 1080p and below keep full-size AO
-as requested. If you still hit a driver timeout (`DXGI_ERROR_DEVICE_HUNG`) or want more headroom,
-choose AO Quality "Half Size" or turn AO off; Sun Shadows "Classic" (the recommended setting for
-the look) avoids the realistic shadow pass. M11 (optimisation/hardening) is where proper budgets,
-GPU timestamps and device-loss handling are planned.
+Full-size 8-sample AO plus reflections at 1440p-class resolutions is heavy. A full-size AO request
+is honoured at the full target resolution again (the earlier silent half-size override above
+~2.6 MP was removed by the audit's P0.1 so the image stays sharp; full-size AO measured 22.8 ms of
+a 53.3 ms frame at 3422×1338 on the RTX 2070). The renderer records per-pass GPU timestamps and logs
+`dxr: gpu passes (frame N): geometry … ms, TLAS … ms, sun … ms, AO … ms, scene … ms, reflections …
+ms, total … ms` on the first timed frame and every 180 frames. In the scripted neighbourhood tour
+at 1280×800 with AO strength 3 full-size, steady live frames take about 7–8 ms in total. If you hit
+a driver timeout (`DXGI_ERROR_DEVICE_HUNG`) or want more headroom, choose AO Quality "Half Size" or
+turn AO off; Sun Shadows "Classic" (the recommended setting for the look) avoids the realistic
+shadow pass. The 3422×1338 device-hang is still under investigation — steady full-size AO measured
+~23 ms, so it is not ordinary frame cost (`docs/audit-visual-fidelity.md` §5).
 
 ## What is in this alpha
 
@@ -134,9 +137,15 @@ curated metadata free of proprietary content.
   effects, plumbob particle effects), projected Sim/lamp shadows, snow, cel shading, caustics,
   underwater/pool-sea haze, detail textures, tile animation and other `scene.frag` branches are
   not ported or only partly; see `docs/progress.md`, `docs/materials-m7.md`.
-- **Denoising/temporal reconstruction (M8) is not implemented:** single-sample AO grain and
-  reflection shimmer are expected. No spatial-only blur is baked in by design (path-tracing
-  compatibility rules in `docs/progress.md`).
+- **Denoising/temporal reconstruction (M8) is only partly in:** ambient occlusion is accumulated
+  over live frames (ping-pong RGBA16F history, reprojection by the previous view-projection,
+  rejection by camera distance and oriented surface normal, sample pattern rotated every frame),
+  which smooths AO grain on still and slowly moving views. There are no motion vectors yet, so a
+  moving object can briefly keep a stale-AO trail, and camera cuts restart the history.
+  Reflections remain single-sample per frame (roughness-cone grain, shimmer) and no temporal filter
+  is applied to them yet. No spatial-only blur is baked in by design (path-tracing compatibility
+  rules in `docs/progress.md`). Off-screen `--shot` renders one frame and so always shows the raw,
+  unaccumulated first frame.
 - **Path tracing (M9), dynamic geometry/skinning (M10), optimisation/hardening (M11)** are future
   milestones.
 - **Visual differences that are accepted/documented:** water reflections are ray-traced rather
@@ -148,8 +157,10 @@ curated metadata free of proprietary content.
   receivers; the water sheet is not in the ray scene.
 - **Stability:** the renderer ran the menu, neighbourhood and lots on the development machine; one
   live GPU watchdog timeout was reproduced at 3422×1338 with full-size AO + reflections in the
-  neighbourhood and is mitigated by the automatic half-size AO above ~2.6 MP described above.
-  Device loss handling is a quiet bail-out, not recovery. Report other crashes with the
+  neighbourhood. The automatic half-size cap that briefly mitigated it was removed again (P0.1)
+  and the cause is still open; the per-pass log above is the instrument for finding it
+  (`docs/audit-visual-fidelity.md` §5). At 1280×800 the scripted neighbourhood tour ran 360+ live
+  frames cleanly. Device loss handling is a quiet bail-out, not recovery. Report other crashes with the
   `logs/neots2-*.log` and the `crash-*` report folder.
 - **Roughness/Fresnel:** specular reflection weight is coefficient/power based; metadata roughness
   only widens the reflection cone (one ray per pixel); no Fresnel-at-view or energy bookkeeping.

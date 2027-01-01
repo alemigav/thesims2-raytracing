@@ -583,12 +583,14 @@ struct NativeDxrRenderer::Impl {
     std::uint64_t stampFrequency = 0;
     std::uint64_t stampFrames = 0;
     bool stampLoggedOnce = false;
-    // P0.2: ping-pong AO history (RGBA16F: rgb accumulated visibility, a camera distance for rejection).
+    // P0.2: ping-pong AO history (RGBA16F: r accumulated visibility, gb octahedral oriented normal,
+    // a camera distance; all three take part in history rejection).
     ComPtr<ID3D12Resource> giAoHistory[2];
     D3D12_RESOURCE_STATES giAoHistState[2] = {D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON};
     int giAoHistCur = 0;
     bool giAoHistValid = false;
     Mat4 giAoPrevViewProjection{};
+    float giAoFrame = 0.0f;  // P0.2: AO frame index passed to the shader to rotate the sample pattern
 
     // T20 (M7): optional PBR material metadata (docs/materials-m7.md), keyed by material name
     // (lower-case) or "*" for every material without its own entry. The sidecar is an external text
@@ -3485,6 +3487,7 @@ struct NativeDxrRenderer::Impl {
             std::memcpy(c->prevViewProjection, giAoPrevViewProjection.m.data(), sizeof c->prevViewProjection);
             c->history[0] = giAoHistValid ? 1.0f : 0.0f;
             c->history[1] = 0.10f;  // weight of the new sample: ~10 frames to converge, 90 % history
+            c->history[2] = giAoFrame;  // rotates the AO sample pattern every frame (P0.2)
             cmd->SetComputeRootSignature(giRootSignature.Get());
             list4->SetPipelineState1(giState.Get());
             cmd->SetComputeRootConstantBufferView(0, giAoConstants->GetGPUVirtualAddress());
@@ -3533,6 +3536,8 @@ struct NativeDxrRenderer::Impl {
             giAoPrevViewProjection = viewProjection;
             giAoHistValid = true;
             giAoHistCur = histPrev;
+            // Wrap the rotation counter so its float fractional part stays precise in a long session.
+            giAoFrame = giAoFrame >= 1023.0f ? 0.0f : giAoFrame + 1.0f;
         } else {
             giAoHistValid = false;  // no AO pass this frame: the next one starts a fresh history
         }

@@ -45,8 +45,8 @@ Texture2D<float4> ColourTexture : register(t8, space0);   // the frame's rendere
 Texture2D<float> SunMaskTexture : register(t9, space0);   // the frame's sun visibility (white when sun rays are off)
 RWTexture2D<unorm float> AoOut : register(u0, space0);
 RWTexture2D<float4> ReflOut : register(u1, space0);
-Texture2D<float4> AoHistory : register(t10, space0);       // P0.2: previous frame's accumulated AO (rgb, camera distance)
-RWTexture2D<float4> AoHistoryOut : register(u2, space0);   // P0.2: this frame's accumulated AO history
+Texture2D<float4> AoHistory : register(t10, space0);       // P0.2: previous frame's accumulated AO (r visibility, gb octahedral normal, a camera distance)
+RWTexture2D<float4> AoHistoryOut : register(u2, space0);   // P0.2: this frame's accumulated AO history (same layout)
 SamplerState linearWrap : register(s0);   // linear, wrap (cut-out textures, sky cube)
 SamplerState linearClamp : register(s1);  // linear, clamp (wall masks)
 
@@ -62,7 +62,7 @@ cbuffer Gi : register(b1, space0) {
     float4 screen;        // xy: the full target's size in pixels
     float4 sunExtra;      // x: 1 when the frame's sun mask holds ray-traced sun visibility
     row_major float4x4 prevViewProjection;  // P0.2: previous AO frame's view-projection (reprojection into its history)
-    float4 history;       // P0.2: x 1 when the previous AO history is valid, y weight of the new sample (1 = no history)
+    float4 history;       // P0.2: x 1 when the previous AO history is valid, y weight of the new sample (1 = no history), z AO frame index (rotates the sample pattern)
 };
 
 struct GiPayload {
@@ -97,6 +97,9 @@ void RayGen() {
     const uint2 full = aoPass ? min(id * aoScale, fullDims - 1u) : id;
     if (aoPass) {
         AoOut[id] = 1.0;
+        // Invalid history marker: camera distance -1 never matches a real surface, so pixels without
+        // ambient visibility (background, normal-less raster-only passes) reject the next frame too.
+        AoHistoryOut[id] = float4(1.0, 0.0, 0.0, -1.0);
     }
     if (reflPass) {
         ReflOut[id] = float4(0.0, 0.0, 0.0, 1.0);
@@ -135,8 +138,10 @@ void RayGen() {
         const float3 t1 = normalize(cross(n, refAxis));
         const float3 t2 = cross(n, t1);
         // Interleaved gradient noise turns the sample pattern per pixel, so the error reads as fine
-        // grain rather than as bands of the ray pattern (there is no denoise pass yet).
-        const float rnd = frac(52.9829189 * frac(dot(float2(id), float2(0.06711056, 0.00583715))));
+        // grain rather than as bands of the ray pattern. P0.2: the AO frame index shifts the pattern
+        // every frame by the golden ratio, so temporal accumulation integrates successive distinct
+        // 8-ray patterns (about 40 samples after convergence) instead of one static screen-fixed one.
+        const float rnd = frac(52.9829189 * frac(dot(float2(id), float2(0.06711056, 0.00583715))) + history.z * 0.61803398875);
         const float3 origin = pos + n * 0.01;
         uint open = 0u;
         for (uint k = 0u; k < sampleCount; ++k) {
@@ -171,10 +176,16 @@ void RayGen() {
         const float aoNow = (float)open / (float)sampleCount;
         AoOut[id] = aoNow;
         // P0.2: temporal accumulation. Reproject this pixel's world position into the previous AO
-        // frame; accept its history only when it lies on screen and the camera distance stored with
-        // it agrees with this surface (disocclusion / camera-cut rejection). A still or slowly
-        // moving camera converges to smooth full-resolution AO; anything rejected uses the raw value.
+        // frame; accept its history only when it lies on screen, the camera distance stored with it
+        // agrees with this surface (disocclusion / camera-cut rejection) and the stored oriented
+        // normal agrees with this pixel's (a surface that turned, or different geometry in front,
+        // rejects instead of leaving its AO behind). A still or slowly moving camera converges to
+        // smooth full-resolution AO; anything rejected uses the raw value.
         const float camDist = length(pos - eye.xyz);
+        // Octahedral normal encoding into [0, 1]^2 (history g, b; 16-bit floats keep it within ~0.1 degree).
+        const float invL1 = 1.0 / (abs(n.x) + abs(n.y) + abs(n.z));
+        const float3 o = n * invL1;
+        const float2 octEnc = (o.z >= 0.0 ? o.xy : (1.0 - abs(o.yx)) * float2(o.x >= 0.0 ? 1.0 : -1.0, o.y >= 0.0 ? 1.0 : -1.0)) * 0.5 + 0.5;
         float accumulated = aoNow;
         if (history.x > 0.5) {
             const float4 pc = mul(prevViewProjection, float4(pos, 1.0));
@@ -183,13 +194,20 @@ void RayGen() {
                 if (puv.x > 0.0 && puv.x < 1.0 && puv.y > 0.0 && puv.y < 1.0) {
                     const float4 hst = AoHistory.SampleLevel(linearClamp, puv, 0);
                     const float tol = max(0.05, camDist * 0.02);
-                    if (abs(hst.a - camDist) <= tol) {
+                    const float2 e = hst.gb * 2.0 - 1.0;
+                    float3 pn = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+                    if (pn.z < 0.0) {
+                        pn.xy = (1.0 - abs(pn.yx)) * float2(pn.x >= 0.0 ? 1.0 : -1.0, pn.y >= 0.0 ? 1.0 : -1.0);
+                    }
+                    // 0.99 is a ~8 degree tolerance: generous enough for reprojected/bilinear normals on
+                    // curved or grazing surfaces, tight enough to reject turned or different geometry.
+                    if (abs(hst.a - camDist) <= tol && dot(normalize(pn), n) >= 0.99) {
                         accumulated = lerp(hst.r, aoNow, saturate(history.y));
                     }
                 }
             }
         }
-        AoHistoryOut[id] = float4(accumulated, accumulated, accumulated, camDist);
+        AoHistoryOut[id] = float4(accumulated, octEnc.x, octEnc.y, camDist);
     }
 
     if (reflPass && gb.w > 0.5) {
