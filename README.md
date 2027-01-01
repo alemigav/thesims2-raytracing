@@ -1,5 +1,7 @@
 # The Sims 2 Ray Tracing [NeoTS2]
 
+***This project was entirely vibecoded by Deepseek V4.1 flash 1214***
+
 **Hardware ray tracing for The Sims 2, built as a NeoTS2-compatible modification.**
 
 [The Sims 2 Ray Tracing [NeoTS2]](https://github.com/billduhr/thesims2-raytracing) adds an opt-in,
