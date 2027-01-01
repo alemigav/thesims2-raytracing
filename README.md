@@ -16,7 +16,7 @@ but it does not yet reach full visual parity with NeoTS2's SDL GPU renderer.
 | | |
 | --- | --- |
 | Repository | <https://github.com/alemigav/thesims2-raytracing> |
-| Status | Alpha — source drop, actively developed |
+| Status | Alpha — v0.0.1 core release (Windows x64, shaders included) + source |
 | Platform | Windows 10/11 x64 |
 | Graphics | Direct3D 12 with hardware DXR ray tracing (opt-in backend `--renderer dxr`) |
 | Engine base | NeoTS2 `0.4.8-dev` |
@@ -99,7 +99,7 @@ favour of a unified, animation-correct, material-complete ray world:
 
 1. **M8-A — Unified ray-scene and material classification:** explicit per-feature inclusion
    (sun / AO / reflections / GI) per instance category, one shared ray-visible material record, and
-   mirror/tree regression captures. The v0.1.1 instance-mask union TLAS is the first step; it
+   mirror/tree regression captures. The earlier instance-mask union TLAS is the first step; it
    restored GI membership but did not by itself fix mirror shading or animated geometry.
 2. **M8-B — Animated geometry and dynamic acceleration structures:** deformed position/normal
    buffers for skinned/morphed geometry in the ray scene, BLAS builds from them (full rebuild per
@@ -127,6 +127,25 @@ Immediate bug-fix queue in parallel: mirrors, lot-view tree/fence shadows, recei
 lot-imposter/water-sheet receivers, neighbourhood traced sun, family cloud/portraits, and the
 wall/floor seam. Detailed evidence lives in [docs/progress.md](docs/progress.md) and
 [NATIVE_DXR_ALPHA.md](NATIVE_DXR_ALPHA.md).
+
+## Download and play (ready-to-run, no build needed)
+
+The current core release is **[v0.0.1](https://github.com/alemigav/thesims2-raytracing/releases/latest)**.
+It replaces the earlier `v0.1` and `v0.1.1` builds, which have been withdrawn.
+
+1. Download `TheSims2RayTracing-v0.0.1-Windows-x64.zip` from the release page.
+2. Extract the whole zip to a new folder. It already contains everything needed to run:
+   `neots2.exe`, `neots2-launcher.exe`, `SDL3.dll`, the `shaders\` folder with all 61 compiled
+   shaders, and `README.txt`. Nothing else has to be downloaded or copied.
+3. Run `neots2-launcher.exe`; if your Sims 2 folder is not listed, add it; set **Graphics →
+   Renderer** to **Native DXR (experimental, Direct3D 12)**; choose a save folder and click **Play**.
+
+You need your own Sims 2 Legacy/Ultimate Collection copy and a DXR-capable NVIDIA GPU. The
+complete first-run steps, command-line form, switches and troubleshooting are in the packaged
+`README.txt` (also kept in the repository as
+[docs/release-v0.0.1-README.txt](docs/release-v0.0.1-README.txt)). The release page also lists the
+standalone files (`neots2.exe`, `neots2-launcher.exe`, `SDL3.dll`, `shaders.zip`, `README.txt`)
+for anyone updating an existing folder.
 
 ## Requirements
 
@@ -247,9 +266,9 @@ Details: [docs/materials-m7.md](docs/materials-m7.md).
 
 - `src/render/dxr/` — the native Direct3D 12 / DXR renderer backend (`native_dxr_renderer.*`).
 - `src/render/shaders/dxr_*.hlsl` — the backend's HLSL shaders.
-- `prebuilt/shaders/` — compiled DXIL shaders for the v0.1.1 Windows executable; copy this folder
-  next to the downloaded `neots2.exe` (the release page carries the executable, launcher and DLL
-  directly; GitHub's own source archives include this folder).
+- `prebuilt/shaders/` — the 61 compiled DXIL shaders matching the v0.0.1 executable. The release
+  zip already packages them as `shaders\` next to `neots2.exe`; they are kept here as well for
+  source builds/reference, and GitHub's source archives include this folder.
 - [NATIVE_DXR_ALPHA.md](NATIVE_DXR_ALPHA.md) — alpha source-drop notes: build, run, verification,
   limits, credits.
 - [docs/progress.md](docs/progress.md) — milestone status, task board and path-tracing rules.

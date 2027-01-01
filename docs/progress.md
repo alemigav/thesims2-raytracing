@@ -1,7 +1,7 @@
 # The Sims 2 Ray Tracing [NeoTS2] — Progress
 
 Snapshot: 2026-12-30 audit pass against upstream `main` @ `1b67a931c3cab7180922a30505b5bc3db409cb8b`.
-Branch: `main` / tag `v0.1.1` published at <https://github.com/alemigav/thesims2-raytracing>.
+Branch: `main` / core release tag `v0.0.1` published at <https://github.com/alemigav/thesims2-raytracing> (earlier `v0.1` and `v0.1.1` builds withdrawn).
 
 > **SCOPE REVISED 2026-01-01 — external code audit accepted.** The project is re-scoped from
 > feature breadth to a unified, animation-correct, material-complete ray world. The authoritative
