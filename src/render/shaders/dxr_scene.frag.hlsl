@@ -20,7 +20,7 @@ Texture2D<float4> normalTexture : register(t2, space0);
 SamplerState normalSampler : register(s2, space0);
 Texture2D<float> sunMaskTexture : register(t3, space0);  // M5.8: sun visibility per pixel (1 lit, 0 shadowed)
 Texture2D<float4> maskTexture : register(t4, space0);    // a wall's door or window mask (white when none)
-Texture2D<float> aoTexture : register(t5, space0);       // M6: ray-traced ambient visibility (1 = open)
+Texture2D<float4> aoTexture : register(t5, space0);      // M6/P0.2: temporally accumulated ambient visibility in .r (1 = open)
 
 cbuffer Material : register(b1) {
     float4 color;          // the material's diffuse, alpha in w
@@ -112,8 +112,8 @@ float4 main(PSInput input) : SV_Target {
     const int2 pixel = int2(input.position.xy);
     float aoVis = 1.0;
     if (gi.x > 0.0) {
-        aoVis = aoInfo.z > 0.5 ? aoTexture.SampleLevel(lightMapSampler, (float2(pixel) + 0.5) * aoInfo.xy, 0)
-                               : aoTexture.Load(int3(pixel, 0));
+        aoVis = aoInfo.z > 0.5 ? aoTexture.SampleLevel(lightMapSampler, (float2(pixel) + 0.5) * aoInfo.xy, 0).r
+                               : aoTexture.Load(int3(pixel, 0)).r;
     }
     const float ao = gi.x > 0.0 ? max(pow(aoVis, gi.x), 0.05) : 1.0;
     float4 texel = extra.z > 0.5 ? baseTexture.Sample(baseSampler, uv) : float4(1, 1, 1, 1);

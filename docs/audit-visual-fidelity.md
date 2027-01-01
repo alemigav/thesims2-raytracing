@@ -124,3 +124,32 @@ P0/P1 items are queued for the next passes in the order above.
   spikes) to catch the event — prime suspects are the live scene repack/upload bursts and BLAS/TLAS
   work in the same submission, not the AO ray count. Until it is found, the alpha note tells users
   to pick Half Size / lower resolution if a timeout occurs.
+
+## 6. P0.2 first increment (landed): temporal accumulation for AO
+
+The AO ray generator (`dxr_gi.hlsl`) now accumulates over frames through a ping-pong RGBA16F
+history at the AO target's resolution (full or half), with no new pass and no new target beyond the
+two history textures (`giAoHistory[2]`):
+
+- Each AO pixel computes its 8 rays as before, writes the raw value to `AoOut` and then blends with
+  the previous frame's accumulated value (`history[1]` = 0.10 weight for the new sample, i.e. ~10
+  frames to converge, 90 % history).
+- Reprojection uses the previous AO frame's view-projection (`GiConstants.prevViewProjection`,
+  stored when the AO pass records). The history sample is accepted only when the previous pixel is
+  on screen and the camera distance stored in its alpha agrees with the current surface
+  (`abs(hist.a - camDist) <= max(0.05 m, 2 %)`) — camera cuts, newly disoccluded surfaces and
+  surfaces at different depths fall back to the raw sample instead of ghosting.
+- History is reset on resize/target recreation, on scene upload and whenever an AO pass is skipped
+  (`giAoHistValid`); the first frame after that writes the raw value.
+- The scene shader reads the accumulated history (`kSrvAo` now points at the RGBA16F history of
+  the frame, `.r`); the GI root signature gained two tables (t10 previous history, u2 written
+  history); the reflection pass binds valid stand-ins.
+
+Verification (`artifacts/dxr-m6/`, `artifacts/dxr-t19/`): lot default `--gpu-debug` unchanged
+`83C04A28…` (AO off, history unused); lot `--ambient-occlusion 1.4 --full-size-occlusion --gpu-debug`
+`424DD1C8…` with 0 debug errors/warnings (AO pass 2.05 ms; first frame raw, later frames blend);
+neighbourhood F001 with the same AO options `--gpu-debug` clean (`p02_hood_ao_dbg.png`, AO 4.25 ms
+on the first timed frame, no D3D12 messages, no state/validation errors). Grain and swimming under
+trees are now averaged across frames at full resolution whenever the view is still or moving
+slowly; large camera cuts intentionally restart the history. Per-frame rotated sample patterns and
+a spatial pass are not added — the temporal filter is the denoiser base for M8.

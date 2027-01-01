@@ -45,6 +45,8 @@ Texture2D<float4> ColourTexture : register(t8, space0);   // the frame's rendere
 Texture2D<float> SunMaskTexture : register(t9, space0);   // the frame's sun visibility (white when sun rays are off)
 RWTexture2D<unorm float> AoOut : register(u0, space0);
 RWTexture2D<float4> ReflOut : register(u1, space0);
+Texture2D<float4> AoHistory : register(t10, space0);       // P0.2: previous frame's accumulated AO (rgb, camera distance)
+RWTexture2D<float4> AoHistoryOut : register(u2, space0);   // P0.2: this frame's accumulated AO history
 SamplerState linearWrap : register(s0);   // linear, wrap (cut-out textures, sky cube)
 SamplerState linearClamp : register(s1);  // linear, clamp (wall masks)
 
@@ -59,6 +61,8 @@ cbuffer Gi : register(b1, space0) {
     float4 extra;         // x: 1 when the sky cube is bound, y: 1 when reflections are computed, z: the AO pass's downscale (1 or 2)
     float4 screen;        // xy: the full target's size in pixels
     float4 sunExtra;      // x: 1 when the frame's sun mask holds ray-traced sun visibility
+    row_major float4x4 prevViewProjection;  // P0.2: previous AO frame's view-projection (reprojection into its history)
+    float4 history;       // P0.2: x 1 when the previous AO history is valid, y weight of the new sample (1 = no history)
 };
 
 struct GiPayload {
@@ -164,7 +168,28 @@ void RayGen() {
                 ++open;
             }
         }
-        AoOut[id] = (float)open / (float)sampleCount;
+        const float aoNow = (float)open / (float)sampleCount;
+        AoOut[id] = aoNow;
+        // P0.2: temporal accumulation. Reproject this pixel's world position into the previous AO
+        // frame; accept its history only when it lies on screen and the camera distance stored with
+        // it agrees with this surface (disocclusion / camera-cut rejection). A still or slowly
+        // moving camera converges to smooth full-resolution AO; anything rejected uses the raw value.
+        const float camDist = length(pos - eye.xyz);
+        float accumulated = aoNow;
+        if (history.x > 0.5) {
+            const float4 pc = mul(prevViewProjection, float4(pos, 1.0));
+            if (pc.w > 1e-4) {
+                const float2 puv = float2(pc.x / pc.w * 0.5 + 0.5, 1.0 - (pc.y / pc.w * 0.5 + 0.5));
+                if (puv.x > 0.0 && puv.x < 1.0 && puv.y > 0.0 && puv.y < 1.0) {
+                    const float4 hst = AoHistory.SampleLevel(linearClamp, puv, 0);
+                    const float tol = max(0.05, camDist * 0.02);
+                    if (abs(hst.a - camDist) <= tol) {
+                        accumulated = lerp(hst.r, aoNow, saturate(history.y));
+                    }
+                }
+            }
+        }
+        AoHistoryOut[id] = float4(accumulated, accumulated, accumulated, camDist);
     }
 
     if (reflPass && gb.w > 0.5) {

@@ -1,4 +1,4 @@
-﻿// Milestone 5.5: the native Direct3D 12 / DXR backend running as the game's own renderer.
+// Milestone 5.5: the native Direct3D 12 / DXR backend running as the game's own renderer.
 //
 // This first in-game step owns the device, direct queue and DXGI flip-model swapchain on the HWND
 // of the SDL window the game already made (SDL GPU is never created), verifies DXR tier 1.0 at
@@ -146,6 +146,8 @@ constexpr UINT kSrvDepth = 10, kSrvCutouts = 11, kSrvSunMask = 12, kSrvSunUav = 
 // (t0..t2). The colour copy of the frame (for screen-space reflection hit colours) follows.
 constexpr UINT kSrvGbuf = 14, kSrvGbuf2 = 15, kSrvRefl = 16, kSrvAo = 17, kSrvAoUav = 18, kSrvReflUav = 19;
 constexpr UINT kSrvColour = 20;
+// P0.2: the AO history descriptors live in the two otherwise unused leading slots of the heap.
+constexpr UINT kSrvAoHistPrev = 0, kSrvAoHistOut = 1;
 // T19: the neighborhood's road texture array (and, next to it, the terrain light map the roads are
 // multiplied by) for the road pass; the lot imposters' own textures follow each frame's dynamic slots.
 constexpr UINT kSrvRoads = 21;
@@ -207,8 +209,11 @@ struct alignas(16) GiConstants {
     float extra[4];            // x: 1 when the sky cube is bound, y: 1 when reflections are computed
     float screen[4];           // xy: the target's size in pixels
     float sunExtra[4];         // T18: x: 1 when the frame's sun mask holds ray-traced sun visibility
+    // P0.2: temporal AO accumulation (docs/audit-visual-fidelity.md).
+    float prevViewProjection[16];  // the previous AO frame's view-projection, to reproject into its history
+    float history[4];              // x: 1 when the previous frame's history is valid; y: weight of the new sample (1 = no history)
 };
-static_assert(sizeof(GiConstants) == 256);
+static_assert(sizeof(GiConstants) == 336);
 
 // The debug layer's stored messages, printed to the log and counted. Only made when --gpu-debug
 // asked for the checks and the runtime has the layer.
@@ -578,6 +583,12 @@ struct NativeDxrRenderer::Impl {
     std::uint64_t stampFrequency = 0;
     std::uint64_t stampFrames = 0;
     bool stampLoggedOnce = false;
+    // P0.2: ping-pong AO history (RGBA16F: rgb accumulated visibility, a camera distance for rejection).
+    ComPtr<ID3D12Resource> giAoHistory[2];
+    D3D12_RESOURCE_STATES giAoHistState[2] = {D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON};
+    int giAoHistCur = 0;
+    bool giAoHistValid = false;
+    Mat4 giAoPrevViewProjection{};
 
     // T20 (M7): optional PBR material metadata (docs/materials-m7.md), keyed by material name
     // (lower-case) or "*" for every material without its own entry. The sidecar is an external text
@@ -2284,7 +2295,13 @@ struct NativeDxrRenderer::Impl {
         ranges[5].BaseShaderRegister = 1;
         D3D12_DESCRIPTOR_RANGE colourRange = srvRange(8, 1);
         D3D12_DESCRIPTOR_RANGE sunRange = srvRange(9, 1);  // T18: the frame's sun visibility for hit shading
-        D3D12_ROOT_PARAMETER params[13]{};
+        D3D12_DESCRIPTOR_RANGE aoHistRange = srvRange(10, 1);  // P0.2: the previous frame's AO history (t10)
+        D3D12_DESCRIPTOR_RANGE aoHistOutRange{};
+        aoHistOutRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        aoHistOutRange.NumDescriptors = 1;
+        aoHistOutRange.BaseShaderRegister = 2;  // u2: this frame's accumulated AO history
+        aoHistOutRange.RegisterSpace = 0;
+        D3D12_ROOT_PARAMETER params[15]{};
         // The constants are a root CBV (b1) to a small upload buffer (a 256-byte root-constant block
         // plus four root SRVs and eight tables would exceed the 64-unit root signature limit).
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -2307,6 +2324,12 @@ struct NativeDxrRenderer::Impl {
         params[12].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[12].DescriptorTable = {1, &sunRange};
         params[12].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[13].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[13].DescriptorTable = {1, &aoHistRange};
+        params[13].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[14].DescriptorTable = {1, &aoHistOutRange};
+        params[14].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -2323,7 +2346,7 @@ struct NativeDxrRenderer::Impl {
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samplers[1].ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC rs{};
-        rs.NumParameters = 13;
+        rs.NumParameters = 15;
         rs.pParameters = params;
         rs.NumStaticSamplers = 2;
         rs.pStaticSamplers = samplers;
@@ -2480,6 +2503,11 @@ struct NativeDxrRenderer::Impl {
         gbufferTarget2.Reset();
         giAo.Reset();
         giRefl.Reset();
+        giAoHistory[0].Reset();
+        giAoHistory[1].Reset();
+        giAoHistState[0] = giAoHistState[1] = D3D12_RESOURCE_STATE_COMMON;
+        giAoHistCur = 0;
+        giAoHistValid = false;
         colourCopy.Reset();
         giRtvHeap.Reset();
         giWidth = 0;
@@ -2522,12 +2550,16 @@ struct NativeDxrRenderer::Impl {
         if (!make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, w, h, gbufferTarget, "G-buffer") ||
             !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, w, h, gbufferTarget2, "G-buffer scale") ||
             !make(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aoW, aoH, giAo, "AO") ||
+            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aoW, aoH, giAoHistory[0], "AO history 0") ||
+            !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aoW, aoH, giAoHistory[1], "AO history 1") ||
             !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, w, h, giRefl, "reflection") ||
             !make(kFormat, D3D12_RESOURCE_FLAG_NONE, w, h, colourCopy, "colour copy")) {
             gbufferTarget.Reset();
             gbufferTarget2.Reset();
             giAo.Reset();
             giRefl.Reset();
+            giAoHistory[0].Reset();
+            giAoHistory[1].Reset();
             colourCopy.Reset();
             return false;
         }
@@ -2542,6 +2574,8 @@ struct NativeDxrRenderer::Impl {
             gbufferTarget2.Reset();
             giAo.Reset();
             giRefl.Reset();
+            giAoHistory[0].Reset();
+            giAoHistory[1].Reset();
             colourCopy.Reset();
             return false;
         }
@@ -2551,12 +2585,21 @@ struct NativeDxrRenderer::Impl {
         rtv.ptr += giRtvDescriptorSize;
         device->CreateRenderTargetView(gbufferTarget2.Get(), nullptr, rtv);
         if (!giAoConstants &&
-            !makeMappedUpload(256, giAoConstants, reinterpret_cast<void**>(&giAoConstantsMapped), "GI AO constants")) {
+            !makeMappedUpload(sizeof(GiConstants), giAoConstants, reinterpret_cast<void**>(&giAoConstantsMapped), "GI AO constants")) {
             return false;
         }
         if (!giReflConstants &&
-            !makeMappedUpload(256, giReflConstants, reinterpret_cast<void**>(&giReflConstantsMapped), "GI reflection constants")) {
+            !makeMappedUpload(sizeof(GiConstants), giReflConstants, reinterpret_cast<void**>(&giReflConstantsMapped), "GI reflection constants")) {
             return false;
+        }
+        // P0.2: valid default descriptors for the AO history slots, so the reflection dispatch can
+        // always bind the history tables even on frames where no AO pass runs.
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC huav{};
+            huav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            huav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateShaderResourceView(giAoHistory[0].Get(), nullptr, srvCpu(kSrvAoHistPrev));
+            device->CreateUnorderedAccessView(giAoHistory[1].Get(), nullptr, &huav, srvCpu(kSrvAoHistOut));
         }
         giWidth = w;
         giHeight = h;
@@ -3374,11 +3417,22 @@ struct NativeDxrRenderer::Impl {
         stamp(cmd, 3);
         giAoSrvValid = false;
         if (gbuffer && aoStrength > 0.0f) {
+            // P0.2: this frame writes the accumulated AO into history[histCur] and reads the previous
+            // frame's accumulation from history[histPrev] (ping-pong).
+            const int histCur = giAoHistCur;
+            const int histPrev = 1 - histCur;
+            if (giAoHistState[histPrev] != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+                transition(cmd, giAoHistory[histPrev].Get(), giAoHistState[histPrev], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                giAoHistState[histPrev] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            }
             if (giAoState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
                 transition(cmd, giAo.Get(), giAoState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             if (giReflState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
                 transition(cmd, giRefl.Get(), giReflState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            if (giAoHistState[histCur] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                transition(cmd, giAoHistory[histCur].Get(), giAoHistState[histCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
@@ -3387,12 +3441,14 @@ struct NativeDxrRenderer::Impl {
                 device->CreateUnorderedAccessView(giAo.Get(), nullptr, &uav, srvCpu(kSrvAoUav));
                 uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 device->CreateUnorderedAccessView(giRefl.Get(), nullptr, &uav, srvCpu(kSrvReflUav));
+                device->CreateUnorderedAccessView(giAoHistory[histCur].Get(), nullptr, &uav, srvCpu(kSrvAoHistOut));
                 D3D12_SHADER_RESOURCE_VIEW_DESC s{};
                 s.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 s.Texture2D.MipLevels = 1;
                 device->CreateShaderResourceView(gbufferTarget.Get(), &s, srvCpu(kSrvGbuf));
+                device->CreateShaderResourceView(giAoHistory[histPrev].Get(), nullptr, srvCpu(kSrvAoHistPrev));
             }
             GiConstants* c = reinterpret_cast<GiConstants*>(giAoConstantsMapped);
             std::memset(c, 0, sizeof *c);
@@ -3425,6 +3481,10 @@ struct NativeDxrRenderer::Impl {
             c->screen[0] = static_cast<float>(w);
             c->screen[1] = static_cast<float>(h);
             c->sunExtra[0] = sunOn && sun != nullptr && sunState ? 1.0f : 0.0f;
+            // P0.2: temporal AO accumulation constants.
+            std::memcpy(c->prevViewProjection, giAoPrevViewProjection.m.data(), sizeof c->prevViewProjection);
+            c->history[0] = giAoHistValid ? 1.0f : 0.0f;
+            c->history[1] = 0.10f;  // weight of the new sample: ~10 frames to converge, 90 % history
             cmd->SetComputeRootSignature(giRootSignature.Get());
             list4->SetPipelineState1(giState.Get());
             cmd->SetComputeRootConstantBufferView(0, giAoConstants->GetGPUVirtualAddress());
@@ -3440,6 +3500,8 @@ struct NativeDxrRenderer::Impl {
             cmd->SetComputeRootDescriptorTable(10, srvGpu(kSrvReflUav));
             cmd->SetComputeRootDescriptorTable(11, srvGpu(kSrvWhite));  // the colour copy: not read in the AO pass
             cmd->SetComputeRootDescriptorTable(12, srvGpu(c->sunExtra[0] > 0.5f ? kSrvSunMask : kSrvWhite));
+            cmd->SetComputeRootDescriptorTable(13, srvGpu(kSrvAoHistPrev));
+            cmd->SetComputeRootDescriptorTable(14, srvGpu(kSrvAoHistOut));
             const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
             D3D12_DISPATCH_RAYS_DESC gr{};
             gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -3455,17 +3517,24 @@ struct NativeDxrRenderer::Impl {
             giAoState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             transition(cmd, giRefl.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             giReflState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            transition(cmd, giAoHistory[histCur].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            giAoHistState[histCur] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             {
-                // The scene shader reads the raw visibility: point-sampled at full size, bilinearly
-                // upsampled from half size (denoising is left to the M8 temporal/denoise milestone).
+                // P0.2: the scene shader reads this frame's accumulated AO history (RGBA16F, .r):
+                // point-sampled at full size, bilinearly upsampled from half size when Half Size is on.
                 D3D12_SHADER_RESOURCE_VIEW_DESC s{};
-                s.Format = DXGI_FORMAT_R8_UNORM;
+                s.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 s.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(giAo.Get(), &s, srvCpu(kSrvAo));
+                device->CreateShaderResourceView(giAoHistory[histCur].Get(), &s, srvCpu(kSrvAo));
                 giAoSrvValid = true;
             }
+            giAoPrevViewProjection = viewProjection;
+            giAoHistValid = true;
+            giAoHistCur = histPrev;
+        } else {
+            giAoHistValid = false;  // no AO pass this frame: the next one starts a fresh history
         }
         stamp(cmd, 4);
         transition(cmd, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -3579,6 +3648,9 @@ struct NativeDxrRenderer::Impl {
         cmd->SetComputeRootDescriptorTable(10, srvGpu(kSrvReflUav));
         cmd->SetComputeRootDescriptorTable(11, srvGpu(kSrvColour));
         cmd->SetComputeRootDescriptorTable(12, srvGpu(sunOn ? kSrvSunMask : kSrvWhite));
+        // P0.2: the reflection pass does not read the AO history, but binds valid tables to its slots.
+        cmd->SetComputeRootDescriptorTable(13, srvGpu(kSrvAoHistPrev));
+        cmd->SetComputeRootDescriptorTable(14, srvGpu(kSrvAoHistOut));
         const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
         D3D12_DISPATCH_RAYS_DESC gr{};
         gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
