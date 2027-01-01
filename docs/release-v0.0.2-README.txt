@@ -1,0 +1,134 @@
+The Sims 2 Ray Tracing [NeoTS2] - v0.0.2 Core Alpha (Windows x64)
+=================================================================
+
+Hardware ray tracing for The Sims 2. This is the first core release of the project and replaces
+the earlier v0.1 and v0.1.1 alpha builds, which had a crash during play and have been withdrawn.
+
+Project page: https://github.com/billduhr/thesims2-raytracing
+Showcase video: https://youtu.be/WP82kE5O2xI
+  "I Added Ray Tracing to The Sims 2. It Looks Like a Different Game!"
+
+
+WHAT YOU NEED
+-------------
+- Windows 10 or 11, 64-bit.
+- An NVIDIA ray-tracing graphics card (developed and verified on an NVIDIA GeForce Turing-class
+  GPU with 8 GB, driver 32.0.16.1062). Other ray-tracing cards are untested.
+- Your own copy of The Sims 2 Legacy Collection or Ultimate Collection. No game files are included.
+- A save folder for NeoTS2 to use (the launcher can create or choose one for you).
+
+
+WHAT IS IN THIS ZIP
+-------------------
+Extract ALL of these into one folder and keep them together:
+
+  neots2.exe           the game with the native Direct3D 12 / DXR ray-tracing renderer
+  neots2-launcher.exe  the easy way to start the game (choose the renderer, install and save folder)
+  SDL3.dll             runtime library needed by the executables
+  shaders\             all 61 precompiled shaders - ALREADY INCLUDED, required at runtime
+  README.txt           this file
+
+Everything is bundled: you do NOT need to download shaders or anything else separately.
+
+
+HOW TO PLAY (recommended: use the launcher)
+-------------------------------------------
+1. Right-click the downloaded .zip and choose "Extract All..." to a new empty folder, for example
+   C:\Games\TheSims2RayTracing-v0.0.2 . Do not run the game from inside the .zip.
+2. Open the extracted folder and start neots2-launcher.exe .
+3. If your Sims 2 folder is not listed, click "Add another install..." and select it
+   (for Steam this is usually:
+    C:\Program Files (x86)\Steam\steamapps\common\The Sims 2 Legacy Collection).
+4. Under "Graphics", "Renderer" already defaults to "Native DXR (experimental, Direct3D 12)".
+   Leave it selected (if it was changed, choose it again).
+5. Choose or create a save folder, then click "Play".
+
+
+HOW TO PLAY FROM THE COMMAND LINE (optional)
+--------------------------------------------
+Open Command Prompt or PowerShell in the extracted folder and run:
+
+  neots2.exe "<game install folder>" --menu --user "<save folder>" --renderer dxr --fit-screen --no-game-tips
+
+For example:
+
+  neots2.exe "C:\Program Files (x86)\Steam\steamapps\common\The Sims 2 Legacy Collection" --menu --user "C:\Games\NeoTS2 Save" --renderer dxr --fit-screen --no-game-tips
+
+Keep the quotes around paths that contain spaces. To use NeoTS2's original renderer instead, pass
+--renderer sdlgpu.
+
+
+HOW TO TELL IT IS WORKING
+--------------------------
+The game writes a log to the logs folder next to neots2.exe (logs\neots2-YYYYMMDD-HHMMSS.log).
+A healthy ray-tracing session logs:
+
+  drawing with NVIDIA ... (direct3d12 native dxr)
+  dxr: native frame ... ray-traced sun shadows, ray-traced reflections, ray-traced AO
+
+If DXR cannot start, the log explains why and the game falls back to the SDL GPU renderer for that
+session; it cannot switch renderers until restarted. If the shaders folder is missing, keep
+shaders\ next to neots2.exe exactly as extracted.
+
+
+WHAT IS NEW IN v0.0.2
+---------------------
+- Smoother play: new and replaced scene parts (Sims changing outfits, objects appearing)
+  are now added incrementally into the existing GPU buffers instead of re-uploading the whole
+  scene. Texture and cut-out updates are incremental too.
+- Neighborhood and lot surroundings (terrain paints, roads, water sheet, lot imposters, sea haze)
+  now refresh without rebuilding the whole scene.
+- Scene uploads run on an asynchronous upload queue, so the game does not stall waiting for
+  every texture or mesh copy.
+- If replaced meshes ever fill the reserved geometry buffers, the dead ranges are compacted
+  away without re-decoding the whole scene.
+- Fixed transparent Sims: Sim pixels now write their own depth and reflection data, so mirrors,
+  water and glossy floors no longer show through them.
+- Improved tree/foliage shadows: alpha-tested shadows now also cover blended-hair card cut-outs,
+  so those cards cast leaf shapes instead of a solid rectangle.
+- Added the work in this release was verified with the default lot off-screen test (zero D3D12
+  validation errors/warnings under --gpu-debug) and live animated household runs at 1920x1080.
+
+
+KNOWN LIMITS (ALPHA SOFTWARE)
+-----------------------------
+This is an alpha renderer, not full parity with NeoTS2's SDL GPU renderer:
+- Mirror close-ups still lack full material/normal-map evaluation; some reflected objects use
+  simplified shading (planned M8-D).
+- Temporal denoising and motion-vector reconstruction are not implemented yet (planned M8-E);
+  reflections are single-sample and AO/sun use history only.
+- The renderer still waits for the GPU after each presented frame; the planned multi-frame
+  resource ring (M8-C/C4) is not implemented yet.
+- Family cloud / family portraits / Sim thumbnails that need off-screen instance pictures, and
+  projected Sim/lamp shadow pictures, are not implemented yet in the DXR renderer (planned M8-F).
+- Particles/effects playback, snow, cel shading, caustics and some material features are missing
+  or partial.
+- If a solid rectangular shadow still appears under a particular tree, that tree's leaf material
+  is outside the blended-hair shadow cut-out fix and would need its material flags captured.
+- Use --renderer sdlgpu if you want the complete NeoTS2 renderer.
+More details, known issues and the roadmap are in the repository README and docs folder.
+
+
+OPTIONAL SWITCHES
+-----------------
+  --renderer dxr / sdlgpu      choose native DXR or NeoTS2's original renderer
+  --gpu-debug                  D3D12 debug layer + GPU validation (slow; for bug reports)
+  --ambient-occlusion <n>      ambient occlusion strength (0 turns it off)
+  --full-size-occlusion        full-resolution AO (or "Half Size" in the game's Graphics options)
+  --pool-style-ponds           pond-style water in pools
+  --pool-style-sea             pool-style sea in neighborhoods
+  --sun-shadows                explicit ray-traced sun shadows (default on lots in DXR)
+
+
+REPORTING A PROBLEM
+-------------------
+Attach logs\neots2-*.log and, if present, the logs\crash-* folder from the game folder. Logs and
+crash reports are stored only on your computer; nothing is uploaded automatically.
+
+
+LINKS AND LICENSE
+-----------------
+Repository and documentation: https://github.com/billduhr/thesims2-raytracing
+License: MIT with the Commons Clause (same as NeoTS2).
+The Sims 2 is a trademark of Electronic Arts Inc. This is an independent fan modification and is
+not affiliated with, endorsed by or sponsored by EA, Maxis or the NeoTS2 project.
