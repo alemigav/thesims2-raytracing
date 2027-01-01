@@ -17,7 +17,7 @@ Scope: native DXR acceleration structures over the real `fridgeCheap` MeshPack g
 ## 2. Commands
 
 ```powershell
-cmake -S neots2-rtx\tools\dxr_as -B build-dxr-as -G "Visual Studio 17 2022" -A x64
+cmake -S thesims2-raytracing\tools\dxr_as -B build-dxr-as -G "Visual Studio 17 2022" -A x64
 cmake --build build-dxr-as --config Release --parallel
 build-dxr-as\Release\dxr_as.exe artifacts\dxr-mesh\fridgeCheap.ts2m3
 ```

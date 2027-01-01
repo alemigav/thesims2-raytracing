@@ -3,7 +3,7 @@
 Status: **VERIFIED** for the scope below — the game's own lot scene is drawn by the native Direct3D 12 backend (`--renderer dxr`) through `FramePlan::collectDraws` with a native vertex/index buffer pair, a reversed-Z depth buffer and a texture-less flat-shaded pixel shader. Geometry, transforms, culling and draw order match the SDL GPU baseline for the opaque and layered lists; textures, terrain, sky, water, blended surfaces, shadows, UI sprites and the optional passes are **not** drawn natively yet (documented below).
 
 Branch: `feature/native-dxr-renderer` (local only). Parent commit `df72f29` (M5.5 shell), base upstream `1b67a931`.
-Machine and toolchain as in `docs/native-backend-m55.md` (RTX 2070, driver 32.0.16.1062, MSVC 14.44, `NEOTS2_DXR=ON`).
+Machine and toolchain as in `docs/native-backend-m55.md` (the test GPU, driver 32.0.16.1062, MSVC 14.44, `NEOTS2_DXR=ON`).
 
 Artifacts are in the project-level `artifacts/dxr-m56/` folder (outside the repo).
 
@@ -59,12 +59,12 @@ Buffers and targets:
 
 ## 4. Commands and results
 
-All runs use `neots2-rtx\build\Release\neots2.exe` built from this change (`cmake --build neots2-rtx\build --config Release --target neots2 --parallel`, exit 0, 0 warnings/errors) and the same install/save/lot as M5.5 (`G:\SteamLibrary\steamapps\common\The Sims 2 Legacy Collection`; isolated `baseline-save\`; `baseline-save\Neighborhoods\N001\Lots\N001_Lot82.package`).
+All runs use `thesims2-raytracing\build\Release\neots2.exe` built from this change (`cmake --build thesims2-raytracing\build --config Release --target neots2 --parallel`, exit 0, 0 warnings/errors) and the same install/save/lot as M5.5 (`G:\SteamLibrary\steamapps\common\The Sims 2 Legacy Collection`; isolated `baseline-save\`; `baseline-save\Neighborhoods\N001\Lots\N001_Lot82.package`).
 
 | # | What | Command (abridged; logs under `artifacts/dxr-m56/`) | Result |
 | --- | --- | --- | --- |
 | 1 | Lot, native raster, off-screen shot | `neots2.exe "<install>" <lot> --time 3 --seed 1 --renderer dxr --shot artifacts\dxr-m56\lot_scene.png` | exit 0 in 10.1 s; scene built (722 objects, 620 walls, 19 roofs, 9 terrain paints); `scene geometry uploaded: 2073 meshes, 5967 primitives, 81.97 MB vertices + 5.54 MB indices`; `native raster frame 1280x800: 3641 draws (3632 opaque, 9 layered, 956 blended skipped), 938000 triangles`; wrote `lot_scene.png` (229,334 B); `1 off-screen frames, 0 debug errors, 0 debug warnings` |
-| 2 | SDL GPU baseline at the same camera and size | same + `--renderer sdlgpu`, target `lot_scene_sdlgpu.png` | exit 0; `drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12)`; wrote 1280x800 PNG — side-by-side in §5 |
+| 2 | SDL GPU baseline at the same camera and size | same + `--renderer sdlgpu`, target `lot_scene_sdlgpu.png` | exit 0; `drawing with NVIDIA GeForce Turing-class GPU, driver 32.0.16.1062 (direct3d12)`; wrote 1280x800 PNG — side-by-side in §5 |
 | 3 | Lot, `--gpu-debug` | same as #1 + `--gpu-debug`, target `lot_scene_gpudebug.png` | exit 0; **0 stderr lines**, `0 debug errors, 0 debug warnings` (after fixing debug warning #820 by passing a clear value to the off-screen target), only the informational GBV startup message (#1016) |
 | 4 | Lot, `--bench 5` | same as #1 + `--bench 5`, target `lot_scene_bench.png` | exit 0; `5 frames timed: gpu frame: 5 calls, 8.311 ms on average, 9.439 ms longest` (1280x800, off-screen path incl. target creation, fence wait and 4 MB read-back copy); 16 off-screen frames; 0 debug errors/warnings |
 | 5 | Determinism | SHA-256 of #1, #3, #4 outputs | all three files identical: `b5f4d79e31351dfc…` |

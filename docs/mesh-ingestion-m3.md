@@ -10,17 +10,17 @@ Scope: one real static model loaded through NeoTS2's own CPU pipeline (`scene::A
 | `mesh_ingest` tool | `tools/mesh_ingest/main.cpp`, CMake target added in `CMakeLists.txt` (next to `ts2index`) | Loads a model by name from the user's install with `scene::Assets` + `SceneBuilder`, packs it with `packMesh` (real `MeshPack`), prints the format/bounds facts, computes a content hash, frames a `render::Camera`, calls `render::FrameView::make`, writes `*.ts2m3` (header + primitive records + 17-float vertices + u32 indices) |
 | `dxr_mesh` tool | `tools/dxr_mesh/{CMakeLists.txt, mesh_raster.hlsl, main.cpp}` (standalone, links only `d3d12 dxgi dxguid`) | Reads `*.ts2m3`, uploads the real packed stream, draws each primitive alone with an exact tint (D3D12 raster PSO, VS 6_0/PS 6_0, no depth), reads the target back, verifies projected triangle centroids, measures winding with `CULL_BACK`/`CULL_FRONT`, writes a tint composite BMP |
 
-Builds: `neots2-rtx/build/Release/mesh_ingest.exe`; `build-dxr-mesh/Release/dxr_mesh.exe` + `mesh_raster_vs.dxil` / `mesh_raster_ps.dxil`.
+Builds: `thesims2-raytracing/build/Release/mesh_ingest.exe`; `build-dxr-mesh/Release/dxr_mesh.exe` + `mesh_raster_vs.dxil` / `mesh_raster_ps.dxil`.
 Artifacts: project-level `artifacts/dxr-mesh/` (`mesh_ingest.log`, `fridgeCheap.ts2m3`, `dxr_mesh.log`, `mesh_tint.bmp`, `mesh_tint.png`).
 
 ## 2. Commands
 
 ```powershell
 # ingest (uses the unpacked Legacy Collection install)
-neots2-rtx\build\Release\mesh_ingest.exe "G:\...\The Sims 2 Legacy Collection" fridgeCheap artifacts\dxr-mesh\fridgeCheap.ts2m3 1024
+thesims2-raytracing\build\Release\mesh_ingest.exe "G:\...\The Sims 2 Legacy Collection" fridgeCheap artifacts\dxr-mesh\fridgeCheap.ts2m3 1024
 
 # native D3D12 raster ingestion test
-cmake -S neots2-rtx\tools\dxr_mesh -B build-dxr-mesh -G "Visual Studio 17 2022" -A x64
+cmake -S thesims2-raytracing\tools\dxr_mesh -B build-dxr-mesh -G "Visual Studio 17 2022" -A x64
 cmake --build build-dxr-mesh --config Release --parallel
 build-dxr-mesh\Release\dxr_mesh.exe artifacts\dxr-mesh\fridgeCheap.ts2m3 --out artifacts\dxr-mesh
 ```

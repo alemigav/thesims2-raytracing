@@ -32,9 +32,9 @@ Status: `IN PROGRESS` — facts recorded from the checkout and linked license te
 | Direct3D 12 / DXR runtime | OS-provided; headers from Windows SDK 10.0.26100.0 | No extra redistribution beyond the SDK; `d3d12.lib`, `dxgi.lib` |
 | DXC (shader compiler) | build-time tool from Windows SDK (`dxc.exe` 1.9.2602.17) | Build-time only; DXC runtime (`dxcompiler.dll`) not needed at runtime if shaders are compiled ahead of time |
 | DirectX Agility SDK (`D3D12Core.dll`) | **not required**, not selected | Would add its own redistribution license; only adopt if a needed feature is unavailable from the OS runtime — not the case for Tier 1.0 baseline per probe |
-| NVIDIA NRD | optional, M8 evaluation only | License must be reviewed before adoption (`https://github.com/NVIDIA-RTX/NRD/blob/master/LICENSE.txt`); not mandatory |
+| NVIDIA NRD | optional, M8 evaluation only | License must be reviewed before adoption (see the NVIDIA NRD project's own license); not mandatory |
 | DLSS / NGX | optional, M8 only | Separate SDK, hardware and deployment terms; not mandatory |
-| RTXGI / RTXDI | not planned | — |
+| NVIDIA ray-traced GI / direct-lighting SDKs | not planned | — |
 | AI asset-enhancement tooling (offline) | not planned | Any library added must have its license recorded here before use |
 
 No third-party SDK is required for the first DXR dispatch (prompt constraint 14).

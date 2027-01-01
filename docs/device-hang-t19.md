@@ -14,7 +14,7 @@ investigating it are fixed and verified, and the device-loss aftermath is now qu
 - `18:53:46.920 error: dxr: the graphics device was removed (0x887A0006, DXGI_ERROR_DEVICE_HUNG)
   after Present` and `slow frame: 6440 ms`. Windows System log: `nvlddmkm` error events at
   18:53:40 and `Display: nvlddmkm stopped responding and has successfully recovered` (TDR) at
-  18:53:46. An RTX 2070 at driver 32.0.16.1062.
+  18:53:46. An the test GPU at driver 32.0.16.1062.
 - Every later `making a WxH texture failed (0x887A0005)` / `texture staging buffer failed
   (0x887A0005)` is the dead device (`DXGI_ERROR_DEVICE_REMOVED`) answering the app's UI texture
   uploads while the renderer kept taking work.
@@ -105,7 +105,7 @@ A subsequent scripted menu run (20:09:55–20:10:37, build `e28b1b2`) reproduced
 in the 3422×1338 test save, flight through the neighbourhood (3650 scene draws, 250k triangles,
 lane imposters 113,878 tris in the TLAS, reflections + AO with the saved full-size AO setting),
 about 13 s of frames, then `DXGI_ERROR_DEVICE_HUNG after Present` again. With full-size 8-sample AO
-at 4.58 MP (36.6 M rays per frame) plus reflections in one submission, the RTX 2070 exceeded the
+at 4.58 MP (36.6 M rays per frame) plus reflections in one submission, the test GPU exceeded the
 Windows GPU watchdog (> 2 s).
 
 Mitigation in `native_dxr_renderer.cpp`: above `kFullAoMaxPixels = 2,600,000` pixels a requested
@@ -121,7 +121,7 @@ capture logs the note and completes in 12.2 s with no device loss and no validat
 ## Correction (P0.1): the automatic half-size AO was removed
 
 GPU timestamp instrumentation showed full-size 8-sample AO at 3422×1338 costs about 22.8 ms of a
-53.3 ms frame on the RTX 2070 (release build; geometry 9.0, TLAS 0.9, scene 12.6, reflections 8.0),
+53.3 ms frame on the test GPU (release build; geometry 9.0, TLAS 0.9, scene 12.6, reflections 8.0),
 so ordinary AO cost is not what tripped the watchdog. The silent auto-half override added above
 (`kFullAoMaxPixels`) was therefore removed again; full-size AO is honoured at full target
 resolution and Half Size remains the player's explicit option. The TDR trigger is still under

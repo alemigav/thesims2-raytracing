@@ -60,7 +60,7 @@ Artifacts and `baseline-save/` live in the project root outside the repository.
 - **M10 (T23) — dynamic and animated geometry.** Skinned Sims, particles/film, doors/windows,
   dynamic lights and day/night updates, cutaway visibility.
 - **M11 (T24) — optimization and hardening.** Full-size AO + reflections at 3440×1440-class
-  resolutions is heavy on an RTX 2070; one live neighborhood session hit a GPU TDR at 3422×1338
+  resolutions is heavy on an the test GPU; one live neighborhood session hit a GPU TDR at 3422×1338
   with full-size AO (diagnosis and immediate fixes in `device-hang-t19.md`). Device-loss handling
   beyond the quiet bail-out, GPU timestamps, workload budgets and VRAM/descriptor budgets are M11.
 

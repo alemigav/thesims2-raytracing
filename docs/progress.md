@@ -28,11 +28,11 @@ Status labels: `NOT STARTED` · `IN PROGRESS` · `BLOCKED` · `IMPLEMENTED — N
 
 ## What was actually done in this pass
 
-1. Cloned `https://github.com/Asli-s/NeoTS2` into `neots2-rtx/`; recorded commit, branch, clean tree.
+1. Cloned `https://github.com/Asli-s/NeoTS2` into `thesims2-raytracing/`; recorded commit, branch, clean tree.
 2. Read README, BUILDING, LICENSE, CONTRIBUTING-relevant text, `CMakeLists.txt` renderer/SDL/shader sections, `third_party/sdl/README.md` and the patch marker lines.
 3. Audited `src/render/irenderer.hpp`, `make_renderer.*`, `renderer.*`, `renderer_internals.hpp`, `frame_plan.*`, `mesh_pack.*`, `shared_state.*`, `src/scene/scene.hpp`, `src/platform/sdl3/platform_sdl3.cpp`, `app/main.cpp`, `app/open_renderer.cpp`, `app/menu.cpp`, `app/launcher/*`.
 4. Confirmed against the public SDL 3.4.22 header (`include/SDL3/SDL_gpu.h` at tag `release-3.4.22`, commit `4efb4a0d95e8187a77f2574d197e6843e483c5bf`) that no documented native D3D12 interop exists in SDL GPU.
-5. Built and ran a read-only D3D12 capability probe (`D3D12CreateDevice`, `CheckFeatureSupport`) on the RTX 2070; recorded DXR tier, shader model, binding tier, debug layer availability.
+5. Built and ran a read-only D3D12 capability probe (`D3D12CreateDevice`, `CheckFeatureSupport`) on the test GPU; recorded DXR tier, shader model, binding tier, debug layer availability.
 6. Wrote the Milestone 0 documents listed in the table above.
 
 ## What was **not** done
@@ -77,7 +77,7 @@ work is re-scoped in the order it will be done.
    - **T20-r2 — next.** Faithful `scene.frag` branches, by visibility: `simLighting` (core 0.8 scaling + per-pixel lights first; skin light/ground bounce after), lamp/Sim projected shadows, caustics, cel shading, snow, underwater/pool-sea haze, detail textures, tile animation, roof-lighting variants.
    - **T20-r3** IOR refraction / blended transparency in the ray hit test (the standing "transparency in the hit test" rule); normal maps for ray reflections; Fresnel-at-view and energy bookkeeping against the raster highlight.
 2. **T21 — M8: temporal reconstruction and denoising.** Trustworthy guides first: depth/view-Z, normals, roughness (already in the ray table `g.w`), reflection flags, motion vectors from the camera + TLAS instance transforms; history accumulation for AO/reflections with disocclusion masks; reset conditions for camera cuts, scene loads, geometry/lighting/animation changes, resolution changes; evaluate NRD as optional library; always keep a no-upscaler fallback.
-3. **T22 — M9: indirect lighting / path tracing research.** PBR BRDF from the M7 material layer, one indirect diffuse bounce, NEE/MIS, emissive geometry sampling, Russian roulette, firefly/energy handling, low-res tracing budgets on the RTX 2070; reproducible quality/performance numbers against the hybrid renderer.
+3. **T22 — M9: indirect lighting / path tracing research.** PBR BRDF from the M7 material layer, one indirect diffuse bounce, NEE/MIS, emissive geometry sampling, Russian roulette, firefly/energy handling, low-res tracing budgets on the test GPU; reproducible quality/performance numbers against the hybrid renderer.
 4. **T23 — M10: dynamic and animated geometry.** Skinned Sims (skinning is still not ported to the native backend), particle/effect playback (street effects, plumbobs), doors/windows, dynamic lights, day/night, terrain/water updates, transitions, cutaway visibility; BLAS refit/rebuild vs TLAS transform strategies.
 5. **T24 — M11: optimization and release hardening (remainder).** GPU timestamp queries and per-pass timings; the live-lot re-upload churn (every simulation change repacks and re-uploads the whole scene — 100+ MB and hundreds of images per change, observed in the live log) with caching/deltas; descriptor/VRAM budgets; resolution scaling beyond the game's Half Size AO option; CPU submission/synchronisation stalls; device-loss recovery UX; long-session soak test; settings persistence; keep `NATIVE_DXR_ALPHA.md` and the zip current.
 

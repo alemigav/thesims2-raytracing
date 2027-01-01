@@ -50,7 +50,7 @@ This keeps the initial risk low: the scene comes through the same CPU-side plan 
 ## 6. Non-goals in the first prototype
 
 - No SDL GPU interop, no shared resources/handles, no cross-device copies.
-- No path tracing, no NRD/DLSS/RTXGI, no Agility SDK requirement (runtime-provided D3D12 only; verify tier value at runtime). Tier 1.1 features only behind explicit checks; baseline `lib_6_3`.
+- No path tracing, no NRD/DLSS or vendor ray-tracing GI libraries, no Agility SDK requirement (runtime-provided D3D12 only; verify tier value at runtime). Tier 1.1 features only behind explicit checks; baseline `lib_6_3`.
 - No changes to simulation, save or scene-building code.
 - No modification of original game assets; any material metadata is external and optional (prompt §12).
 

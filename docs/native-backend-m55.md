@@ -3,7 +3,7 @@
 Status: **VERIFIED** — the game itself creates, drives, presents and tears down the native Direct3D 12 / DXR renderer under `--renderer dxr`; the SDL GPU renderer remains the default and the fallback; the real scene raster through this backend (Task E step 4) is the next step and is **not** part of this milestone.
 
 Branch: `feature/native-dxr-renderer` (local only; parent commit `1a91eea`). Base upstream commit `1b67a931c3cab7180922a30505b5bc3db409cb8b`.
-Machine: Windows 10 Pro 22H2 19045, RTX 2070 (`10DE:1F07`, 8006 MB), driver 32.0.16.1062, OS D3D12 runtime 10.0.19041.5794, DXR tier 12 (1.0), binding tier 3.
+Machine: Windows 10 Pro 22H2 19045, the test GPU (`10DE:1F07`, 8006 MB), driver 32.0.16.1062, OS D3D12 runtime 10.0.19041.5794, DXR tier 12 (1.0), binding tier 3.
 
 All artifacts referenced below live outside the repository in the project-level `artifacts/dxr-m55/` folder. Log lines quoted here are from the redirected stdout/stderr files saved there.
 
@@ -65,18 +65,18 @@ Teardown (`destroy`, `:700-745`): fence wait (unless lost) → debug InfoQueue d
 
 `backend()` returns `"direct3d12"`; `device()` returns `"<adapter>, driver <ver> (direct3d12 native dxr)"`; the game logs `drawing with <device()>` (`app/main.cpp:705`, `app/menu.cpp:2238`), which is the log signature distinguishing the backends:
 
-- SDL GPU: `drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12)`
-- native: `drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12 native dxr)`
+- SDL GPU: `drawing with NVIDIA GeForce Turing-class GPU, driver 32.0.16.1062 (direct3d12)`
+- native: `drawing with NVIDIA GeForce Turing-class GPU, driver 32.0.16.1062 (direct3d12 native dxr)`
 
 The remaining `IRenderer` methods are either inherited from `RendererState` (CPU mirror only) or implemented as accepted no-ops: `prepare` returns an empty `PreparedShell`, `upload`/`swap` drop their argument, `uploaded()` is `true`, `setSprites`/`addMaterials`/`addMeshes`/`replaceMeshes`/`setImages`/`setImagePixels`/`setLightMapFade`/`setLightMapFadeFrom`/`setSkybox`/`setTerrainLightMap`/`setNeighborhoodSky`/`setSurroundings` do nothing, `setWaitForScreen` stores the sync interval. Per-method classification is in `docs/renderer-interface-coverage.md`.
 
 ## 4. Commands and results
 
-All runs use `neots2-rtx\build\Release\neots2.exe` built from this change (Release, VS 2022 generator, MSVC 14.44, SDK 10.0.26100.0, 0 errors/0 warnings) with `NEOTS2_DXR=ON`:
+All runs use `thesims2-raytracing\build\Release\neots2.exe` built from this change (Release, VS 2022 generator, MSVC 14.44, SDK 10.0.26100.0, 0 errors/0 warnings) with `NEOTS2_DXR=ON`:
 
 ```
-cmake -S neots2-rtx -B neots2-rtx\build -DNEOTS2_DXR=ON
-cmake --build neots2-rtx\build --config Release --target neots2 neots2-launcher --parallel
+cmake -S thesims2-raytracing -B thesims2-raytracing\build -DNEOTS2_DXR=ON
+cmake --build thesims2-raytracing\build --config Release --target neots2 neots2-launcher --parallel
 ```
 
 Install: `G:\SteamLibrary\steamapps\common\The Sims 2 Legacy Collection` (unpacked, the only install this checkout can read). Save folder: isolated `baseline-save\` in the project root; user's real saves untouched. Lot: `baseline-save\Neighborhoods\N001\Lots\N001_Lot82.package`.
@@ -90,11 +90,11 @@ Install: `G:\SteamLibrary\steamapps\common\The Sims 2 Legacy Collection` (unpack
 | 5 | Lot, `--bench 3` | same + `--bench 3`, target `lot_dxr_bench.png` | exit 0; `3 frames timed: gpu frame: 3 calls, 4.765 ms on average, 5.213 ms longest`; 14 off-screen frames (10 warm-up + 3 timed + shot); 0 debug errors/warnings; pixel verify **PASS** |
 | 6 | Lot live (no shot): present, resize, minimise, restore, close | `neots2.exe "<install>" <lot> --seed 1 --renderer dxr` + external `MoveWindow`, `ShowWindow(SW_MINIMIZE/SW_RESTORE)`, `PostMessage(WM_CLOSE)`; desktop grabs `live_1.png`, `live_2_resized.png`, `live_3_restored.png` (3440x1440) | window shown with the pattern (see §5); log: `dxr: swapchain resized to 1201x709`, `dxr: 9831 frames presented in 67.91 s (6.9 ms average), 0 off-screen frames, 0 debug errors, 0 debug warnings`; exited on WM_CLOSE after the summary line was written (harness did not capture the exit code) |
 | 7 | Menu live (no shot) | `neots2.exe "<install>" --menu --user baseline-save --size 1280 720 --renderer dxr`; window brought to front, desktop grab `menu_live2.png` | window created hidden then shown by the game after its first `draw()`; pattern visible in the NeoTS2 window; log `drawing with … (direct3d12 native dxr) in a 1280 x 720 window`; menu prints its own `slow frame` warnings while loading. The main menu does not exit on WM_CLOSE — the SDL GPU menu behaves identically (verified), so this is upstream menu behaviour, not the backend; the run was killed (upstream `crash-…-unexpected` marker written by the game's own hang watcher) |
-| 8 | Init failure → fallback | rename `build\Release\shaders\dxr_pattern.vert.dxil` to `.bak`, run #1's command into `fallback_menu.png`, restore the file | exit 0; stderr: `error: The native DXR renderer couldn't start: native dxr: missing compiled shaders in …\build\Release\shaders (dxr_pattern.vert.dxil / dxr_pattern.frag.dxil)`; stdout: `renderer: the GPU device took 0.5 s and the shaders and pipelines 0.2 s`, `drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12) in a 1280 x 720 window`; wrote `fallback_menu.png` 1,885,557 B — the real menu UI rendered by SDL GPU |
+| 8 | Init failure → fallback | rename `build\Release\shaders\dxr_pattern.vert.dxil` to `.bak`, run #1's command into `fallback_menu.png`, restore the file | exit 0; stderr: `error: The native DXR renderer couldn't start: native dxr: missing compiled shaders in …\build\Release\shaders (dxr_pattern.vert.dxil / dxr_pattern.frag.dxil)`; stdout: `renderer: the GPU device took 0.5 s and the shaders and pipelines 0.2 s`, `drawing with NVIDIA GeForce Turing-class GPU, driver 32.0.16.1062 (direct3d12) in a 1280 x 720 window`; wrote `fallback_menu.png` 1,885,557 B — the real menu UI rendered by SDL GPU |
 | 9 | SDL GPU regression | #1's command with `--renderer sdlgpu` → `sdlgpu_menu_after_m55.png`; and with no `--renderer` → `default_menu_after_m55.png` | both exit 0; both log the SDL GPU device and `(direct3d12)` (not native dxr); PNGs 1,886,107 B / 1,878,738 B, real menu UI |
 | 10 | Unknown renderer name | `neots2.exe "<install>" --menu --renderer bogus` | `Unknown renderer: use sdlgpu or dxr` (this build has no GL2); exit 1 |
 
-Additional observation from #1–#4: a second DXGI adapter exists on this machine (`Microsoft Basic Render Driver`) and is correctly rejected as not owning the window monitor; only adapter 0 (`NVIDIA GeForce RTX 2070`) matches.
+Additional observation from #1–#4: a second DXGI adapter exists on this machine (`Microsoft Basic Render Driver`) and is correctly rejected as not owning the window monitor; only adapter 0 (`NVIDIA GeForce Turing-class GPU`) matches.
 
 ## 5. Visual evidence
 

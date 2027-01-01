@@ -113,7 +113,7 @@ P0/P1 items are queued for the next passes in the order above.
 - **The silent half-size AO override is gone.** `kFullAoMaxPixels` / the forced `aoHalfHere` are
   removed; full-size AO is traced at full target resolution again and Half Size is only the game's
   own explicit option.
-- **Measured on the RTX 2070, neighbourhood F001 capture at 3422×1338, full-size AO 8 samples,
+- **Measured on the test GPU, neighbourhood F001 capture at 3422×1338, full-size AO 8 samples,
   reflections on (release build):** geometry + water G-buffer pre-pass 9.0 ms, TLAS build 0.9 ms,
   sun 0 ms (Classic), **full-size AO 22.8 ms**, scene draws 12.6 ms, reflection rays + composite
   8.0 ms, **total 53.3 ms**. Under `--gpu-debug` the same frame reports AO 18.4 ms, total 394 ms
@@ -184,7 +184,7 @@ hardens its rejection; no new target, pass or root parameter was added.
   roughness-cone grain and reflection shimmer are unchanged; their temporal filter and per-frame
   jitter rotation are the next M8-GI increment.
 
-Verification (`artifacts/dxr-m6/`, `artifacts/dxr-t19/`, RTX 2070, release build):
+Verification (`artifacts/dxr-m6/`, `artifacts/dxr-t19/`, the test GPU, release build):
 
 - Lot default `--renderer dxr` and `--renderer dxr --gpu-debug`: `83C04A28…` unchanged, 0 debug
   errors, 0 debug warnings (`p02b_lot_default`, `p02c_lot_default`).
@@ -268,7 +268,7 @@ lots received neither cast shadows nor the classic projected pictures; the lot C
   neighbourhood overview has no traced sun pass — those are the next P0.3 steps, together with a
   normal term for the sun history.
 
-Verification (RTX 2070, release build unless noted; `artifacts/dxr-m6/`):
+Verification (the test GPU, release build unless noted; `artifacts/dxr-m6/`):
 
 - **Lot default `--renderer dxr --gpu-debug`** (`p03_lot_default_sun_dbg.png`, log
   `neots2-20261231-231700.log`): new baseline `C0998A70…`; the native-frame line now lists
@@ -318,7 +318,7 @@ previous sentinel or a turned/different surface rejects and falls back to the ra
 the "distance-only validation" gap for the opaque/layered geometry the G-buffer covers. Motion vectors
 for moving casters are still open, as are the raster-only receivers.
 
-Verification (same RTX 2070, release build unless noted, `artifacts/dxr-m6/`):
+Verification (same the test GPU, release build unless noted, `artifacts/dxr-m6/`):
 
 - Default lot `--renderer dxr`: `C0998A70…` unchanged. Default lot with `--gpu-debug` and
   `--ambient-occlusion 1.4 --full-size-occlusion` (`p03c_lot_sun_ao_dbg.png`, log

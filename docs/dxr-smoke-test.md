@@ -19,7 +19,7 @@ Run artifacts (logs, BMP, PNG): project-level `artifacts/dxr-smoke/` (outside th
 ## 2. Commands
 
 ```powershell
-cmake -S neots2-rtx\tools\dxr_smoke -B build-dxr-smoke -G "Visual Studio 17 2022" -A x64
+cmake -S thesims2-raytracing\tools\dxr_smoke -B build-dxr-smoke -G "Visual Studio 17 2022" -A x64
 cmake --build build-dxr-smoke --config Release --parallel
 build-dxr-smoke\Release\dxr_smoke.exe --iterations 5 --size 128 --out artifacts\dxr-smoke\raytrace_output.bmp
 ```
@@ -37,7 +37,7 @@ Output: `raytracing.dxil` = 5,300 bytes; `dxr_smoke.exe` = 72,704 bytes (Release
 
 | Item | Value |
 | --- | --- |
-| Adapter selected | NVIDIA GeForce RTX 2070, `10DE:1F07`, 8006 MB dedicated VRAM, hardware (adapter 0, high-performance preference) |
+| Adapter selected | NVIDIA GeForce Turing-class GPU, `10DE:1F07`, 8006 MB dedicated VRAM, hardware (adapter 0, high-performance preference) |
 | Driver | 32.0.16.1062 |
 | OS D3D12 runtime | `D3D12.dll` / `D3D12Core.dll` / `d3d12SDKLayers.dll` **10.0.19041.5794** (Windows 10 22H2, no Agility SDK) |
 | `D3D12_FEATURE_D3D12_OPTIONS5.RaytracingTier` | **12** (newer than the SDK header's enum max 1.1 = 11; the numeric value is the evidence) |
@@ -80,7 +80,7 @@ Visual evidence: `artifacts/dxr-smoke/raytrace_output.png` (converted from the B
 
 | Criterion | Result |
 | --- | --- |
-| D3D12 device and required interfaces created, or exact failure recorded | **Pass** — `ID3D12Device5`, `ID3D12GraphicsCommandList4` created on the RTX 2070 |
+| D3D12 device and required interfaces created, or exact failure recorded | **Pass** — `ID3D12Device5`, `ID3D12GraphicsCommandList4` created on the test GPU |
 | Runtime DXR tier recorded | **Pass** — `RaytracingTier = 12` |
 | Valid DXR dispatch completes | **Pass** — `DispatchRays` 128×128, 5/5 iterations |
 | BLAS/TLAS construction succeeds and traversal gives expected hit/miss signatures (not just a constant fill) | **Pass** — indexed triangle BLAS + 1-instance TLAS; per-pixel hit/miss classification matches an analytic expectation exactly (0 mismatches); centre ray hits, corner rays miss |

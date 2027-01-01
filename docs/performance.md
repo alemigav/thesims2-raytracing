@@ -20,7 +20,7 @@ Status: `NOT STARTED` — no measurements exist yet. All numbers below are the r
 
 | Item | Value |
 | --- | --- |
-| GPU | NVIDIA GeForce RTX 2070, `10DE:1F07`, 8006 MB dedicated VRAM |
+| GPU | NVIDIA GeForce Turing-class GPU, `10DE:1F07`, 8006 MB dedicated VRAM |
 | Driver | 32.0.16.1062 (2026-10-06) |
 | CPU | Intel Core i7-6700K, 4C/8T |
 | RAM | 16 GB |

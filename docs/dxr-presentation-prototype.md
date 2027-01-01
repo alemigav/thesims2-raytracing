@@ -19,7 +19,7 @@ Run artifacts (log, five BMPs, PNG conversions): project-level `artifacts/dxr-pr
 ## 2. Commands
 
 ```powershell
-cmake -S neots2-rtx\tools\dxr_proto -B build-dxr-proto -G "Visual Studio 17 2022" -A x64 -DSDL3_DIR=deps\install\sdl3\cmake
+cmake -S thesims2-raytracing\tools\dxr_proto -B build-dxr-proto -G "Visual Studio 17 2022" -A x64 -DSDL3_DIR=deps\install\sdl3\cmake
 cmake --build build-dxr-proto --config Release --parallel
 build-dxr-proto\Release\dxr_proto.exe --out artifacts\dxr-proto
 ```
@@ -30,7 +30,7 @@ build-dxr-proto\Release\dxr_proto.exe --out artifacts\dxr-proto
 [sdl] version 3.4.22
 [sdl] window created; HWND from documented property API; pixel size 960x600
 [debug] D3D12 debug layer enabled / GPU-based validation requested
-[adapter] [0] NVIDIA GeForce RTX 2070 | ... | VRAM 8006 MB | owns window monitor=yes
+[adapter] [0] NVIDIA GeForce Turing-class GPU | ... | VRAM 8006 MB | owns window monitor=yes
 [adapter] [1] Microsoft Basic Render Driver | ... | owns window monitor=no
 [sdl] no SDL GPU device created; SDL owns the window and events, D3D12/DXGI owns presentation
 [swapchain] flip-discard, 2 buffers, 960x600, format R8G8B8A8_UNORM, created on SDL HWND
@@ -77,9 +77,9 @@ Process exit code 0; wall time 7.3 s.
 - **Fullscreen on/off:** `SDL_SetWindowFullscreen(SDL_WINDOW_FULLSCREEN)` → desktop-sized 3440×1440 swapchain verified; returning to windowed resized back to 800×520 and verified. `SDL_EVENT_WINDOW_ENTER_FULLSCREEN` / `LEAVE_FULLSCREEN` events observed.
 - **Focus change (alt-tab):** `SDL_EVENT_WINDOW_FOCUS_LOST` / `FOCUS_GAINED` events are logged and handled; presentation keeps running regardless of focus (no code path depends on focus). A human-driven alt-tab while the window stays visible was not scripted — the minimise/restore focus transitions are the closest automated evidence.
 - **Shutdown:** swapchain released before `SDL_DestroyWindow`; GPU idle after every frame (fence wait); no live-object or info-queue errors.
-- **Adapter/window match (prompt §20.4):** adapter selected by enumerating `IDXGIOutput::GetDesc().Monitor` against `MonitorFromWindow(hwnd)` — RTX 2070 owns the window monitor, Basic Render Driver does not. On a multi-GPU/multi-monitor system with a mismatch the prototype would fail init (as designed for the backend).
+- **Adapter/window match (prompt §20.4):** adapter selected by enumerating `IDXGIOutput::GetDesc().Monitor` against `MonitorFromWindow(hwnd)` — the test GPU owns the window monitor, Basic Render Driver does not. On a multi-GPU/multi-monitor system with a mismatch the prototype would fail init (as designed for the backend).
 - **SDL GPU not claiming the window:** no `SDL_CreateGPUDevice` / `SDL_ClaimWindowForGPUDevice` call exists in the prototype; SDL is used only for window, events and base path (`SDL_GetBasePath`).
-- **Fallback untouched:** no NeoTS2 file was modified for M2; the unmodified SDL GPU build was re-run afterwards (`neots2.exe … --menu --shot` → `drawing with NVIDIA GeForce RTX 2070 (direct3d12)`, screenshot written, exit 0).
+- **Fallback untouched:** no NeoTS2 file was modified for M2; the unmodified SDL GPU build was re-run afterwards (`neots2.exe … --menu --shot` → `drawing with NVIDIA GeForce Turing-class GPU (direct3d12)`, screenshot written, exit 0).
 
 ## 5. Acceptance checklist (prompt §9, Milestone 2)
 

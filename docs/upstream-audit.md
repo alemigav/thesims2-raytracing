@@ -1,11 +1,11 @@
 # Upstream Source Audit — NeoTS2 @ `1b67a931`
 
 Audit date: 2026-12-30 (local machine clock).
-Repository: `https://github.com/Asli-s/NeoTS2`, cloned to `neots2-rtx/`.
+Repository: `https://github.com/Asli-s/NeoTS2`, cloned to `thesims2-raytracing/`.
 Branch/commit: `main` → `1b67a931c3cab7180922a30505b5bc3db409cb8b` — *"Credit Renkoto in the README"*, author date 2026-12-30 11:29:32 +0300.
 Working tree after clone: clean. Feature branch `feature/native-dxr-renderer` created from it; only `docs/` added on it.
 
-All paths below are relative to `neots2-rtx/` at that commit unless stated otherwise.
+All paths below are relative to `thesims2-raytracing/` at that commit unless stated otherwise.
 
 ## 1. Re-verification of the prompt's starting facts (§2)
 

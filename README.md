@@ -1,106 +1,175 @@
 # The Sims 2 Ray Tracing [NeoTS2]
 
-**A NeoTS2-compatible modification that adds an opt-in Windows-native Direct3D 12 + hardware DXR
-ray-tracing renderer to [NeoTS2](https://github.com/Asli-s/NeoTS2), the open-source 64-bit engine
-for The Sims 2.**
+**Hardware ray tracing for The Sims 2, built as a NeoTS2-compatible modification.**
 
-The project is called **The Sims 2 Ray Tracing [NeoTS2]**: ray tracing for The Sims 2 as a
-NeoTS2-compatible modification (the bracketed `[NeoTS2]` marks the engine it builds on). It is an
-independent modification built on top of the NeoTS2 source tree. It does not
-replace NeoTS2 and is not the official NeoTS2 project: game simulation, UI, saves, tools and the
-original SDL GPU renderer are NeoTS2's and are left as they are; this modification adds a new
-backend (`--renderer dxr`) and everything that belongs to it. The upstream NeoTS2 README is kept
-unaltered as [README.NeoTS2.md](README.NeoTS2.md) for attribution and reference; where the two
-differ, NeoTS2's own repository is the authority on NeoTS2 itself.
+[The Sims 2 Ray Tracing [NeoTS2]](https://github.com/alemigav/thesims2-raytracing) adds an opt-in,
+Windows-native **Direct3D 12 + DXR** renderer to [NeoTS2](https://github.com/Asli-s/NeoTS2), the
+open-source 64-bit engine for The Sims 2. It is an independent modification on top of the NeoTS2
+source tree — not the official NeoTS2 project — and it is **alpha software**: it runs the menu, the
+neighbourhood and lots, with real ray-traced reflections, ambient occlusion, sun shadows and water,
+but it does not yet reach full visual parity with NeoTS2's SDL GPU renderer.
 
-- Compatibility: NeoTS2 `0.4.8-dev` source base (engine version string and launcher remain NeoTS2's).
-- Modification branch: `feature/native-dxr-renderer`.
-- Status: **alpha** — it runs the menu, neighbourhood and lots, and it has the known limits below.
+> **You need your own copy of The Sims 2** (Legacy Collection / Ultimate Collection). Neither NeoTS2
+> nor this project includes any game files. The upstream NeoTS2 README is kept unaltered as
+> [README.NeoTS2.md](README.NeoTS2.md) for attribution.
 
-> **You need your own copy of The Sims 2** (Legacy Collection / Ultimate Collection). Neither
-> NeoTS2 nor this modification includes any game files.
+| | |
+| --- | --- |
+| Repository | <https://github.com/alemigav/thesims2-raytracing> |
+| Status | Alpha — source drop, actively developed |
+| Platform | Windows 10/11 x64 |
+| Graphics | Direct3D 12 with hardware DXR ray tracing (opt-in backend `--renderer dxr`) |
+| Engine base | NeoTS2 `0.4.8-dev` |
+| License | MIT with the Commons Clause (same as NeoTS2) |
 
-## What the modification adds
+## What this project consists of
 
-An additional renderer backend, selected per launch, that draws NeoTS2's scenes natively with
-Direct3D 12 and traces rays on the GPU's DXR hardware:
+NeoTS2 already draws the game with SDL GPU. This project adds a second renderer backend inside
+NeoTS2, in `src/render/dxr/`: a native Direct3D 12 device, swapchain and command submission that
+rasterises the game's scene and traces rays against its geometry with DXR. Nothing else about
+NeoTS2 changes: simulation, UI, saves, tools and the original renderer stay as upstream ships them,
+and without `--renderer dxr` (or the launcher's Renderer choice) NeoTS2 runs normally.
 
-- **Ray-traced reflections** through one shared ray path: environment-cube materials, mirrors,
-  glossy specular materials, and water (ponds, pools, the neighbourhood water sheet and the
-  pool-style sea). Visible hits take the frame's rendered colour; off-screen hits are shaded with
-  material data; mirrors bounce up to three times.
-- **Ray-traced ambient occlusion** (optional, 8 samples, full or half size).
-- **Ray-traced sun shadows** (optional, the game's Sun Shadows "Realistic" setting; soft sun disc,
-  cut-out and wall-mask aware). "Classic" remains the recommended look for the hybrid renderer.
-- **Neighbourhood pass**: roads, lot imposters, water sheet, pool-style sea, cars; terrain, lot
-  imposters and roads join the ray scene as stand-in instances.
-- **Material layer (M7, in progress)**: optional PBR metadata sidecar (albedo, roughness, metallic,
-  dielectric IOR, emission, opacity, alpha-test cutoff) keyed by material name; with no sidecar the
-  faithful default mode is byte-identical to the renderer without metadata.
+The modification is made of:
 
-Everything is opt-in: without `--renderer dxr` (or the launcher's Renderer choice) NeoTS2 runs its
-normal renderer.
+- **A native D3D12/DXR renderer backend** (`src/render/dxr/`) implementing NeoTS2's renderer
+  interface: scene uploads, textures, sky, terrain, neighbourhood passes, UI, water, ray-tracing
+  pipelines and an off-screen picture path.
+- **Its own HLSL shaders** (`src/render/shaders/dxr_*.hlsl`) for the scene, skinned geometry,
+  G-buffers, ray-traced ambient occlusion and reflections, sun shadows, water and compositing,
+  reusing NeoTS2's road/imposter/sky/terrain/UI shaders where they fit.
+- **An optional PBR material sidecar** (`NEOTS2_PBR_MATERIALS`) for albedo, roughness, metallic,
+  dielectric IOR, emission, opacity and alpha cutoff, keyed by material name.
+- **Design and verification documents** in [docs/](docs/) recording each milestone, measured timings,
+  hashes and the open bug/feature register.
+
+## What has been achieved
+
+**Working today in the DXR backend**
+
+- **The game runs natively through D3D12/DXR:** menu, neighbourhood, lots, live frames, window
+  resize and (via the launcher) the in-game renderer choice.
+- **Raster scene:** opaque, layered and blended geometry with base textures, light maps,
+  alpha-tested cut-outs, wall masks, normal-mapped per-pixel lights, specular, emissive, vertex
+  colours, skybox, painted terrain, roads, lot imposters, the neighbourhood water sheet, pool-style
+  sea and UI sprites.
+- **Ray-traced reflections through one shared ray path** (`dxr_gi.hlsl`): environment-cube
+  materials, mirror glass with up to three bounces, glossy specular materials, and water — ponds,
+  pools, the water sheet and the pool-style sea. Visible hits take the frame's rendered colour;
+  off-screen hits are shaded from material data.
+- **Ray-traced ambient occlusion with temporal accumulation:** per-frame rotated sample patterns,
+  RGBA16F ping-pong history, reprojection, camera-distance and normal rejection, full or half size.
+  This replaces grain with converged full-resolution ambient visibility on still and slowly moving
+  views, and is the base for the future denoiser.
+- **Ray-traced sun shadows on lots, now the default sun path of the DXR renderer:** soft sun disc,
+  cut-out and wall-mask aware, with a temporal sun-visibility history (rotated disc pattern,
+  camera-distance and G-buffer-normal validation) and resets on sun-direction or target changes.
+- **Neighbourhood:** terrain, roads and the water sheet are drawn, distant lots appear as
+  imposters, cars and plants are shown, and terrain/roads receive ray-traced AO through the first
+  P0.3 receiver increment.
+- **Optional PBR metadata:** roughness cone, metallic/IOR reflection weighting and PBR-aware
+  fallback shading; with no sidecar the faithful default mode is used.
+- **Instrumentation:** GPU per-pass timestamps (`dxr: gpu passes …` logged for geometry, TLAS, sun,
+  AO, scene, reflections and total), debug-layer (`--gpu-debug`) runs reported clean on the
+  verified shots, deterministic off-screen baselines.
+
+**In progress / first steps landed**
+
+- **Skinned Sims:** the renderer now has a GPU skinning pipeline (`dxr_skinned.vert.hlsl`) with
+  morphs, weighted four-joint skinning and eye UV support, and uploads the skin and morph streams.
+  Skinned geometry is being submitted; close-up verification of poses, hair and faces in a live
+  household is still pending.
+- **Receiver passes (P0.3):** terrain and roads receive AO (and the ray sun when the sun pass runs);
+  the first capture shows residual dark wedges at some road bends/terrain breaks that are still
+  being tuned.
+- **Bug-fix wave against the SDL GPU reference:** see [docs/bugfix-p0.md](docs/bugfix-p0.md).
+
+## What is planned next
+
+1. **Finish P0.3 shadows and receivers:** clean up the terrain/road AO wedge edges, bring lot
+   imposters and the water sheet into the receiver path, add a traced sun pass to the neighbourhood
+   overview, and add motion vectors so moving/animated casters stop smearing in the histories.
+2. **Reach visual parity with the SDL GPU renderer:** verify and finish skinned Sims, implement the
+   off-screen `drawInstancesToImage` path so family/Sim portrait pictures and the city-view family
+   preview appear, fix the white seam at home wall/floor junctions, and clear the remaining
+   play-test bugs.
+3. **Accurate mirrors (P1):** a general material-texture array so off-screen reflection hits are
+   textured, mirrors in the ray scene during sun-traced frames, and linear/HDR reflection colour.
+4. **Performance and hardening (P2):** investigate the high-resolution device-hang risk, cheaper
+   live-scene uploads (delta/dirty uploads instead of whole-scene re-uploads), temporal filtering for
+   reflections, budgets, device-loss recovery and long soak tests.
+5. **Longer-term research:** indirect lighting / path tracing, dynamic geometry and effects, and an
+   optional denoiser evaluation (NRD).
+
+The detailed milestone register and evidence live in [docs/progress.md](docs/progress.md) and
+[NATIVE_DXR_ALPHA.md](NATIVE_DXR_ALPHA.md).
 
 ## Requirements
 
 - Windows 10/11 x64.
-- A DXR-capable GPU. Developed and verified on an **NVIDIA GeForce RTX 2070 (8 GB)**, driver
-  32.0.16.1062. Other RTX-class cards are untested.
-- Build toolchain of NeoTS2 (see [BUILDING.md](BUILDING.md), upstream's guide): CMake ≥ 3.20,
-  Visual Studio 2022 with the C++ workload and Windows SDK (DXC), SDL 3, FreeType 2.13.
+- A DXR-capable NVIDIA GPU. Developed and verified on an **NVIDIA GeForce Turing-class GPU (8 GB)**,
+  driver 32.0.16.1062. Other ray-tracing-capable cards are untested.
+- NeoTS2's build toolchain: CMake ≥ 3.20, Visual Studio 2022 with the C++ workload and Windows SDK
+  (DXC), SDL 3, FreeType 2.13 — see [BUILDING.md](BUILDING.md).
 - Your own Sims 2 installation.
 
 ## Build
 
-```
-cmake -S . -B build -A x64 -DSDL3_DIR=<SDL3>/cmake -Dfreetype_DIR=<FreeType>/lib/cmake/freetype
-cmake --build build --config Release --target neots2 --parallel
+```powershell
+git clone https://github.com/alemigav/thesims2-raytracing.git
+cd thesims2-raytracing
+cmake -S . -B build -A x64 -DNEOTS2_DXR=ON -DSDL3_DIR=<SDL3>/cmake -Dfreetype_DIR=<FreeType>/lib/cmake/freetype
+cmake --build build --config Release --target neots2 neots2-launcher --parallel
 ```
 
-The DXR shaders (`src/render/shaders/dxr_*.hlsl` and the road/imposter/sky/terrain/UI shaders) are
-compiled by the build into `build/Release/shaders/*.dxil`; the renderer loads them from the
-`shaders` folder next to `neots2.exe`. `neots2.exe` and `neots2-launcher.exe` build as upstream.
+The DXR shaders (`src/render/shaders/dxr_*.hlsl` and the reused road/imposter/sky/terrain/UI
+shaders) compile to `build/Release/shaders/*.dxil`; the renderer loads them from the `shaders`
+folder next to `neots2.exe`.
 
 ## Run
 
 - **Launcher:** build and start `neots2-launcher`, then choose **"Native DXR (experimental,
   Direct3D 12)"** in the Renderer box.
-- **Command line:**
+- **Command line (live game):**
 
-```
+```powershell
 neots2.exe "<game install folder>" --menu --user "<save folder>" --renderer dxr --fit-screen --no-game-tips
 ```
 
-- **Single lot shot / benchmark (no menu):**
+- **Single lot shot (off-screen picture, no menu):**
 
-```
+```powershell
 neots2.exe "<game install folder>" "<...>\N001_Lot82.package" --renderer dxr --shot out.png
 ```
 
-Other switches: `--renderer sdlgpu` forces NeoTS2's original renderer; `NEOTS2_DXR=1` selects DXR
-through the environment; `--gpu-debug` enables the D3D12 debug layer and GPU-based validation
-(slow); `--pool-style-ponds` and `--pool-style-sea` are optional look settings; `--sun-shadows`
-(or the game's Realistic option) enables ray-traced sun shadows. If DXR cannot initialise, the
-renderer logs why and falls back to SDL GPU at start-up; it cannot switch mid-session.
+Useful switches: `--renderer sdlgpu` uses NeoTS2's original renderer; `NEOTS2_DXR=1` selects DXR
+through the environment; `--gpu-debug` turns on the D3D12 debug layer and GPU-based validation
+(slow, for verification); `--ambient-occlusion <strength>` and `--full-size-occlusion` /
+Half Size control AO; `--pool-style-ponds` and `--pool-style-sea` are optional look settings.
+Ray-traced sun shadows are the DXR renderer's default sun path on lots (the game's Sun Shadows
+Classic/Realistic choice both use them in this backend; `--sun-shadows` remains an explicit CLI
+switch). If DXR cannot start, the renderer logs why and falls back to SDL GPU at start-up; it
+cannot switch mid-session.
 
 **How to tell DXR is active** in `logs/neots2-*.log`:
 
 ```
 dxr: native Direct3D 12 / DXR renderer ready in 0.5 s (SDL GPU not initialised)
-drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12 native dxr) in a 3422 x 1338 window
-dxr: native frame 3422x1338: 4597 scene draws (… 2 water draws: 1 pond, 1 pool, 0 sea), … ray-traced reflections, ray-traced AO
+drawing with NVIDIA GeForce Turing-class GPU, driver 32.0.16.1062 (direct3d12 native dxr) in a 1280 x 800 window
+dxr: native frame 1280x800: 4606 scene draws (… 2 water draws: 1 pond, 1 pool, 0 sea), … ray-traced sun shadows, ray-traced reflections, ray-traced AO
+dxr: gpu passes (frame 180): geometry 0.87 ms, TLAS 0.42 ms, sun 2.52 ms, AO 2.69 ms, scene 1.65 ms, reflections 0.30 ms, total 8.40 ms
 ```
 
-If the GPU device is lost, the renderer logs `the graphics device was removed` once and stops
+If the GPU device is lost the renderer logs `the graphics device was removed` once and stops
 drawing; restart the game.
 
-## Performance note (GPU watchdog)
-
-Full-size 8-sample AO plus reflections is heavy above 1080p. **Above ~2.6 megapixels (2560×1080
-and up, including 3440×1440) a requested full-size AO pass is traced at half size automatically**
-(the same bilinear upsample as the game's Half Size option) to keep a GPU submission inside the
-Windows watchdog; the log notes it once. 1080p and below keep full-size AO. If you still hit a
-driver timeout (`DXGI_ERROR_DEVICE_HUNG`), choose AO Quality "Half Size" or turn AO off.
+**Performance:** full-size 8-sample AO is traced at full target resolution (the old automatic
+half-size override above 2.6 MP was removed). On the test GPU at 1280×800 a live neighbourhood tour
+with AO strength 3 full-size took about 7–8 ms per frame, and a live lot with ray sun + AO strength 3
+full-size + reflections measured 8.5 ms total. The renderer logs per-pass GPU timestamps on the first
+timed frame and every 180 frames. A device-hang/timeout risk at 3440×1440-class resolutions with
+full-size AO plus reflections is still under investigation; if you hit a driver timeout
+(`DXGI_ERROR_DEVICE_HUNG`), choose AO Quality "Half Size" or turn AO off.
 
 ## Optional PBR metadata (sidecar)
 
@@ -114,51 +183,59 @@ fenceMoroccanGate   roughness=0.35  metallic=0.6  albedo=1,1,1  ior=1.5  emissio
 
 Keys: `albedo=r,g,b`, `roughness=0..1` (0 = off; above 0 widens the reflected lobe), `metallic=0..1`,
 `ior=1..3` (dielectric F0), `emission=0..16`, `opacity=0..1`, `cutoff=0..1` (replaces the material's
-alpha-test cutoff). Unset = faithful default mode. The modification never derives maps from game
-textures automatically and never modifies game data; keep any curated metadata free of
-proprietary content. Details: [docs/materials-m7.md](docs/materials-m7.md).
+alpha-test cutoff). Unset = faithful default mode. The project never derives maps from game textures
+automatically and never modifies game data; keep any curated metadata free of proprietary content.
+Details: [docs/materials-m7.md](docs/materials-m7.md).
 
-## Known limits (alpha)
+## Known issues and limitations (alpha)
 
-- Not every NeoTS2 feature is rendered natively yet: skinned Sims, particle/effect playback,
-  projected lamp/Sim shadows, snow, cel shading, caustics, haze, detail textures and other material
-  branches are missing or partial in the DXR backend. Use `--renderer sdlgpu` for the complete
-  NeoTS2 renderer.
-- No temporal denoising yet: AO grain and reflection shimmer are expected. Path tracing, dynamic
-  geometry and performance hardening are later milestones.
-- Documented look differences: ray-traced water instead of mirrored-render water; pool-style sea
-  has no screen-space mirror blur; Realistic sun-shadow frames leave mirrors/imposters out of the
-  ray scene.
-- Alpha stability: known GPU-watchdog risk at high resolutions with full-size AO (mitigated as
-  described above), no device-loss recovery beyond a quiet bail-out.
+- **Not full renderer parity yet:** projected Sim/lamp shadows, particles/effects playback,
+  caustics, soft skin lighting, snow, cel shading, some `scene.frag` branches and many material
+  features are missing or partial. Use `--renderer sdlgpu` for NeoTS2's complete renderer.
+- **Family preview / portraits:** the city-view family cloud, family pictures and Sim thumbnails
+  rely on `drawInstancesToImage`, which the DXR backend does not implement yet, so those pictures do
+  not appear.
+- **Sims:** GPU skinning is implemented and being drawn, but close-up verification is pending and
+  skinned geometry is not yet in the ray scene (it casts no traced sun shadow and is not reflected).
+- **Receivers:** terrain and roads receive AO (with residual dark wedges at some road bends/terrain
+  breaks); lot imposters and the water sheet still receive neither AO nor sun. The neighbourhood
+  overview has no traced sun pass yet, so its terrain/roads receive AO only.
+- **Temporal filters:** no motion vectors yet; animated foliage shadows and fast disocclusions can
+  blend with history or restart the history. Reflections remain single-sample per frame
+  (roughness-cone grain/shimmer); off-screen reflection hits are flat-shaded without general
+  material textures; mirrors are not in the ray scene during sun-traced frames.
+- **Visual bug under investigation:** a thin white background leak at some wall/floor junctions in
+  home interiors.
+- **Stability:** high-resolution (3440×1440-class) full-size AO + reflections can hit a GPU watchdog
+  timeout; device loss is a quiet bail-out, not recovery. Report crashes with the
+  `logs/neots2-*.log` and the `crash-*` folder.
 
-The full list, verification hashes and evidence per milestone are in the docs below and in
-[NATIVE_DXR_ALPHA.md](NATIVE_DXR_ALPHA.md).
+## Repository layout and documentation
 
-## How this modification is organised
-
-- `src/render/dxr/` — the native Direct3D 12 / DXR `IRenderer` backend (`native_dxr_renderer.*`).
-- `src/render/shaders/dxr_*.hlsl` — the backend's HLSL shaders (scene, depth, G-buffer, GI/reflection/
-  AO library, sun shadows, water, composite, pattern).
-- `NATIVE_DXR_ALPHA.md` — alpha source-drop notes: build, run, verification, limits, credits.
-- `docs/` — design and evidence documents: start at [docs/progress.md](docs/progress.md) (status,
-  revised task board, path-tracing rules), [docs/m5-m6-closeout.md](docs/m5-m6-closeout.md)
-  (closed M5–M6 register, verified baseline hashes), [docs/materials-m7.md](docs/materials-m7.md),
-  [docs/device-hang-t19.md](docs/device-hang-t19.md), [docs/pool-reflection-fix.md](docs/pool-reflection-fix.md),
-  and the per-slice reports (`native-backend-m55.md`, `native-raster-m56.md`,
-  `native-raster-m57.md`, `native-sun-shadows-m58.md`, `native-reflections-ao-m6.md`,
-  `terrain-t16.md`, `specular-reflections-t17.md`, `reflections-t18.md`, `neighborhood-t19.md`).
+- `src/render/dxr/` — the native Direct3D 12 / DXR renderer backend (`native_dxr_renderer.*`).
+- `src/render/shaders/dxr_*.hlsl` — the backend's HLSL shaders.
+- [NATIVE_DXR_ALPHA.md](NATIVE_DXR_ALPHA.md) — alpha source-drop notes: build, run, verification,
+  limits, credits.
+- [docs/progress.md](docs/progress.md) — milestone status, task board and path-tracing rules.
+- [docs/audit-visual-fidelity.md](docs/audit-visual-fidelity.md) — visual-fidelity audit and the
+  P0.1–P0.3 work (timestamps, temporal AO/sun, default ray sun, receivers).
+- [docs/bugfix-p0.md](docs/bugfix-p0.md) — play-test bug triage against the SDL GPU reference.
+- [docs/p03-receivers.md](docs/p03-receivers.md) — terrain/road receiver increment and open items.
+- [docs/m5-m6-closeout.md](docs/m5-m6-closeout.md), [docs/materials-m7.md](docs/materials-m7.md),
+  [docs/device-hang-t19.md](docs/device-hang-t19.md), [docs/pool-reflection-fix.md](docs/pool-reflection-fix.md)
+  and the per-slice reports under `docs/`.
 - Everything else in the tree is NeoTS2 as upstream ships it (see [README.NeoTS2.md](README.NeoTS2.md)
   and [BUILDING.md](BUILDING.md)).
 
 ## Credits, legal and license
 
 - **NeoTS2** — engine, tools, launcher and renderer interface by Asli-s and NeoTS2 contributors
-  (https://github.com/Asli-s/NeoTS2); the upstream credits and library list are in
+  (<https://github.com/Asli-s/NeoTS2>); upstream credits and library list are in
   [README.NeoTS2.md](README.NeoTS2.md). This modification is not affiliated with or endorsed by the
   NeoTS2 project.
-- **The Sims 2 Ray Tracing [NeoTS2]** — the modification's native DXR renderer (`src/render/dxr/`, `src/render/shaders/dxr_*`),
-  its docs and PBR metadata layer; see `docs/progress.md` for what was added per milestone.
+- **The Sims 2 Ray Tracing [NeoTS2]** — the native DXR renderer (`src/render/dxr/`,
+  `src/render/shaders/dxr_*`), its documentation and PBR metadata layer; see
+  [docs/progress.md](docs/progress.md) for what was added per milestone.
 - **The Sims 2** is a trademark of Electronic Arts Inc.; The Sims and the plumbob are trademarks of
   Electronic Arts Inc. This is an independent fan modification, not affiliated with or endorsed by
   Electronic Arts or Maxis. No game assets are included or modified; you must own the game.

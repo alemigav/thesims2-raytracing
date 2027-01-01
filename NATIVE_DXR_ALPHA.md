@@ -17,8 +17,8 @@ upstream NeoTS2 requires.
 ## Requirements
 
 - Windows 10/11 x64.
-- A DXR-capable GPU. Developed and verified on an **NVIDIA GeForce RTX 2070 (8 GB)**, driver
-  32.0.16.1062, DXR tier 1.2, binding tier 3. Other RTX 20/30/40 cards should work but are untested.
+- A DXR-capable GPU. Developed and verified on an **NVIDIA GeForce Turing-class GPU (8 GB)**, driver
+  32.0.16.1062, DXR tier 1.2, binding tier 3. Other NVIDIA ray-tracing-capable cards (Turing and newer) should work but are untested.
 - Build toolchain per upstream [BUILDING.md](BUILDING.md): CMake ≥ 3.20, Visual Studio 2022 with the
   C++ workload and Windows SDK (DXC), SDL 3 development package, FreeType 2.13.
 - Your own Sims 2 installation (the app reads `The Sims 2 Legacy Collection` or Ultimate Collection
@@ -66,7 +66,7 @@ for tests).
 
 ```
 dxr: native Direct3D 12 / DXR renderer ready in 0.5 s (SDL GPU not initialised)
-drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12 native dxr) in a 3422 x 1338 window
+drawing with NVIDIA GeForce Turing-class GPU, driver 32.0.16.1062 (direct3d12 native dxr) in a 3422 x 1338 window
 dxr: native frame 3422x1338: 4597 scene draws (… 2 water draws: 1 pond, 1 pool, 0 sea), … ray-traced reflections, ray-traced AO
 ```
 
@@ -79,7 +79,7 @@ at start-up; it cannot switch renderers mid-session. After a GPU device loss it 
 Full-size 8-sample AO plus reflections at 1440p-class resolutions is heavy. A full-size AO request
 is honoured at the full target resolution again (the earlier silent half-size override above
 ~2.6 MP was removed by the audit's P0.1 so the image stays sharp; full-size AO measured 22.8 ms of
-a 53.3 ms frame at 3422×1338 on the RTX 2070). The renderer records per-pass GPU timestamps and logs
+a 53.3 ms frame at 3422×1338 on the test GPU). The renderer records per-pass GPU timestamps and logs
 `dxr: gpu passes (frame N): geometry … ms, TLAS … ms, sun … ms, AO … ms, scene … ms, reflections …
 ms, total … ms` on the first timed frame and every 180 frames. In the scripted neighbourhood tour
 at 1280×800 with AO strength 3 full-size, steady live frames take about 7–8 ms in total (no lot

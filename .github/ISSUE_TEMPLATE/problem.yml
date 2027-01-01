@@ -30,7 +30,7 @@ body:
     id: graphics
     attributes:
       label: Graphics card
-      placeholder: GeForce RTX 3060
+      placeholder: NVIDIA GeForce model and driver version
   - type: dropdown
     id: mods
     attributes:

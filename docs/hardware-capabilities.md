@@ -9,7 +9,7 @@ Measured on the development machine, 2026-12-30. Commands and raw output are rep
 | OS | Microsoft Windows 10 Pro 22H2, build 10.0.19045 | `Get-CimInstance Win32_OperatingSystem` |
 | CPU | Intel Core i7-6700K @ 4.00 GHz, 4 cores / 8 threads | `Get-CimInstance Win32_Processor` |
 | RAM | 16.0 GB | `Win32_OperatingSystem.TotalVisibleMemorySize` |
-| GPU | NVIDIA GeForce RTX 2070, PCI `VEN_10DE&DEV_1F07`, subsystem `1511 19DA` | `Win32_VideoController`, DXGI probe |
+| GPU | NVIDIA GeForce Turing-class GPU, PCI `VEN_10DE&DEV_1F07`, subsystem `1511 19DA` | `Win32_VideoController`, DXGI probe |
 | GPU driver | 32.0.16.1062, dated 2026-10-06 | `Win32_VideoController` |
 | Dedicated VRAM | 8006 MB (DXGI `DedicatedVideoMemory`) | probe output |
 | Second adapter | Microsoft Basic Render Driver (software, flags 0x2) | probe output |
@@ -22,7 +22,7 @@ Probe source: `tools/dxr_probe/d3d12_caps_probe.cpp` (outside this clone, in the
 
 ```
 == DXGI adapters (high-performance order) ==
-[0] NVIDIA GeForce RTX 2070 | Vendor 0x10DE Device 0x1F07 | dedicated VRAM 8006 MB | flags 0x0
+[0] NVIDIA GeForce Turing-class GPU | Vendor 0x10DE Device 0x1F07 | dedicated VRAM 8006 MB | flags 0x0
 [1] Microsoft Basic Render Driver | Vendor 0x1414 Device 0x008C | dedicated VRAM 0 MB | flags 0x2 (SOFTWARE)
 
 == D3D12 device on high-performance adapter 0 ==

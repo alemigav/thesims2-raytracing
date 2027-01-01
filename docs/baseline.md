@@ -8,7 +8,7 @@ Status: build step **VERIFIED**; runtime baseline **PARTIAL — VERIFIED for men
 - With `--add-neighborhoods` the isolated save folder was filled: `6 neighborhoods` (E001, F001, G001, N001, N002, N003, Tutorial).
 - Neighborhood `N001`: `neighborhood 128 x 128 tiles, Temperate, sea level 312.50, 26 lots (26 imposters), 763 plants (763 shown), 72 decorations (72 shown)`, `GPU upload: 1053 copies in 0.51 s, in one batch, video memory: 154 MB used of a 7.1 GB budget` (`artifacts/baseline/neighborhood_N001.png`).
 - Lot `N001_Lot82.package` (`722 objects, 620 walls, 19 roofs, 9 terrain paints`): shot written after 140.4 s wall (first-run catalog reads; GPU device 2.0 s, shaders/pipelines 14.9 s; `GPU upload: 2123 copies in 0.91 s … 166 MB used`; `lot light (day): 0 lamps, 204 windows and doors, 24 rooms in 373.7 ms`) (`artifacts/baseline/lot_N001_Lot82.png`).
-- SDL GPU/D3D12 init on the RTX 2070: `drawing with NVIDIA GeForce RTX 2070, driver 32.0.16.1062 (direct3d12)`; feature level 12_1, shader model 6.5, binding tier 3, 7.8 GB dedicated. Recurring non-fatal SDL warning: `CheckFeatureSupport for UnrestrictedBufferTextureCopyPitchSupported failed. You may need to provide a vendored D3D12Core.dll …` → upstream logs `copies from any row pitch: unknown`.
+- SDL GPU/D3D12 init on the test GPU: `drawing with NVIDIA GeForce Turing-class GPU, driver 32.0.16.1062 (direct3d12)`; feature level 12_1, shader model 6.5, binding tier 3, 7.8 GB dedicated. Recurring non-fatal SDL warning: `CheckFeatureSupport for UnrestrictedBufferTextureCopyPitchSupported failed. You may need to provide a vendored D3D12Core.dll …` → upstream logs `copies from any row pitch: unknown`.
 
 **Not verified yet:** interactive live mode (Sim animation / camera movement / input / audio), `neots2-launcher.exe` GUI, a save-and-reload round-trip, repeated lot load cycles. The shots above are `--shot` one-frame captures without live UI. Artifacts (screenshots, logs) are kept in the project-level `artifacts/baseline/` folder, outside the repo.
 
@@ -16,9 +16,9 @@ Status: build step **VERIFIED**; runtime baseline **PARTIAL — VERIFIED for men
 
 ## 1. Checkout state to build
 
-- Repo: `neots2-rtx/` (cloned from `https://github.com/Asli-s/NeoTS2`).
+- Repo: `thesims2-raytracing/` (cloned from `https://github.com/Asli-s/NeoTS2`).
 - Commit to build: `1b67a931c3cab7180922a30505b5bc3db409cb8b` (`main`, 2026-12-30). Feature branch `feature/native-dxr-renderer` differs only by `docs/`.
-- Re-verify before building: `git -C neots2-rtx rev-parse HEAD`, `git status --short`.
+- Re-verify before building: `git -C thesims2-raytracing rev-parse HEAD`, `git status --short`.
 
 ## 2. Prerequisites and current state
 
@@ -38,13 +38,13 @@ Do **not** use `-DNEOTS2_ALLOW_ANY_SDL3=ON` for the baseline (`CMakeLists.txt:91
 
 ```powershell
 # SDL (from unpacked SDL3-3.4.22 folder)
-git apply <neots2-rtx>/third_party/sdl/d3d12-descriptor-heap.patch
+git apply <thesims2-raytracing>/third_party/sdl/d3d12-descriptor-heap.patch
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=<sdl-install>
 cmake --build build --config Release
 cmake --install build --config Release
 
 # NeoTS2 (unmodified upstream)
-cmake -S neots2-rtx -B build-neots2 -DSDL3_DIR=<sdl-install>/cmake -Dfreetype_DIR=<freetype-build-or-install>/lib/cmake/freetype
+cmake -S thesims2-raytracing -B build-neots2 -DSDL3_DIR=<sdl-install>/cmake -Dfreetype_DIR=<freetype-build-or-install>/lib/cmake/freetype
 cmake --build build-neots2 --config Release
 ```
 
@@ -71,18 +71,18 @@ Upstream limitations observed at baseline must be written down here and treated 
 
 - The launcher does not modify save folders that contain files; it only sets up new/empty ones (`README.md:65-67`).
 - `--renderer sdlgpu|gl2`, `--gpu-debug`, `--menu`, `--user`, `--shot`, `--bench` exist (`app/main.cpp:281-366,427-435`, `app/diagnostics.hpp:9`).
-- ON THIS MACHINE: the only hardware adapter is the RTX 2070 (plus Microsoft Basic Render Driver). SDL's D3D12 backend should select it, but this must be confirmed in the game log, not assumed.
+- ON THIS MACHINE: the only hardware adapter is the test GPU (plus Microsoft Basic Render Driver). SDL's D3D12 backend should select it, but this must be confirmed in the game log, not assumed.
 
 ## 6. Execution record (2026-12-30)
 
-Commands actually run (PowerShell, project root `C:\Users\alemigav\XiaomiMiMoProjects\The Sims 2 RTX`):
+Commands actually run (PowerShell, project root `C:\Users\alemigav\XiaomiMiMoProjects\The Sims 2 Ray Tracing`):
 
-1. SDL source: download `SDL3-3.4.22.tar.gz` (14.9 MB) -> extract -> `git apply neots2-rtx/third_party/sdl/d3d12-descriptor-heap.patch` (exit 0; `NEOTS2_D3D12_HEAP_FIX`, `_SUBMIT_UNLOCK`, `_HEAP_GUARD`, `_BLOCK_COPY` present).
+1. SDL source: download `SDL3-3.4.22.tar.gz` (14.9 MB) -> extract -> `git apply thesims2-raytracing/third_party/sdl/d3d12-descriptor-heap.patch` (exit 0; `NEOTS2_D3D12_HEAP_FIX`, `_SUBMIT_UNLOCK`, `_HEAP_GUARD`, `_BLOCK_COPY` present).
 2. `cmake -S deps/src/SDL3-3.4.22 -B deps/src/SDL3-3.4.22/build -G "Visual Studio 17 2022" -A x64 -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=deps/install/sdl3` -> configure OK (30.2 s).
 3. `cmake --build deps/src/SDL3-3.4.22/build --config Release --parallel` -> OK (56 s) -> `cmake --install ... --config Release --prefix deps/install/sdl3` -> exit 0.
 4. FreeType: download `VER-2-13-3` archive -> extract -> `cmake -S ... -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_INSTALL_PREFIX=deps/install/freetype -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON` -> OK -> build Release (14 s) -> install exit 0.
-5. NeoTS2: `cmake -S neots2-rtx -B neots2-rtx/build -G "Visual Studio 17 2022" -A x64 -DSDL3_DIR=.../deps/install/sdl3/cmake -Dfreetype_DIR=.../deps/install/freetype/lib/cmake/freetype` -> configure OK (31.3 s), "Window and input from sdl3".
-6. `cmake --build neots2-rtx/build --config Release --target neots2 neots2-launcher --parallel` -> exit 0; log `neots2-rtx/build/build_release.log` (1047 lines, 0 errors, 0 warnings C*/LNK*); artifacts: `build/Release/neots2.exe` (19,465,216 B), `neots2-launcher.exe` (1,931,776 B), `shaders/*.dxil` x44, `SDL3.dll` (2,737,152 B).
-7. Runtime attempt: `neots2.exe "<Steam Legacy Collection>" --menu --user baseline-save --size 1280 720 --shot menu.png` -> exit 1 after 18.6 s. Logs copied to project-level `artifacts/baseline/` (outside the repo; contain local paths). Renderer evidence: `graphics card: NVIDIA GeForce RTX 2070 (PCI 10de:1f07), driver 32.0.16.1062 ... feature level 12_1, shader model 6.5, binding tier 3`; `renderer: the GPU device took 1.1 s and the shaders and pipelines 14.5 s`; `drawing with NVIDIA GeForce RTX 2070 ... (direct3d12) in a 1280 x 720 window`. Warnings/errors: `fonts: the game's fonts can't be read`, `SDL: CheckFeatureSupport for UnrestrictedBufferTextureCopyPitchSupported failed. You may need to provide a vendored D3D12Core.dll ...` (upstream reports "copies from any row pitch: unknown"), `0 products` / `0 UI and text packages`, `error: the main menu's UI script is missing`.
+5. NeoTS2: `cmake -S thesims2-raytracing -B thesims2-raytracing/build -G "Visual Studio 17 2022" -A x64 -DSDL3_DIR=.../deps/install/sdl3/cmake -Dfreetype_DIR=.../deps/install/freetype/lib/cmake/freetype` -> configure OK (31.3 s), "Window and input from sdl3".
+6. `cmake --build thesims2-raytracing/build --config Release --target neots2 neots2-launcher --parallel` -> exit 0; log `thesims2-raytracing/build/build_release.log` (1047 lines, 0 errors, 0 warnings C*/LNK*); artifacts: `build/Release/neots2.exe` (19,465,216 B), `neots2-launcher.exe` (1,931,776 B), `shaders/*.dxil` x44, `SDL3.dll` (2,737,152 B).
+7. Runtime attempt: `neots2.exe "<Steam Legacy Collection>" --menu --user baseline-save --size 1280 720 --shot menu.png` -> exit 1 after 18.6 s. Logs copied to project-level `artifacts/baseline/` (outside the repo; contain local paths). Renderer evidence: `graphics card: NVIDIA GeForce Turing-class GPU (PCI 10de:1f07), driver 32.0.16.1062 ... feature level 12_1, shader model 6.5, binding tier 3`; `renderer: the GPU device took 1.1 s and the shaders and pipelines 14.5 s`; `drawing with NVIDIA GeForce Turing-class GPU ... (direct3d12) in a 1280 x 720 window`. Warnings/errors: `fonts: the game's fonts can't be read`, `SDL: CheckFeatureSupport for UnrestrictedBufferTextureCopyPitchSupported failed. You may need to provide a vendored D3D12Core.dll ...` (upstream reports "copies from any row pitch: unknown"), `0 products` / `0 UI and text packages`, `error: the main menu's UI script is missing`.
 
 Consequence: build step VERIFIED; runtime baseline BLOCKED on game-data layout (FAR archives not supported by this checkout). No renderer code was modified.

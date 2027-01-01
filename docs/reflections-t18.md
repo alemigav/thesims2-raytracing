@@ -50,7 +50,7 @@ Visible hits still take the frame's rendered colour from the colour copy (the do
 - **No new passes or targets.** T18 adds one root table (`t9`), 16 bytes of GI constants (256 B
   upload buffer already existed), a flag bit and a 48-byte payload; the dispatch count is unchanged.
 
-### Measured (offscreen `--bench 5`, 1280×800, RTX 2070)
+### Measured (offscreen `--bench 5`, 1280×800, the test GPU)
 
 | Mode | Now | Before (M6 report) |
 | --- | --- | --- |

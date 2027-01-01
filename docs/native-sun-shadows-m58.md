@@ -3,7 +3,7 @@
 Status: **VERIFIED** for the scope below — in the lighting state where the SDL GPU renderer draws its sun map from the sun's view (`Shadows::sunLight`: `--sun-shadows` on the lot, "Sun Shadows at Realistic" in the game's graphics options), the native Direct3D 12 backend now casts the sun's shadows with hardware ray tracing instead: per-primitive BLASes for the sun casters cached per scene, a per-frame TLAS of the casters, a depth pre-pass with alpha-cutout discard, a DXR 1.0 ray-dispatch pass that traces one sun visibility ray per pixel (closest-hit only with stackless cut-out retrace), and the scene pixel shader removing the sun's share where the rays are blocked. Without `Shadows::sunLight` (the default lighting state) nothing changes — the M5.7 image is byte-identical. Hard 1-sample shadows only; soft sun-disc shadows, the live menu path, non-lot terrain, lamps and Sim/object projected shadows are not in this slice (listed in §8).
 
 Branch: `feature/native-dxr-renderer` (local only). Parent commit `39ada94` (M5.7), base upstream `1b67a931`.
-Machine and toolchain as in `docs/native-backend-m55.md` (RTX 2070, driver 32.0.16.1062, MSVC 14.44, `NEOTS2_DXR=ON`).
+Machine and toolchain as in `docs/native-backend-m55.md` (the test GPU, driver 32.0.16.1062, MSVC 14.44, `NEOTS2_DXR=ON`).
 Artifacts: project-level `artifacts/dxr-m58/` (outside the repo).
 
 ## 1. Scope of this slice
