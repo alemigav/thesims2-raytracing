@@ -6,6 +6,9 @@
 // ray generator does the stackless retrace past transparent hits (closest-hit only, as verified in
 // docs/hard-shadows-m5.md because any-hit shaders have no effect on this runtime/driver).
 // Output: SunMask[pixel] = fraction of samples that saw the sun (1 = lit, 0 = shadowed).
+// P0.3: the visibility is accumulated over frames through a ping-pong RGBA16F history (r visibility,
+// a camera distance), with the golden-angle sun-disc pattern rotated every frame, so soft penumbrae
+// integrate many more disc samples than the eight traced per frame; SunMask holds the accumulated value.
 //
 // Vertex stream: MeshPack's 17 floats per vertex: position 0..2, normal 3..5, uv 6..7, alpha 8,
 // light-map uv 9..10, colour 11..13, tangent 14..16.
@@ -24,13 +27,18 @@ Texture2D<float> DepthTexture : register(t3, space0);
 Texture2DArray<float4> CutoutTextures : register(t4, space0);
 StructuredBuffer<float4> Draws : register(t5, space0);
 RWTexture2D<unorm float> SunMask : register(u0, space0);
+Texture2D<float4> SunHistory : register(t10, space0);       // P0.3: previous frame's accumulated visibility (r) and camera distance (a)
+RWTexture2D<float4> SunHistoryOut : register(u1, space0);   // P0.3: this frame's accumulated visibility history
 SamplerState cutoutSampler : register(s0);  // linear, wrap (a material's base texture)
-SamplerState maskSampler : register(s1);    // linear, clamp (a wall's mask)
+SamplerState maskSampler : register(s1);    // linear, clamp (a wall's mask; also the sun history)
 
 cbuffer Sun : register(b0) {
     row_major float4x4 inverseViewProjection;  // clip space back to the world
+    float4 eye;                                 // xyz: the camera's position
     float4 sunDirection;                        // xyz: unit vector toward the sun, w: origin bias in world units
     float4 params;                              // x: sun-disc samples, y: tan(half angle)
+    row_major float4x4 prevViewProjection;      // P0.3: previous sun frame's view-projection (reprojection into its history)
+    float4 history;                             // P0.3: x 1 when the previous history is valid, y weight of the new sample, z sun frame index
 };
 
 struct Payload {
@@ -43,50 +51,76 @@ void RayGen() {
     const uint2 id = DispatchRaysIndex().xy;
     const uint2 dims = DispatchRaysDimensions().xy;
     const float depth = DepthTexture.Load(int3(id, 0));
-    float lit = 1.0;
-    if (depth > 0.0) {
-        const float nx = ((float)id.x + 0.5) / (float)dims.x * 2.0 - 1.0;
-        const float ny = 1.0 - ((float)id.y + 0.5) / (float)dims.y * 2.0;
-        const float4 world = mul(inverseViewProjection, float4(nx, ny, depth, 1.0));
-        const float3 toSun = normalize(sunDirection.xyz);
-        const float3 origin = world.xyz / world.w + toSun * sunDirection.w;
-        const uint sampleCount = max(1u, (uint)params.x);
-        const float tanAngle = params.y;
-        const float3 refAxis = abs(toSun.z) < 0.99 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
-        const float3 t1 = normalize(cross(toSun, refAxis));
-        const float3 t2 = cross(toSun, t1);
-        uint blocked = 0u;
-        for (uint k = 0u; k < sampleCount; ++k) {
-            float3 dir = toSun;
-            if (sampleCount > 1u) {
-                const float r = sqrt(((float)k + 0.5) / (float)sampleCount);
-                const float phi = (float)k * 2.39996323;
-                dir = normalize(toSun + (t1 * cos(phi) + t2 * sin(phi)) * (tanAngle * r));
+    if (depth <= 0.0) {
+        SunMask[id] = 1.0;                                 // the sky is lit
+        SunHistoryOut[id] = float4(1.0, 0.0, 0.0, -1.0);   // invalid history marker
+        return;
+    }
+    const float nx = ((float)id.x + 0.5) / (float)dims.x * 2.0 - 1.0;
+    const float ny = 1.0 - ((float)id.y + 0.5) / (float)dims.y * 2.0;
+    const float4 world = mul(inverseViewProjection, float4(nx, ny, depth, 1.0));
+    const float3 pos = world.xyz / world.w;
+    const float3 toSun = normalize(sunDirection.xyz);
+    const float3 origin = pos + toSun * sunDirection.w;
+    const uint sampleCount = max(1u, (uint)params.x);
+    const float tanAngle = params.y;
+    const float3 refAxis = abs(toSun.z) < 0.99 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    const float3 t1 = normalize(cross(toSun, refAxis));
+    const float3 t2 = cross(toSun, t1);
+    uint blocked = 0u;
+    for (uint k = 0u; k < sampleCount; ++k) {
+        float3 dir = toSun;
+        if (sampleCount > 1u) {
+            const float r = sqrt(((float)k + 0.5) / (float)sampleCount);
+            // P0.3: the golden-angle disc pattern is rotated by the sun frame index, so successive
+            // frames sample different points of the sun's disc and their history averages a much
+            // finer penumbra than the 8 samples traced per frame (no static banding).
+            const float phi = ((float)k + history.z) * 2.39996323;
+            dir = normalize(toSun + (t1 * cos(phi) + t2 * sin(phi)) * (tanAngle * r));
+        }
+        float tMin = 1e-4;
+        for (int iter = 0; iter < 8; ++iter) {
+            RayDesc ray;
+            ray.Origin = origin;
+            ray.Direction = dir;
+            ray.TMin = tMin;
+            ray.TMax = 100000.0;
+            Payload p;
+            p.t = 0.0;
+            p.opaque = 0u;
+            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 0, 0, 0, ray, p);
+            if (p.t <= 0.0) {
+                break;  // this sample sees the sun
             }
-            float tMin = 1e-4;
-            for (int iter = 0; iter < 8; ++iter) {
-                RayDesc ray;
-                ray.Origin = origin;
-                ray.Direction = dir;
-                ray.TMin = tMin;
-                ray.TMax = 100000.0;
-                Payload p;
-                p.t = 0.0;
-                p.opaque = 0u;
-                TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 0, 0, 0, ray, p);
-                if (p.t <= 0.0) {
-                    break;  // this sample sees the sun
+            if (p.opaque != 0u) {
+                ++blocked;
+                break;
+            }
+            tMin = p.t + 1e-3;  // cut-out texel or wall-mask hole: keep going past it
+        }
+    }
+    const float lit = 1.0 - (float)blocked / (float)sampleCount;
+    // P0.3: temporal accumulation of the sun visibility. Reproject this pixel's world position into
+    // the previous sun frame; accept the history only when it lies on screen and its camera distance
+    // agrees with this surface (disocclusion / camera-cut rejection). The light direction/reset is
+    // handled by the renderer through history.x.
+    const float camDist = length(pos - eye.xyz);
+    float accumulated = lit;
+    if (history.x > 0.5) {
+        const float4 pc = mul(prevViewProjection, float4(pos, 1.0));
+        if (pc.w > 1e-4) {
+            const float2 puv = float2(pc.x / pc.w * 0.5 + 0.5, 1.0 - (pc.y / pc.w * 0.5 + 0.5));
+            if (puv.x > 0.0 && puv.x < 1.0 && puv.y > 0.0 && puv.y < 1.0) {
+                const float4 hst = SunHistory.SampleLevel(maskSampler, puv, 0);
+                const float tol = max(0.05, camDist * 0.02);
+                if (abs(hst.a - camDist) <= tol) {
+                    accumulated = lerp(hst.r, lit, saturate(history.y));
                 }
-                if (p.opaque != 0u) {
-                    ++blocked;
-                    break;
-                }
-                tMin = p.t + 1e-3;  // cut-out texel or wall-mask hole: keep going past it
             }
         }
-        lit = 1.0 - (float)blocked / (float)sampleCount;
     }
-    SunMask[id] = lit;
+    SunMask[id] = accumulated;
+    SunHistoryOut[id] = float4(accumulated, 0.0, 0.0, camDist);
 }
 
 [shader("miss")]

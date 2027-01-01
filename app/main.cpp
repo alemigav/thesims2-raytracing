@@ -665,7 +665,10 @@ int main(int argc, char** argv) {
             }
             const auto stats = ts2::scene::addLot(builder, lot, utf8Path(argv[2]));
             lightState = options.lightState.empty() ? app::savedLightingState(assets.lighting(), lot) : options.lightState;
-            app::setLotLightOptions({.sunApart = options.sunShadows, .lampShadows = options.lampShadows});
+            // P0.3: native DXR has no projected-shadow path, so its ray-traced sun is the default
+            // sun path whatever the Sun Shadows setting says; the --sun-shadows flag stays honoured.
+            app::setLotLightOptions({.sunApart = options.sunShadows || options.backend == ts2::render::Backend::NativeDxr,
+                                     .lampShadows = options.lampShadows});
             lightBase = app::lightLot(assets, builder.scene(), lot, utf8Path(argv[2]), lightState);
             ts2::diag::info(std::format("{} objects, {} walls, {} roofs, {} terrain paints", stats.objects, stats.walls, stats.roofs,
                                         stats.terrainPaints));
@@ -788,6 +791,13 @@ int main(int argc, char** argv) {
                 orbit.target = options.at;
             }
 
+            // P0.3: native DXR traces the sun by default (see setLotLightOptions above), so its caster
+            // set is given even without the --sun-shadows flag, for the off-screen shot and the live window.
+            if (options.sunShadows || options.lampShadows || options.backend == ts2::render::Backend::NativeDxr) {
+                ts2::scene::View whole;
+                whole.level = ts2::scene::everyLevel(scene);
+                renderer.setSunCasters(ts2::scene::visibleInstances(scene, whole));
+            }
             if (shot) {
                 if (options.camera) {
                     orbit.yaw = options.yaw;
@@ -801,11 +811,6 @@ int main(int argc, char** argv) {
                 view.eyeHeight = orbit.camera().eye[2];
                 view.eye = std::array<float, 2>{orbit.camera().eye[0], orbit.camera().eye[1]};
                 renderer.show(ts2::scene::visibleInstances(scene, view));
-                if (options.sunShadows || options.lampShadows) {
-                    ts2::scene::View whole;
-                    whole.level = ts2::scene::everyLevel(scene);
-                    renderer.setSunCasters(ts2::scene::visibleInstances(scene, whole));
-                }
                 auto camera = orbit.camera();
                 if (options.fov > 0) {
                     camera.fovX = 0;

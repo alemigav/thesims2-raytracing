@@ -151,7 +151,9 @@ constexpr UINT kSrvAoHistPrev = 0, kSrvAoHistOut = 1;
 // T19: the neighborhood's road texture array (and, next to it, the terrain light map the roads are
 // multiplied by) for the road pass; the lot imposters' own textures follow each frame's dynamic slots.
 constexpr UINT kSrvRoads = 21;
-constexpr UINT kSrvDynamicBase = 24;
+// P0.3: the sun-visibility history descriptors (previous frame's history SRV, this frame's UAV).
+constexpr UINT kSrvSunHistPrev = 24, kSrvSunHistOut = 25;
+constexpr UINT kSrvDynamicBase = 26;
 constexpr UINT kGiComposeTextures = 3;  // G-buffer, G-buffer scale and reflection: one table
 constexpr UINT kSrvPerDraw = 4;      // base texture, light map, normal map, wall mask
 constexpr UINT kDrawBaseCount = 3;   // the base, light map and normal map share a table and the sampler pair
@@ -189,13 +191,17 @@ struct alignas(16) ShadowDraw {
 };
 static_assert(sizeof(ShadowDraw) == 112);
 
-// The sun shadow ray pass's constants (dxr_sun.hlsl, cbuffer Sun, 24 floats).
+// The sun shadow ray pass's constants (dxr_sun.hlsl, cbuffer Sun, 48 floats).
 struct alignas(16) SunConstants {
     float inverseViewProjection[16];
+    float eye[4];           // xyz: the camera's position (P0.3: camera distance for history rejection)
     float sunDirection[4];  // xyz: unit vector toward the sun, w: ray origin bias in world units
     float params[4];        // x: sun-disc samples, y: tan(half angle)
+    // P0.3: temporal sun-visibility accumulation (docs/audit-visual-fidelity.md).
+    float prevViewProjection[16];  // the previous sun frame's view-projection, to reproject into its history
+    float history[4];              // x: 1 when the previous history is valid; y: weight of the new sample; z: sun frame index
 };
-static_assert(sizeof(SunConstants) == 96);
+static_assert(sizeof(SunConstants) == 192);
 
 // The GI ray pass's constants (dxr_gi.hlsl, cbuffer Gi, 60 floats).
 struct alignas(16) GiConstants {
@@ -486,6 +492,14 @@ struct NativeDxrRenderer::Impl {
     ComPtr<ID3D12Resource> sunMask;                 // R8_UNORM sun visibility, screen-sized
     UINT sunMaskWidth = 0, sunMaskHeight = 0;
     D3D12_RESOURCE_STATES sunMaskState = D3D12_RESOURCE_STATE_COMMON;
+    // P0.3: ping-pong sun-visibility history (RGBA16F: r accumulated visibility, a camera distance).
+    ComPtr<ID3D12Resource> sunHistory[2];
+    D3D12_RESOURCE_STATES sunHistState[2] = {D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON};
+    int sunHistCur = 0;
+    bool sunHistValid = false;
+    Mat4 sunPrevViewProjection{};
+    Vec3 sunHistToSun{};
+    float sunFrame = 0.0f;  // rotates the sun-disc sample pattern every frame
     ComPtr<ID3D12Resource> cutoutArray;             // Texture2DArray of cut-out / wall-mask textures
     UINT cutoutSlices = 0;
     std::unordered_map<int, int> cutoutSliceOf;     // scene image index -> slice in cutoutArray
@@ -2152,7 +2166,7 @@ struct NativeDxrRenderer::Impl {
         cutoutRange.NumDescriptors = 1;
         cutoutRange.BaseShaderRegister = 4;
         cutoutRange.RegisterSpace = 0;
-        D3D12_ROOT_PARAMETER params[8]{};
+        D3D12_ROOT_PARAMETER params[10]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants = {0, 0, static_cast<UINT>(sizeof(SunConstants) / sizeof(float))};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -2176,6 +2190,23 @@ struct NativeDxrRenderer::Impl {
         params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[7].DescriptorTable = {1, &maskRange};
         params[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        // P0.3: the temporal sun history: previous frame's accumulation (t10) and this frame's output (u1).
+        D3D12_DESCRIPTOR_RANGE historyInRange{};
+        historyInRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        historyInRange.NumDescriptors = 1;
+        historyInRange.BaseShaderRegister = 10;
+        historyInRange.RegisterSpace = 0;
+        D3D12_DESCRIPTOR_RANGE historyOutRange{};
+        historyOutRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        historyOutRange.NumDescriptors = 1;
+        historyOutRange.BaseShaderRegister = 1;
+        historyOutRange.RegisterSpace = 0;
+        params[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[8].DescriptorTable = {1, &historyInRange};
+        params[8].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[9].DescriptorTable = {1, &historyOutRange};
+        params[9].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -2192,7 +2223,7 @@ struct NativeDxrRenderer::Impl {
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samplers[1].ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC rs{};
-        rs.NumParameters = 8;
+        rs.NumParameters = 10;
         rs.pParameters = params;
         rs.NumStaticSamplers = 2;
         rs.pStaticSamplers = samplers;
@@ -2620,9 +2651,14 @@ struct NativeDxrRenderer::Impl {
             return false;
         }
         sunMask.Reset();
+        sunHistory[0].Reset();
+        sunHistory[1].Reset();
         sunMaskWidth = 0;
         sunMaskHeight = 0;
         sunMaskState = D3D12_RESOURCE_STATE_COMMON;
+        sunHistState[0] = sunHistState[1] = D3D12_RESOURCE_STATE_COMMON;
+        sunHistCur = 0;
+        sunHistValid = false;
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC desc{};
@@ -2640,6 +2676,20 @@ struct NativeDxrRenderer::Impl {
         if (FAILED(hr)) {
             diag::error(std::format("dxr: sun shadows: making the {}x{} mask failed ({})", w, h, hrText(hr)));
             return false;
+        }
+        // P0.3: the two RGBA16F sun-visibility history textures (r accumulated visibility, a camera distance).
+        D3D12_RESOURCE_DESC histDesc = desc;
+        histDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        for (int k = 0; k < 2; ++k) {
+            const HRESULT hrHist = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &histDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                                   IID_PPV_ARGS(&sunHistory[k]));
+            if (FAILED(hrHist)) {
+                diag::error(std::format("dxr: sun shadows: making the {}x{} history {} failed ({})", w, h, k, hrText(hrHist)));
+                sunMask.Reset();
+                sunHistory[0].Reset();
+                sunHistory[1].Reset();
+                return false;
+            }
         }
         sunMaskWidth = w;
         sunMaskHeight = h;
@@ -3371,23 +3421,53 @@ struct NativeDxrRenderer::Impl {
             if (sunMaskState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
                 transition(cmd, sunMask.Get(), sunMaskState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
+            const float toSunLen = std::sqrt(dot(sun->toSun, sun->toSun));
+            const Vec3 toSunN = toSunLen > 1e-6f ? scale(sun->toSun, 1.0f / toSunLen) : Vec3{0.0f, 0.0f, 1.0f};
+            // P0.3: history is only valid while the sun keeps its direction (time of day, light change).
+            const bool lightSame = sunHistValid && dot(toSunN, sunHistToSun) > 0.9999f;
+            const int histCur = sunHistCur;
+            const int histPrev = 1 - histCur;
+            if (sunHistState[histPrev] != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+                transition(cmd, sunHistory[histPrev].Get(), sunHistState[histPrev], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                sunHistState[histPrev] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            }
+            if (sunHistState[histCur] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                transition(cmd, sunHistory[histCur].Get(), sunHistState[histCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                sunHistState[histCur] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            }
             {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
                 uav.Format = DXGI_FORMAT_R8_UNORM;
                 uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(sunMask.Get(), nullptr, &uav, srvCpu(kSrvSunUav));
+                uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                device->CreateUnorderedAccessView(sunHistory[histCur].Get(), nullptr, &uav, srvCpu(kSrvSunHistOut));
+                D3D12_SHADER_RESOURCE_VIEW_DESC hs{};
+                hs.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                hs.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                hs.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                hs.Texture2D.MipLevels = 1;
+                device->CreateShaderResourceView(sunHistory[histPrev].Get(), &hs, srvCpu(kSrvSunHistPrev));
             }
             SunConstants c{};
             std::memcpy(c.inverseViewProjection, viewProjection.inverse().m.data(), sizeof c.inverseViewProjection);
+            c.eye[0] = eye[0];
+            c.eye[1] = eye[1];
+            c.eye[2] = eye[2];
+            c.eye[3] = 1.0f;
             c.sunDirection[0] = sun->toSun[0];
             c.sunDirection[1] = sun->toSun[1];
             c.sunDirection[2] = sun->toSun[2];
             c.sunDirection[3] = std::max(sun->texel * 4.0f, 0.01f);
             c.params[0] = kSunDiscSamples;
             c.params[1] = kSunHalfAngleTan;
+            std::memcpy(c.prevViewProjection, sunPrevViewProjection.m.data(), sizeof c.prevViewProjection);
+            c.history[0] = lightSame ? 1.0f : 0.0f;
+            c.history[1] = 0.10f;  // weight of the new sample: ~10 frames to converge, 90 % history
+            c.history[2] = sunFrame;
             cmd->SetComputeRootSignature(sunRootSignature.Get());
             list4->SetPipelineState1(sunState.Get());
-            cmd->SetComputeRoot32BitConstants(0, 24, &c, 0);
+            cmd->SetComputeRoot32BitConstants(0, static_cast<UINT>(sizeof(SunConstants) / sizeof(float)), &c, 0);
             cmd->SetComputeRootShaderResourceView(1, tlas->GetGPUVirtualAddress());
             cmd->SetComputeRootShaderResourceView(2, state.vertexBuffer->GetGPUVirtualAddress());
             cmd->SetComputeRootShaderResourceView(3, state.indexBuffer->GetGPUVirtualAddress());
@@ -3395,6 +3475,8 @@ struct NativeDxrRenderer::Impl {
             cmd->SetComputeRootDescriptorTable(5, srvGpu(kSrvDepth));
             cmd->SetComputeRootDescriptorTable(6, srvGpu(kSrvCutouts));
             cmd->SetComputeRootDescriptorTable(7, srvGpu(kSrvSunUav));
+            cmd->SetComputeRootDescriptorTable(8, srvGpu(kSrvSunHistPrev));
+            cmd->SetComputeRootDescriptorTable(9, srvGpu(kSrvSunHistOut));
             const D3D12_GPU_VIRTUAL_ADDRESS tva = sunShaderTable->GetGPUVirtualAddress();
             D3D12_DISPATCH_RAYS_DESC dr{};
             dr.RayGenerationShaderRecord = {tva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -3415,6 +3497,13 @@ struct NativeDxrRenderer::Impl {
                 s.Texture2D.MipLevels = 1;
                 device->CreateShaderResourceView(sunMask.Get(), &s, srvCpu(kSrvSunMask));
             }
+            sunPrevViewProjection = viewProjection;
+            sunHistToSun = toSunN;
+            sunHistValid = true;
+            sunHistCur = histPrev;
+            sunFrame = sunFrame >= 1023.0f ? 0.0f : sunFrame + 1.0f;
+        } else {
+            sunHistValid = false;  // no sun pass this frame: the next one starts a fresh history
         }
         stamp(cmd, 3);
         giAoSrvValid = false;
@@ -5516,9 +5605,13 @@ struct NativeDxrRenderer::Impl {
         shadowDrawsMapped = nullptr;
         shadowDrawsCapacity = 0;
         sunMask.Reset();
+        sunHistory[0].Reset();
+        sunHistory[1].Reset();
         sunMaskWidth = 0;
         sunMaskHeight = 0;
         sunMaskState = D3D12_RESOURCE_STATE_COMMON;
+        sunHistState[0] = sunHistState[1] = D3D12_RESOURCE_STATE_COMMON;
+        sunHistValid = false;
         cutoutArray.Reset();
         cutoutSliceOf.clear();
         cutoutSlices = 0;

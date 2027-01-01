@@ -297,7 +297,11 @@ void Game::applyGraphicsOptions() {
     renderer_.setReflections(sharedOption(kReflections, graphics.propOn("Reflection", kReflections)));
     renderer_.setWaterReflections(sharedOption(kWaterReflections, graphics.propOn("Reflection", kWaterReflections)));
     const app::LotLightOptions light{graphics.propOn("Shadows", "heightMapShadows"), graphics.propOn("LightingQuality", "portalLighting"),
-                                     realisticShadows_ && (renderer_.capabilities().projectedShadows || renderer_.capabilities().sunShadows),
+                                     // P0.3: a renderer with ray-traced sun shadows keeps the sun
+                                     // apart and traces it by default, even when the Sun Shadows
+                                     // option is Classic (the native DXR backend has no projected
+                                     // shadow path); Classic keeps the projected pictures elsewhere.
+                                     (realisticShadows_ && renderer_.capabilities().projectedShadows) || renderer_.capabilities().sunShadows,
                                      lampShadows_ && renderer_.capabilities().projectedShadows && graphics.propOn("Shadows", "heightMapShadows")};
     if (light != lotLight_) {
         lotLight_ = light;

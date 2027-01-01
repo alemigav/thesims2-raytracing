@@ -56,9 +56,11 @@ Other switches: `--renderer sdlgpu` forces the original renderer; `NEOTS2_DXR=1`
 through the environment for the launcher; `--gpu-debug` turns on the D3D12 debug layer and
 GPU-based validation (slow; reports `0 debug errors, N debug warnings` at exit on the off-screen
 path); `--pool-style-sea` (neighbourhood) and `--pool-style-ponds` (lots) are optional look
-options; `--sun-shadows` / the game's Sun Shadows "Realistic" option enables ray-traced sun
-shadows. The game's AO Quality "Half Size" option is honoured (`--full-size-occlusion` forces full
-size at CLI for tests).
+options; ray-traced sun shadows are the native DXR renderer's default sun path (in the live game
+whatever the game's Sun Shadows option says: Classic is treated as ray-traced because the projected
+shadow pictures are not ported; `--sun-shadows` remains the explicit CLI flag for the lot path).
+The game's AO Quality "Half Size" option is honoured (`--full-size-occlusion` forces full size at CLI
+for tests).
 
 **How to tell DXR is active** in `logs/neots2-*.log`:
 
@@ -80,11 +82,13 @@ is honoured at the full target resolution again (the earlier silent half-size ov
 a 53.3 ms frame at 3422×1338 on the RTX 2070). The renderer records per-pass GPU timestamps and logs
 `dxr: gpu passes (frame N): geometry … ms, TLAS … ms, sun … ms, AO … ms, scene … ms, reflections …
 ms, total … ms` on the first timed frame and every 180 frames. In the scripted neighbourhood tour
-at 1280×800 with AO strength 3 full-size, steady live frames take about 7–8 ms in total. If you hit
-a driver timeout (`DXGI_ERROR_DEVICE_HUNG`) or want more headroom, choose AO Quality "Half Size" or
-turn AO off; Sun Shadows "Classic" (the recommended setting for the look) avoids the realistic
-shadow pass. The 3422×1338 device-hang is still under investigation — steady full-size AO measured
-~23 ms, so it is not ordinary frame cost (`docs/audit-visual-fidelity.md` §5).
+at 1280×800 with AO strength 3 full-size, steady live frames take about 7–8 ms in total (no lot
+sun). A live lot at 1280×800 with the default ray-traced sun, AO strength 3 full-size and
+reflections measured 8.5 ms total (sun 2.5 ms, AO 2.7 ms); the temporal sun filter runs on lots by
+default now. If you hit a driver timeout (`DXGI_ERROR_DEVICE_HUNG`) or want more headroom, choose
+AO Quality "Half Size" or turn AO off; the game's Sun Shadows Classic/Realistic choice no longer
+changes the native DXR path. The 3422×1338 device-hang is still under investigation — steady
+full-size AO measured ~23 ms, so it is not ordinary frame cost (`docs/audit-visual-fidelity.md` §5).
 
 ## What is in this alpha
 
@@ -97,8 +101,12 @@ reports it):
 - **Materials and lighting (opaque/layers/blended lists):** base textures, alpha-test cut-outs,
   wall masks, light maps, unlit, vertex and per-pixel normal-mapped lights, specular highlights,
   emissive, vertex colours, skinning is **not** ported (see limits).
-- **Ray-traced sun shadows** (optional, Realistic): BLAS/TLAS cache, soft sun disc, cut-out and
-  wall-mask aware.
+- **Ray-traced sun shadows** (default sun path for native DXR; the CLI lot path uses them by
+  default too, `--sun-shadows` is still accepted): BLAS/TLAS cache, soft sun disc, cut-out and
+  wall-mask aware. The visibility is accumulated over live frames through an RGBA16F history
+  (camera-distance rejection, resets when the sun direction or target size changes, sun-disc
+  pattern rotated every frame by the golden angle) so penumbrae integrate many more disc samples
+  than the eight traced per frame.
 - **Reflections and AO through one shared ray path** (`dxr_gi.hlsl`): ray-traced AO (optional,
   8 samples, half-size option), environment-cube / mirror / glossy specular reflections, textured
   and sun-masked hit fallback, mirror bounces, screen-space colour copy for visible hits,
@@ -140,21 +148,24 @@ curated metadata free of proprietary content.
 - **Denoising/temporal reconstruction (M8) is only partly in:** ambient occlusion is accumulated
   over live frames (ping-pong RGBA16F history, reprojection by the previous view-projection,
   rejection by camera distance and oriented surface normal, sample pattern rotated every frame),
-  which smooths AO grain on still and slowly moving views. There are no motion vectors yet, so a
-  moving object can briefly keep a stale-AO trail, and camera cuts restart the history.
-  Reflections remain single-sample per frame (roughness-cone grain, shimmer) and no temporal filter
-  is applied to them yet. No spatial-only blur is baked in by design (path-tracing compatibility
-  rules in `docs/progress.md`). Off-screen `--shot` renders one frame and so always shows the raw,
-  unaccumulated first frame.
+  which smooths AO grain on still and slowly moving views. Ray-traced sun visibility is accumulated
+  the same way (camera-distance rejection only, sun-disc pattern rotated every frame, history reset
+  on sun-direction/target change). There are no motion vectors yet, so a moving object can briefly
+  keep a stale-AO or stale-sun trail, animated foliage shadows smooth with the ~10-frame history,
+  and camera cuts restart the histories. Reflections remain single-sample per frame (roughness-cone
+  grain, shimmer) and no temporal filter is applied to them yet. No spatial-only blur is baked in by
+  design (path-tracing compatibility rules in `docs/progress.md`). Off-screen `--shot` renders one
+  frame and so always shows the raw, unaccumulated first frame.
 - **Path tracing (M9), dynamic geometry/skinning (M10), optimisation/hardening (M11)** are future
   milestones.
 - **Visual differences that are accepted/documented:** water reflections are ray-traced rather
   than SDL's mirrored render (ponds reflect traced sky/trees; pool reflections now carry all three
   colour channels — the earlier red/mauve pool cast was a channel-packing bug fixed in `0824ffd`,
   see `docs/pool-reflection-fix.md`). Pool-style sea has no screen-space mirror blur.
-- **Ray scene limits:** with Sun Shadows "Realistic" the ray scene is the sun-caster set, so
-  mirrors and the imposter/road stand-ins are not in it; terrain/roads/imposters are not ray
-  receivers; the water sheet is not in the ray scene.
+- **Ray scene limits:** on lots the ray scene is the sun-caster set, so mirrors and the
+  imposter/road stand-ins are not in it; terrain, roads and lot imposters do not receive the
+  ray-traced sun or AO yet (the lot's light-mapped floors and walls do); the water sheet is not in
+  the ray scene. Sun shadows are traced on lots; the neighbourhood overview has no traced sun pass.
 - **Stability:** the renderer ran the menu, neighbourhood and lots on the development machine; one
   live GPU watchdog timeout was reproduced at 3422×1338 with full-size AO + reflections in the
   neighbourhood. The automatic half-size cap that briefly mitigated it was removed again (P0.1)

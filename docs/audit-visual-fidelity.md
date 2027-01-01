@@ -218,3 +218,90 @@ Verification (`artifacts/dxr-m6/`, `artifacts/dxr-t19/`, RTX 2070, release build
   from them are raw single-sample results and temporal behaviour can only be judged from live
   frames. The earlier §6 wording implying the off-screen neighbourhood shot exercised the blend is
   corrected here.
+
+## 8. P0.3 first increment (landed): ray-traced sun by default + temporal soft mask
+
+**Why shadows were missing.** The native DXR backend reports `sunShadows = true` and
+`projectedShadows = false`, but the lighting state only separated the sun from the light maps and
+published `Shadows::sunLight` when the game's Sun Shadows option was *Realistic*
+(`app/game_graphics.cpp`, `realisticShadows_`). The saved configuration here is Classic, so live
+lots received neither cast shadows nor the classic projected pictures; the lot CLI without
+`--sun-shadows` behaved the same way. Only the explicit Realistic test path had ray-traced sun.
+
+**Default ray sun for native DXR (option (a) of the plan).**
+
+- `app/game_graphics.cpp`: `LotLightOptions::sunApart` is now
+  `(realisticShadows_ && capabilities().projectedShadows) || capabilities().sunShadows`. For the
+  SDL GPU / GL2 renderers nothing changes. For native DXR the sun is always kept apart and traced
+  by rays on lots, whether the game's Sun Shadows option says Classic or Realistic (there is no
+  projected-shadow path in this backend to honour Classic with).
+- `app/main.cpp`: the `--renderer dxr` lot CLI sets `sunApart` for the native backend as well
+  (`options.sunShadows || backend == NativeDxr`), and the sun-caster set
+  (`renderer.setSunCasters(visibleInstances(...))`) is now given for both the off-screen shot and
+  the live window, no longer only behind the `--sun-shadows` flag. The live menu path already
+  calls `setSunCasters` whenever `lotLight_.sunApart` is set (`app/menu.cpp`).
+- Consequence for baselines: with `--renderer dxr` the default lot shot now includes ray-traced
+  sun. The former default hash `83C04A28…` (Classic, no ray sun) and the AO-only hash
+  `424DD1C8…` are superseded for this renderer; SDL GPU and GL2 paths are untouched.
+
+**Temporal soft sun mask (reusing the sun-mask buffer).**
+
+- `dxr_sun.hlsl` now accumulates the sun visibility over frames through a ping-pong RGBA16F
+  history (`sunHistory[2]`, `r` accumulated visibility, `a` camera distance). The golden-angle
+  sun-disc pattern is rotated every frame (`phi = (k + frame) · 2.39996323`), so the history
+  integrates many more disc samples than the eight traced per frame. Reprojection uses the
+  previous sun frame's view-projection; history is accepted only when it lies on screen and its
+  camera distance agrees with the current surface (`max(0.05 m, 2 %)`); background pixels write
+  the sentinel `(1, 0, 0, −1)`. New-sample weight 0.10 (about 10 frames to converge).
+- `SunMask` (R8_UNORM) now receives the accumulated visibility, so the scene shader and the
+  reflection pass keep reading the same descriptor. `SunConstants` grew from 96 to 192 bytes
+  (`eye`, `prevViewProjection`, `history` = valid flag, new-sample weight, sun frame index); the
+  sun root signature gained two descriptor tables (t10 previous history SRV, u1 output UAV) and
+  uses descriptor slots 24/25, with the per-draw dynamic base moved from 24 to 26.
+- History is reset on target recreation, whenever a frame runs no sun pass, and whenever the
+  normalised sun direction differs from the stored one (`dot ≤ 0.9999`), i.e. on a time-of-day or
+  light change. The frame counter wraps at 1024.
+- **Still open:** the sun history validates by camera distance only (no normal term, no motion
+  vectors). Moving casters or objects can briefly keep stale visibility, and animated foliage
+  shadows blend over the ~10-frame history. Terrain, roads, lot imposters and the water sheet are
+  still not ray-sun or AO receivers (they use their own pipelines/light maps), and the
+  neighbourhood overview has no traced sun pass — those are the next P0.3 steps, together with a
+  normal term for the sun history.
+
+Verification (RTX 2070, release build unless noted; `artifacts/dxr-m6/`):
+
+- **Lot default `--renderer dxr --gpu-debug`** (`p03_lot_default_sun_dbg.png`, log
+  `neots2-20261231-231700.log`): new baseline `C0998A70…`; the native-frame line now lists
+  `ray-traced sun shadows`, the ray summary reports 1 sun frame, and the run ends with
+  `0 debug errors, 0 debug warnings`. The shot shows palm, fence, tree and building shadows on the
+  lawn and pond, with the same reflections as before.
+- **Raw output preserved with the temporal shader.** The single off-screen frame is the raw
+  frame-0 sample. Earlier explicit `--sun-shadows --gpu-debug` runs produced `FAD016FF…` (with AO
+  1.4 full size) on the pre-temporal build; after the temporal sun change the default lot with
+  `--ambient-occlusion 1.4 --full-size-occlusion --gpu-debug` (`p03b_lot_sun_ao_dbg.png`, log
+  `neots2-20261231-232320.log`) gives the identical `FAD016FF…` with 1 sun frame, 1 AO frame,
+  0 debug errors, 0 debug warnings. The extra history texture fetch and constants therefore leave
+  the raw per-frame mask bit-identical.
+- **Live lot frames with temporal sun** (`artifacts/dxr-m6/live_lot.ps1`: runs `neots2.exe` on the
+  baseline save lot 82 at 1280×800 with `--renderer dxr`, waits, grabs its own client area with
+  `tools/dxr_probe/grab_window.py --client` and closes only its own process).
+  `p03_lot_live_sun_client.png`, log `neots2-20261231-232156.log`: 300 frames presented, frame 1
+  sun 4.06 ms / total 9.27 ms, frame 180 sun 2.90 ms / total 6.53 ms, 0 off-screen frames,
+  0 debug errors, 0 debug warnings. With AO strength 3 full-size as well
+  (`p03_lot_live_sun_ao.png`, log `neots2-20261231-232340.log`): 278 frames, frame 1 sun 3.54 ms /
+  AO 2.67 ms / total 11.98 ms, frame 180 sun 2.52 ms / AO 2.69 ms / scene 1.74 ms / total 8.49 ms,
+  0 debug errors. The captures show the same lit, shadowed lot as the Realistic test shot, with AO
+  on top.
+- **Raw versus temporal, honestly:** `p03b_lot_default_sun_dbg.png` (single raw frame) and
+  `p03_lot_live_sun_client.png` (converged, same 1280×800 camera) differ by a mean of 0.16/255;
+  1.48 % of pixels differ by more than 4, up to 60. The difference map `p03b_sun_diff.png`
+  concentrates on shadow/penumbra edges, foliage silhouettes and the pool; zoomed crops
+  `p03b_sun_cmp_palm.png` and `p03b_sun_cmp_fence.png` (raw left, temporal right) look almost
+  identical at 3× because the 8-sample disc pattern already produced acceptable soft shadows on
+  this shot, and animated palms/Sims/time also contribute to the difference. So this step
+  establishes the default ray-sun path, the low-cost temporal mask and its reset/rejection rules
+  with clean debug runs; a large visible denoise gain on this particular view is not claimed.
+- **Live menu path:** the in-game setting is applied through the `game_graphics.cpp` expression
+  above and `menu.cpp` already feeds the casters when `lotLight_.sunApart` is set. The scripted
+  menu tour stays in the neighbourhood (no traced sun pass there), so the frame-level evidence
+  above comes from the lot path; the menu lot view was not separately captured in this run.
