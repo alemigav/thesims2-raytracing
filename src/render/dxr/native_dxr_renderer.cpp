@@ -304,6 +304,18 @@ struct NativeDxrRenderer::SceneState {
     D3D12_VERTEX_BUFFER_VIEW skinView{};
     D3D12_INDEX_BUFFER_VIEW indexView{};
     std::uint64_t skinBytes = 0, morphBytes = 0;
+    // M8-C/C2: bytes in use and reserved capacity of the scene's shared geometry buffers. The
+    // buffers keep their GPU virtual addresses for the life of the state: new and replaced meshes
+    // are appended into the reserved room, so every existing static BLAS, skinned ray BLAS and
+    // descriptor keeps pointing at valid data. A full rebuild re-reserves with slack; if an
+    // incremental update ever needs more room than is reserved it falls back to a full rebuild.
+    std::uint64_t vertexBytesUsed = 0, indexBytesUsed = 0;
+    std::uint64_t vertexCapacityBytes = 0, indexCapacityBytes = 0;
+    std::uint64_t skinCapacityBytes = 0, morphCapacityBytes = 0;
+    // Resource generations: bumped when the corresponding GPU/CPU resource set changes. Geometry
+    // (append/replace) changes geometryGeneration, textures/images appearanceGeneration, and each
+    // mesh replacement meshGeneration. Logged with incremental updates for diagnostics.
+    std::uint64_t geometryGeneration = 0, appearanceGeneration = 0, meshGeneration = 0;
     // M8-B: CPU copies of the skinned primitives' positions/skin stream and the morph deltas, kept
     // after upload so the per-frame deformation into the ray-tracing position buffer can be done.
     struct SkinnedPrimCpu {
@@ -328,6 +340,11 @@ struct NativeDxrRenderer::SceneState {
 
     // The painted terrain (ground), uploaded separately from the mesh list.
     bool hasTerrain = false;
+    // M8-C/C2: the scene's terrain object as packScene saw it (set even when no terrain grid was
+    // packed, as in a lot view whose unpainted terrain produces no grid): an incremental mesh
+    // update only applies while the app keeps the same terrain object. A changed terrain (roads,
+    // imposters, water sheet or paints) goes through a full rebuild instead.
+    const scene::PaintedTerrain* sceneTerrainSeen = nullptr;
     std::vector<float> terrainVertices;
     std::vector<std::uint32_t> terrainIndices;
     std::uint32_t terrainPaints = 0, terrainPaintCount = 0, terrainAlphaSize = 0, terrainCellsX = 0, terrainCellsY = 0;
@@ -600,6 +617,11 @@ struct NativeDxrRenderer::Impl {
     const scene::Scene* pendingGeometryScene = nullptr;
     std::uint64_t pendingGeometryFirstNs = 0, pendingGeometryLastNs = 0, lastGeometryFlushNs = 0;
     unsigned pendingGeometryEvents = 0;
+    std::vector<std::size_t> pendingReplacedMeshes;  // mesh indices the app replaced since the last flush
+    // M8-C/C2 diagnostics: incremental updates applied vs full rebuilds fallen back to.
+    std::uint64_t incrementalUpdates = 0, incrementalMeshesAdded = 0, incrementalMeshesReplaced = 0;
+    std::uint64_t incrementalImagesUploaded = 0, incrementalFallbacks = 0;
+    std::string incrementalFailReason;
     UINT aoWidth = 0, aoHeight = 0;                 // the AO buffer's size in pixels
     bool giHalf = false;                            // the half-size flag the targets were made for
     ComPtr<ID3D12Resource> giRefl;                  // RGBA16_FLOAT reflection colour, screen-sized
@@ -4430,8 +4452,22 @@ struct NativeDxrRenderer::Impl {
         cmd->ResourceBarrier(1, &barrier);
     }
 
+    // M8-C/C2: how much room a shared scene geometry buffer gets when first uploaded: its data
+    // plus half again (at least 8 MiB) so later mesh appends and replacements fit without moving
+    // the buffer. A buffer that outgrows this falls back to a full scene rebuild, which reserves
+    // again from the larger scene.
+    static std::size_t geometryBufferCapacity(std::size_t bytes) {
+        if (bytes == 0) {
+            return 0;
+        }
+        const std::size_t slack = std::max<std::size_t>(bytes / 2, 8ull << 20);
+        return ((bytes + slack) + 255) & ~std::size_t(255);
+    }
+
     // Uploads `bytes` of `data` to a new default-heap buffer, left in `after`. Empty on failure.
-    ComPtr<ID3D12Resource> uploadBuffer(const void* data, std::size_t bytes, D3D12_RESOURCE_STATES after, const char* what) {
+    // `capacity`, when given, reserves room beyond the bytes uploaded for later appends.
+    ComPtr<ID3D12Resource> uploadBuffer(const void* data, std::size_t bytes, D3D12_RESOURCE_STATES after, const char* what,
+                                        std::size_t capacity = 0) {
         ComPtr<ID3D12Resource> out;
         if (bytes == 0 || !waitForGpu()) {
             return out;
@@ -4440,7 +4476,7 @@ struct NativeDxrRenderer::Impl {
         defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = (bytes + 255) & ~std::size_t(255);
+        desc.Width = (std::max(capacity, bytes) + 255) & ~std::size_t(255);
         desc.Height = 1;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
@@ -4457,8 +4493,10 @@ struct NativeDxrRenderer::Impl {
         }
         D3D12_HEAP_PROPERTIES uploadHeap{};
         uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC stagingDesc = desc;
+        stagingDesc.Width = (bytes + 255) & ~std::size_t(255);
         ComPtr<ID3D12Resource> staging;
-        hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &stagingDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                              IID_PPV_ARGS(&staging));
         if (FAILED(hr)) {
             if (!lost) {
@@ -4819,6 +4857,7 @@ struct NativeDxrRenderer::Impl {
                 }
             }
         }
+        state->sceneTerrainSeen = scene.terrain ? &*scene.terrain : nullptr;
         return state;
     }
 
@@ -4868,12 +4907,17 @@ struct NativeDxrRenderer::Impl {
         if (!state->indices.empty() && !state->vertices.empty()) {
             vertexBytes = state->vertices.size() * sizeof(float);
             indexBytes = state->indices.size() * sizeof(std::uint32_t);
+            state->vertexBytesUsed = vertexBytes;
+            state->indexBytesUsed = indexBytes;
+            state->vertexCapacityBytes = geometryBufferCapacity(vertexBytes);
+            state->indexCapacityBytes = geometryBufferCapacity(indexBytes);
             ComPtr<ID3D12Resource> vb = uploadBuffer(state->vertices.data(), vertexBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                      "scene vertex buffer");
+                                                      "scene vertex buffer", static_cast<std::size_t>(state->vertexCapacityBytes));
             if (!vb) {
                 return;
             }
-            ComPtr<ID3D12Resource> ib = uploadBuffer(state->indices.data(), indexBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "scene index buffer");
+            ComPtr<ID3D12Resource> ib = uploadBuffer(state->indices.data(), indexBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "scene index buffer",
+                                                      static_cast<std::size_t>(state->indexCapacityBytes));
             if (!ib) {
                 return;
             }
@@ -4914,8 +4958,9 @@ struct NativeDxrRenderer::Impl {
             // P0 bug fix: the per-vertex skin stream and the morph deltas of skinned (Sim) geometry.
             if (!state->skin.empty()) {
                 const UINT64 bytes = state->skin.size();
+                state->skinCapacityBytes = geometryBufferCapacity(static_cast<std::size_t>(bytes));
                 ComPtr<ID3D12Resource> sb = uploadBuffer(state->skin.data(), bytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                         "scene skin buffer");
+                                                         "scene skin buffer", static_cast<std::size_t>(state->skinCapacityBytes));
                 if (!sb) {
                     return;
                 }
@@ -4927,8 +4972,9 @@ struct NativeDxrRenderer::Impl {
             }
             if (!state->morphs.empty()) {
                 const UINT64 bytes = state->morphs.size() * sizeof(float);
+                state->morphCapacityBytes = geometryBufferCapacity(static_cast<std::size_t>(bytes));
                 ComPtr<ID3D12Resource> mb = uploadBuffer(state->morphs.data(), bytes, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                         "scene morph buffer");
+                                                         "scene morph buffer", static_cast<std::size_t>(state->morphCapacityBytes));
                 if (!mb) {
                     return;
                 }
@@ -5220,6 +5266,441 @@ struct NativeDxrRenderer::Impl {
                                state->meshes.size(), state->primitives, static_cast<double>(vertexBytes) / 1.0e6,
                                static_cast<double>(indexBytes) / 1.0e6, state->imagesUploaded, state->hasTerrain ? "yes" : "no",
                                state->roadIndexCount / 6, state->imposterDraws.size()));
+    }
+
+    // ---- M8-C/C2: incremental geometry and image updates --------------------------------------
+    // Copies `bytes` from `data` into `buffer` at `offset`, leaving the buffer in `state`. The
+    // caller has already checked that the write fits the reserved capacity and does not touch
+    // live data. Every existing BLAS and descriptor keeps its GPU virtual address because the
+    // buffer resource itself never changes.
+    bool appendBuffer(ID3D12Resource* buffer, D3D12_RESOURCE_STATES state, UINT64 offset, const void* data, std::size_t bytes,
+                      const char* what) {
+        if (bytes == 0) {
+            return true;
+        }
+        if (buffer == nullptr || data == nullptr || !waitForGpu()) {
+            return false;
+        }
+        ComPtr<ID3D12Resource> staging;
+        if (!makeRawBuffer(D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, staging, what)) {
+            return false;
+        }
+        void* mapped = nullptr;
+        if (FAILED(staging->Map(0, nullptr, &mapped)) || mapped == nullptr) {
+            if (!lost) {
+                diag::error(std::format("dxr: mapping the staging buffer for the {} failed", what));
+            }
+            return false;
+        }
+        std::memcpy(mapped, data, bytes);
+        staging->Unmap(0, nullptr);
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) {
+            return false;
+        }
+        transition(list.Get(), buffer, state, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyBufferRegion(buffer, offset, staging.Get(), 0, bytes);
+        transition(list.Get(), buffer, D3D12_RESOURCE_STATE_COPY_DEST, state);
+        if (FAILED(list->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        return waitForGpu() && checkRemoved("after a geometry append");
+    }
+
+    // Tries to apply the scene's mesh growth and replacements (and any new images) without
+    // re-packing the scene. Returns false when anything outside the incremental contract changed
+    // (mesh removed, terrain/roads/imposters/water sheet changed, old cut-out pixels unavailable,
+    // or the append would not fit the buffers' reserved room); the caller then falls back to a
+    // full rebuildScene. On success the existing GPU buffers, static BLASes and skinned ray BLASes
+    // stay valid: new geometry lives after the previously used bytes, replaced meshes get fresh
+    // ranges with their old BLAS entries dropped, and only new images are decoded and uploaded.
+    bool tryIncrementalGeometry(NativeDxrRenderer& r, const scene::Scene& scene, const std::vector<std::size_t>& replaced) {
+        if (!r.scene_ || lost || !device || !queue) {
+            return false;
+        }
+        SceneState& state = *r.scene_;
+        auto fail = [this](const char* why) {
+            incrementalFailReason = why;
+            return false;
+        };
+        if (!state.uploaded || !state.vertexBuffer || !state.indexBuffer) {
+            return fail("state not incremental-ready");
+        }
+        const std::size_t oldCount = state.meshes.size(), newCount = scene.meshes.size();
+        if (newCount < oldCount) {
+            return fail("mesh count shrank");
+        }
+        // Terrain, roads, lot imposters and the water sheet stay as packed. They only change
+        // through setSurroundings (which rebuilds) or a new scene; a changed source pointer or
+        // appearance of a terrain grid falls back.
+        const scene::PaintedTerrain* terrainNow = scene.terrain ? &*scene.terrain : nullptr;
+        if (terrainNow != state.sceneTerrainSeen) {
+            return fail("terrain object changed");
+        }
+        const std::size_t oldEnvCubes = state.envCubeValid.size();
+        if (scene.envCubes.size() < oldEnvCubes) {
+            return fail("env cube count shrank");
+        }
+        // Environment cubes the scene gained: validity by the same rule as packScene (six equal,
+        // square, decodable faces).
+        std::vector<std::uint8_t> newEnvValid;
+        for (std::size_t i = oldEnvCubes; i < scene.envCubes.size(); ++i) {
+            const auto& faces = scene.envCubes[i];
+            bool ok = faces.size() == 6 && faces[0].width != 0 && faces[0].width == faces[0].height;
+            for (std::size_t f = 0; ok && f < faces.size(); ++f) {
+                scene::Image decoded;
+                const scene::Image& plain = withPixels(faces[f], decoded);
+                ok = faces[f].width == faces[0].width && faces[f].height == faces[0].height && complete(plain);
+            }
+            newEnvValid.push_back(ok ? 1 : 0);
+        }
+        const std::size_t oldImages = state.images.size(), newImages = scene.images.size();
+        if (newImages < oldImages) {
+            return fail("image count shrank");
+        }
+
+        struct MeshJob {
+            std::size_t sceneIndex = 0;
+            bool replace = false;
+        };
+        std::vector<MeshJob> jobs;
+        for (std::size_t i = oldCount; i < newCount; ++i) {
+            jobs.push_back({i, false});
+        }
+        std::vector<std::size_t> replacedUnique;
+        for (const std::size_t index : replaced) {
+            if (index >= oldCount) {
+                if (index >= newCount) {
+                    return fail("replacement index past scene");
+                }
+                continue;  // already covered as a new appended mesh
+            }
+            if (std::find(replacedUnique.begin(), replacedUnique.end(), index) == replacedUnique.end()) {
+                replacedUnique.push_back(index);
+            }
+        }
+        for (const std::size_t index : replacedUnique) {
+            jobs.push_back({index, true});
+        }
+        const std::size_t newImageCount = newImages - oldImages;
+        if (jobs.empty() && newImageCount == 0) {
+            return true;  // nothing to change
+        }
+
+        // Pack only the new/replaced meshes into a fresh scratch set. packMesh lays each out from
+        // offset 0; the offsets are shifted to the end of the existing shared buffers below.
+        MeshData add;
+        std::vector<GpuMesh> packed;
+        packed.reserve(jobs.size());
+        for (const MeshJob& job : jobs) {
+            packed.push_back(packMesh(scene.meshes[job.sceneIndex], scene.materials, 0, add));
+        }
+        if (add.tooBig) {
+            return fail("packed additions exceed 32-bit buffer");
+        }
+        const std::size_t addVertexBytes = add.vertices.size() * sizeof(float);
+        const std::size_t addIndexBytes = add.indices.size() * sizeof(std::uint32_t);
+        const std::size_t addSkinBytes = add.skin.size();
+        const std::size_t addMorphBytes = add.morphs.size() * sizeof(float);
+        // Skin and morph streams are not read by any acceleration structure, so a scene that had no
+        // skinned geometry yet can create those buffers on first use. Vertex and index buffers are
+        // referenced by every static BLAS: they must already exist and the additions must fit
+        // their reserved room (otherwise a full rebuild re-reserves).
+        const bool createSkinBuffer = addSkinBytes > 0 && !state.skinBuffer;
+        const bool createMorphBuffer = addMorphBytes > 0 && !state.morphBuffer;
+        if (state.vertexBytesUsed + addVertexBytes > state.vertexCapacityBytes || state.indexBytesUsed + addIndexBytes > state.indexCapacityBytes ||
+            (!createSkinBuffer && state.skinBytes + addSkinBytes > state.skinCapacityBytes) ||
+            (!createMorphBuffer && state.morphBytes + addMorphBytes > state.morphCapacityBytes)) {
+            return fail("reserved geometry buffer room exhausted");
+        }
+        if ((addVertexBytes > 0 && !state.vertexBuffer) || (addIndexBytes > 0 && !state.indexBuffer)) {
+            return fail("a required geometry buffer does not exist yet");
+        }
+        const std::uint32_t baseVertex = static_cast<std::uint32_t>(state.vertexBytesUsed / (kVertexFloats * sizeof(float)));
+        const std::uint32_t baseIndex = static_cast<std::uint32_t>(state.indexBytesUsed / sizeof(std::uint32_t));
+        const std::uint32_t baseSkin = static_cast<std::uint32_t>(state.skinBytes);
+        const std::uint32_t baseMorph = static_cast<std::uint32_t>(state.morphCpu.size() / kMorphVertexFloats);
+        for (GpuMesh& mesh : packed) {
+            for (GpuPrimitive& p : mesh.primitives) {
+                p.firstVertex += baseVertex;
+                p.firstIndex += baseIndex;
+                if (p.skinned) {
+                    const std::size_t localSkin = p.firstSkin;
+                    for (std::uint32_t v = 0; v < p.vertices; ++v) {
+                        std::uint8_t* at = &add.skin[localSkin + static_cast<std::size_t>(v) * kSkinBytes + 20];
+                        std::uint32_t morphVertex = kNoMorphVertex;
+                        std::memcpy(&morphVertex, at, sizeof morphVertex);
+                        if (morphVertex != kNoMorphVertex) {
+                            morphVertex += baseMorph;
+                            std::memcpy(at, &morphVertex, sizeof morphVertex);
+                        }
+                    }
+                    p.firstSkin += baseSkin;
+                }
+            }
+        }
+
+        // Decode only the images the scene gained since the last upload.
+        std::vector<ImageBytes> newPixels(newImageCount);
+        for (std::size_t k = 0; k < newImageCount; ++k) {
+            const scene::Image& image = scene.images[oldImages + k];
+            if (!uploadable(image)) {
+                continue;
+            }
+            scene::Image decoded;
+            const scene::Image& plain = withPixels(image, decoded);
+            if (!complete(plain)) {
+                continue;
+            }
+            newPixels[k] = {plain.width, plain.height, plain.rgba};
+        }
+        // Cut-outs and wall masks: the cut-out array holds a slice per wanted image. New wanted
+        // images come from the new pixels; an old image that was not a cut-out before has no kept
+        // pixels, so that needs a full rebuild.
+        std::vector<int> wanted;
+        for (const auto& material : scene.materials) {
+            if (material.alpha == scene::AlphaMode::Mask && material.image >= 0) {
+                wanted.push_back(material.image);
+            }
+            if (material.mask >= 0) {
+                wanted.push_back(material.mask);
+            }
+        }
+        std::sort(wanted.begin(), wanted.end());
+        wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+        std::unordered_map<int, std::size_t> oldCutoutIndex;
+        for (std::size_t i = 0; i < state.cutoutImages.size(); ++i) {
+            oldCutoutIndex.emplace(state.cutoutImages[i].first, i);
+        }
+        std::vector<int> desiredCutouts;
+        desiredCutouts.reserve(wanted.size());
+        for (const int index : wanted) {
+            if (index < 0 || static_cast<std::size_t>(index) >= newImages) {
+                continue;
+            }
+            if (static_cast<std::size_t>(index) < oldImages) {
+                if (oldCutoutIndex.find(index) == oldCutoutIndex.end()) {
+                    return fail("old image newly needed as a cut-out");
+                }
+                desiredCutouts.push_back(index);
+            } else {
+                const ImageBytes& bytes = newPixels[static_cast<std::size_t>(index) - oldImages];
+                if (bytes.width > 0 && bytes.height > 0 && !bytes.rgba.empty()) {
+                    desiredCutouts.push_back(index);
+                }
+            }
+        }
+        bool cutoutsSame = desiredCutouts.size() == state.cutoutImages.size();
+        if (cutoutsSame) {
+            for (std::size_t i = 0; i < desiredCutouts.size(); ++i) {
+                if (state.cutoutImages[i].first != desiredCutouts[i]) {
+                    cutoutsSame = false;
+                    break;
+                }
+            }
+        }
+
+        // Create and upload the new textures before touching the state.
+        std::vector<ComPtr<ID3D12Resource>> newTextures(newImageCount);
+        std::vector<TextureJob> textureJobs;
+        textureJobs.reserve(newImageCount);
+        for (std::size_t k = 0; k < newImageCount; ++k) {
+            ImageBytes& bytes = newPixels[k];
+            if (bytes.width == 0 || bytes.height == 0 || bytes.rgba.empty()) {
+                continue;
+            }
+            ComPtr<ID3D12Resource> tex = makeTexture2D(bytes.width, bytes.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+            if (!tex) {
+                continue;
+            }
+            textureJobs.push_back({tex.Get(), 0, bytes.rgba.data(), bytes.width, bytes.height, bytes.width * 4});
+            newTextures[k] = std::move(tex);
+        }
+        if (!textureJobs.empty() && !uploadTextures(textureJobs)) {
+            return fail("new texture upload failed");
+        }
+        // Append only new geometry bytes into the reserved room; the existing data stays put.
+        ComPtr<ID3D12Resource> newSkinBuffer, newMorphBuffer;
+        UINT64 newSkinCapacity = 0, newMorphCapacity = 0;
+        if (createSkinBuffer) {
+            newSkinCapacity = geometryBufferCapacity(addSkinBytes);
+            if (!makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, newSkinCapacity, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_FLAG_NONE,
+                               newSkinBuffer, "incremental scene skin buffer")) {
+                return fail("could not create the skin buffer");
+            }
+        }
+        if (createMorphBuffer) {
+            newMorphCapacity = geometryBufferCapacity(addMorphBytes);
+            if (!makeRawBuffer(D3D12_HEAP_TYPE_DEFAULT, newMorphCapacity, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE,
+                               newMorphBuffer, "incremental scene morph buffer")) {
+                return fail("could not create the morph buffer");
+            }
+        }
+        if (!appendBuffer(state.vertexBuffer.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, state.vertexBytesUsed, add.vertices.data(),
+                          addVertexBytes, "incremental scene vertex buffer") ||
+            !appendBuffer(state.indexBuffer.Get(), D3D12_RESOURCE_STATE_INDEX_BUFFER, state.indexBytesUsed, add.indices.data(), addIndexBytes,
+                          "incremental scene index buffer") ||
+            !appendBuffer(createSkinBuffer ? newSkinBuffer.Get() : state.skinBuffer.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                          createSkinBuffer ? 0 : state.skinBytes, add.skin.data(), addSkinBytes, "incremental scene skin buffer") ||
+            !appendBuffer(createMorphBuffer ? newMorphBuffer.Get() : state.morphBuffer.Get(), D3D12_RESOURCE_STATE_GENERIC_READ,
+                          createMorphBuffer ? 0 : state.morphBytes, add.morphs.data(), addMorphBytes, "incremental scene morph buffer")) {
+            return fail("geometry buffer append failed");
+        }
+
+        // Nothing may still be reading the old caches/BLAS buffers being dropped below.
+        if (!waitForGpu()) {
+            return fail("GPU wait before committing the update failed");
+        }
+        // The GPU now holds the additions; commit the new resources to the state.
+        std::size_t uploadedImages = 0;
+        if (!newEnvValid.empty()) {
+            state.envCubeValid.insert(state.envCubeValid.end(), newEnvValid.begin(), newEnvValid.end());
+        }
+        if (newImageCount > 0) {
+            state.images.resize(newImages);
+            for (std::size_t k = 0; k < newImageCount; ++k) {
+                if (newTextures[k]) {
+                    state.images[oldImages + k] = std::move(newTextures[k]);
+                    ++uploadedImages;
+                }
+            }
+            state.imagesUploaded += uploadedImages;
+            state.appearanceGeneration += 1;
+        }
+        state.vertexBytesUsed += addVertexBytes;
+        state.indexBytesUsed += addIndexBytes;
+        if (createSkinBuffer) {
+            state.skinBuffer = newSkinBuffer;
+            state.skinCapacityBytes = newSkinCapacity;
+            state.skinBytes = 0;
+            state.skinView = {state.skinBuffer->GetGPUVirtualAddress(), 0, kSkinBytes};
+        }
+        if (createMorphBuffer) {
+            state.morphBuffer = newMorphBuffer;
+            state.morphCapacityBytes = newMorphCapacity;
+            state.morphBytes = 0;
+        }
+        if (!add.morphs.empty()) {
+            state.morphCpu.insert(state.morphCpu.end(), add.morphs.begin(), add.morphs.end());
+            state.morphBytes += addMorphBytes;
+        }
+        state.skinBytes += addSkinBytes;
+        state.vertexView.SizeInBytes = static_cast<UINT>(state.vertexBytesUsed);
+        state.indexView.SizeInBytes = static_cast<UINT>(state.indexBytesUsed);
+        if (state.skinBytes > 0) {
+            state.skinView.SizeInBytes = static_cast<UINT>(state.skinBytes);
+        }
+
+        if (!cutoutsSame) {
+            // Merge the wanted list, moving the kept old cut-out pixels and copying the new ones.
+            std::unordered_map<int, ImageBytes> oldCutouts;
+            for (auto& entry : state.cutoutImages) {
+                oldCutouts.emplace(entry.first, std::move(entry.second));
+            }
+            state.cutoutImages.clear();
+            state.cutoutImages.reserve(desiredCutouts.size());
+            for (const int index : desiredCutouts) {
+                if (static_cast<std::size_t>(index) < oldImages) {
+                    const auto it = oldCutouts.find(index);
+                    if (it != oldCutouts.end()) {
+                        state.cutoutImages.emplace_back(index, std::move(it->second));
+                    }
+                } else {
+                    state.cutoutImages.emplace_back(index, newPixels[static_cast<std::size_t>(index) - oldImages]);
+                }
+            }
+            cutoutArray.Reset();
+            cutoutSliceOf.clear();
+            cutoutSlices = 0;
+            cutoutsTried = false;
+            tlasValid = false;  // the draw table's cut-out slices changed
+        }
+
+        // Apply packed meshes to the scene's mesh table. Replaced primitives lose their cached
+        // BLASes, CPU skin copies and dynamic skinned BLASes before their storage is overwritten;
+        // appended meshes keep every existing primitive's address (each GpuMesh owns its own
+        // primitive vector). Deformable CPU copies of the new primitives are registered from the
+        // packed scratch data before it is released.
+        state.meshes.reserve(newCount);
+        std::size_t addedMeshes = 0, replacedMeshes = 0;
+        const auto registerSkinned = [&](std::size_t slot) {
+            for (GpuPrimitive& p : state.meshes[slot].primitives) {
+                if (!p.skinned) {
+                    continue;
+                }
+                const std::size_t localVertex = static_cast<std::size_t>(p.firstVertex - baseVertex);
+                const std::size_t localSkin = static_cast<std::size_t>(p.firstSkin - baseSkin);
+                SceneState::SkinnedPrimCpu cpu;
+                cpu.vertices.resize(static_cast<std::size_t>(p.vertices) * 6);
+                for (std::uint32_t v = 0; v < p.vertices; ++v) {
+                    const float* src = &add.vertices[(localVertex + v) * kVertexFloats];
+                    float* dst = &cpu.vertices[static_cast<std::size_t>(v) * 6];
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = src[3];
+                    dst[4] = src[4];
+                    dst[5] = src[5];
+                }
+                cpu.skin.assign(add.skin.begin() + static_cast<std::ptrdiff_t>(localSkin),
+                                add.skin.begin() + static_cast<std::ptrdiff_t>(localSkin + static_cast<std::size_t>(p.vertices) * kSkinBytes));
+                state.skinnedCpu.emplace(&p, std::move(cpu));
+            }
+        };
+        const auto dropMeshCaches = [&](std::size_t slot) {
+            for (GpuPrimitive& p : state.meshes[slot].primitives) {
+                state.blas.erase(&p);
+                state.skinnedCpu.erase(&p);
+                for (auto it = skinnedBlas.begin(); it != skinnedBlas.end();) {
+                    it = it->first.primitive == &p ? skinnedBlas.erase(it) : std::next(it);
+                }
+            }
+        };
+        for (std::size_t j = 0; j < jobs.size(); ++j) {
+            const MeshJob& job = jobs[j];
+            if (job.replace) {
+                dropMeshCaches(job.sceneIndex);
+                state.primitives -= state.meshes[job.sceneIndex].primitives.size();
+                for (const GpuPrimitive& p : state.meshes[job.sceneIndex].primitives) {
+                    state.triangles -= p.count / 3;
+                }
+                state.meshes[job.sceneIndex] = std::move(packed[j]);
+                state.primitives += state.meshes[job.sceneIndex].primitives.size();
+                for (const GpuPrimitive& p : state.meshes[job.sceneIndex].primitives) {
+                    state.triangles += p.count / 3;
+                }
+                registerSkinned(job.sceneIndex);
+                ++replacedMeshes;
+            } else {
+                state.meshes.push_back(std::move(packed[j]));
+                state.primitives += state.meshes.back().primitives.size();
+                for (const GpuPrimitive& p : state.meshes.back().primitives) {
+                    state.triangles += p.count / 3;
+                }
+                registerSkinned(state.meshes.size() - 1);
+                ++addedMeshes;
+            }
+        }
+        if (addedMeshes > 0) {
+            state.meshGeneration += 1;
+        }
+        if (replacedMeshes > 0) {
+            state.meshGeneration += 1;
+        }
+        state.geometryGeneration += 1;
+        r.meshesChanged();  // visible-instance blocks in the frame plan depend on mesh bounds
+        ++incrementalUpdates;
+        incrementalMeshesAdded += addedMeshes;
+        incrementalMeshesReplaced += replacedMeshes;
+        incrementalImagesUploaded += uploadedImages;
+        diag::info(std::format("dxr: incremental geometry update: +{} meshes, {} replaced; +{:.2f} MB vertices, +{:.2f} MB indices, +{} images, "
+                               "cut-outs {}; generation geometry {} mesh {} appearance {} (update #{})",
+                               addedMeshes, replacedMeshes, static_cast<double>(addVertexBytes) / 1.0e6, static_cast<double>(addIndexBytes) / 1.0e6,
+                               uploadedImages, cutoutsSame ? "unchanged" : "refreshed", state.geometryGeneration, state.meshGeneration,
+                               state.appearanceGeneration, incrementalUpdates));
+        prebuildCasterBlas(r);
+        return true;
     }
 
     // Room for `draws` draws' constants in the mapped upload buffer.
@@ -6121,6 +6602,7 @@ struct NativeDxrRenderer::Impl {
             pendingGeometryScene = &scene;
             pendingGeometryEvents = 0;
             pendingGeometryFirstNs = now;
+            pendingReplacedMeshes.clear();
         }
         if (pendingGeometryEvents == 0) {
             pendingGeometryFirstNs = now;
@@ -6151,7 +6633,9 @@ struct NativeDxrRenderer::Impl {
         const scene::Scene* scene = pendingGeometryScene;
         pendingGeometryScene = nullptr;
         pendingGeometryEvents = 0;
-        r.rebuildScene(*scene);
+        std::vector<std::size_t> replaced = std::move(pendingReplacedMeshes);
+        pendingReplacedMeshes.clear();
+        r.updateSceneGeometry(*scene, replaced);
         lastGeometryFlushNs = platform::ticksNs();
     }
 
@@ -6721,6 +7205,7 @@ IRenderer::Prepared NativeDxrRenderer::swap(Prepared prepared) {
         // A freshly swapped scene supersedes any deferred geometry change of the previous one.
         impl_->pendingGeometryScene = nullptr;
         impl_->pendingGeometryEvents = 0;
+        impl_->pendingReplacedMeshes.clear();
         impl_->lastGeometryFlushNs = platform::ticksNs();
     }
     return prepared;
@@ -6807,6 +7292,7 @@ void NativeDxrRenderer::rebuildScene(const scene::Scene& scene) {
     }
     impl_->pendingGeometryScene = nullptr;
     impl_->pendingGeometryEvents = 0;
+    impl_->pendingReplacedMeshes.clear();
     (void)impl_->waitForGpu();
     std::shared_ptr<SceneState> fresh = Impl::packScene(scene);
     impl_->ensureSceneUploaded(fresh);
@@ -6815,8 +7301,34 @@ void NativeDxrRenderer::rebuildScene(const scene::Scene& scene) {
     impl_->lastGeometryFlushNs = platform::ticksNs();
 }
 
+// M8-C/C2: applies pending mesh growth/replacements (and new images) incrementally when the
+// scene only changed in ways the incremental path covers; otherwise falls back to a full rebuild.
+void NativeDxrRenderer::updateSceneGeometry(const scene::Scene& scene, const std::vector<std::size_t>& replaced) {
+    if (!impl_) {
+        return;
+    }
+    impl_->pendingGeometryScene = nullptr;
+    impl_->pendingGeometryEvents = 0;
+    impl_->pendingReplacedMeshes.clear();
+    if (impl_->tryIncrementalGeometry(*this, scene, replaced)) {
+        impl_->lastGeometryFlushNs = platform::ticksNs();
+        return;
+    }
+    ++impl_->incrementalFallbacks;
+    diag::info(std::format("dxr: incremental geometry update fell back to a full rebuild: {}", impl_->incrementalFailReason));
+    impl_->incrementalFailReason.clear();
+    rebuildScene(scene);
+}
+
 void NativeDxrRenderer::addMaterials(const scene::Scene& scene) {
+    const scene::Material* oldData = materials_.data();
+    const std::size_t oldSize = materials_.size();
     materials_ = scene.materials;
+    if (impl_ && (materials_.data() != oldData || materials_.size() != oldSize)) {
+        // Cached per-material records are keyed by the material's address in materials_.
+        impl_->materialGpuCache.clear();
+        impl_->pbrCache.clear();
+    }
     addLightSets(scene);
 }
 
@@ -6831,11 +7343,12 @@ void NativeDxrRenderer::addMeshes(const scene::Scene& scene) {
     impl_->noteGeometryChange(scene);
 }
 
-void NativeDxrRenderer::replaceMeshes(const scene::Scene& scene, const std::vector<std::size_t>&) {
+void NativeDxrRenderer::replaceMeshes(const scene::Scene& scene, const std::vector<std::size_t>& indexes) {
     if (!impl_) {
         return;
     }
     impl_->noteGeometryChange(scene);
+    impl_->pendingReplacedMeshes.insert(impl_->pendingReplacedMeshes.end(), indexes.begin(), indexes.end());
 }
 
 // M8-C: texture-only updates. Each changed image is re-uploaded into its own slot; geometry,

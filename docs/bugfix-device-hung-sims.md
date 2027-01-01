@@ -99,6 +99,8 @@ Repro script and logs are local artefacts (`artifacts/repro.ps1`, `artifacts/rep
   `logs/crash-20270101-1331*`) come from earlier builds, some with local modifications; they were
   not individually re-tested after this change. `docs/device-hang-t19.md` records the earlier
   T19/T20 findings.
-- The coalescing layer is a crash/stall mitigation, not the incremental scene update architecture:
-  M8-C/C2 (resource generations, dirty-only mesh/image/AS updates, true `replaceMeshes`) and
-  C3/C4 (async uploads, frame ring) remain open.
+- The coalescing layer began as a crash/stall mitigation. M8-C/C2 has since added the incremental
+  path behind it (reserved geometry buffers, dirty-only mesh/image/cut-out uploads, resource
+  generations, in-place mesh replacement; see `docs/scope-revision-2026-01-01.md` §9 and §11).
+  `setSurroundings` still uses the full rebuild fallback; C3 (async uploads) and C4 (frame ring)
+  remain open.

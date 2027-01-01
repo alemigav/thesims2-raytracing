@@ -68,8 +68,10 @@ private:
     [[nodiscard]] float lightMapFade() const override { return 0.0f; }
     [[nodiscard]] bool skinReady(std::uint32_t buffers) const override;
 
-    // Re-packs the scene's meshes and uploads them again (scene growth and mesh replacement).
+    // Re-packs the scene's meshes and uploads them again (full fallback path).
     void rebuildScene(const scene::Scene& scene);
+    // Applies geometry/image changes incrementally when possible; falls back to rebuildScene.
+    void updateSceneGeometry(const scene::Scene& scene, const std::vector<std::size_t>& replaced);
 
     struct Impl;
     struct SceneState;

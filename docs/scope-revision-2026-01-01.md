@@ -277,13 +277,39 @@ the exact mirror/tree play-test views remain to be recorded under A3.
     imposter-only refresh is still open.
   - Corrected the stale `capabilities()` comment (posed skinned geometry now does enter the ray
     scene through M8-B dynamic BLASes).
-- **C2 — interim coalescing landed; full incremental path still open:** `addMeshes`/`replaceMeshes`
-  no longer rebuild synchronously per call. They note the changed live scene and `flushPendingGeometry`
-  runs one full `rebuildScene` from the frame loop after a quiet period (150 ms lone change; 1.2 s
-  quiet / 6 s cap for bursts), with forced flush for explicit off-screen pictures. This collapsed
-  the ~14-rebuild household-load burst into far fewer uploads (see §10). It is still a whole-scene
-  repack/upload/BLAS rebuild; resource-generation registry, dirty-only mesh/image uploads and
-  incremental `replaceMeshes` remain open.
+- **C2 — first pass landed (incremental append/replace + resource generations):**
+  - Shared scene vertex/index/skin/morph buffers are uploaded once with reserved capacity (their
+    data plus half again, at least 8 MiB). `SceneState` tracks used and reserved bytes
+    (`vertexBytesUsed/Capacity`, `indexBytesUsed/Capacity`, `skinBytes/Capacity`,
+    `morphBytes/Capacity`). Existing buffers never move while the state lives, so every static BLAS,
+    skinned ray BLAS, descriptor and vertex/index view keeps its GPU virtual address.
+  - `addMeshes` growth and the indices passed to `replaceMeshes` are collected between frames
+    (`Impl::pendingReplacedMeshes`). The quiet/burst coalescing from §10 still decides when to flush;
+    `flushPendingGeometry` then calls `NativeDxrRenderer::updateSceneGeometry`, which tries
+    `Impl::tryIncrementalGeometry` first and falls back to `rebuildScene` only when outside the
+    incremental contract (mesh removal, a changed terrain object, shrinking env cubes, an old
+    non-cut-out image newly needed as a cut-out, exhausted reserved room or missing vertex/index
+    buffer).
+  - Only the new/replaced meshes are packed (scratch `MeshData`), their `firstVertex`/`firstIndex`/
+    `firstSkin` offsets and skin morph-vertex indices are rebased onto the end of the shared buffers,
+    and just those bytes are appended with `CopyBufferRegion` (`Impl::appendBuffer`) into the
+    reserved room. Skin/morph buffers are created on first use when a previously static scene gains
+    its first skinned geometry (they are not referenced by acceleration structures).
+  - Replaced mesh slots drop the old primitives' cached static BLAS entries, CPU skin copies and
+    dynamic skinned-BLAS entries before being overwritten; appended meshes keep every existing
+    primitive address. New skinned primitives get fresh CPU copies; new morph deltas are appended to
+    `morphCpu`.
+  - Only images beyond the previously uploaded count are decoded and uploaded; new environment cubes
+    get their validity computed. The cut-out/wall-mask array is rebuilt only when the wanted set
+    changes (and the TLAS is invalidated so draw-table cut-out slices are rewritten); otherwise old
+    cut-out pixels and slice indices stay untouched.
+  - Resource generations on `SceneState`: `geometryGeneration`, `meshGeneration` and
+    `appearanceGeneration` increment with incremental updates; diagnostics count applied updates and
+    fallbacks. The log line is `dxr: incremental geometry update: +N meshes, M replaced; … generation
+    geometry X mesh Y appearance Z (update #K)`; a fallback logs why.
+  - Still open (C1 remainder/C2 follow-up): `setSurroundings` is still a full rebuild (incremental
+    imposter/road/water-sheet refresh), replaced meshes leave dead ranges until a full rebuild
+    compacts them, and material-only changes still rely on the existing `addMaterials` copy path.
 - **C3 — not started:** uploads are still synchronous (`uploadTextures`/`uploadBuffer` wait on their
   own command lists); no asynchronous upload queue.
 - **C4 — not started:** single frame allocator/list with `waitForGpu()` after every Present; the
@@ -317,3 +343,19 @@ Full write-up: `docs/bugfix-device-hung-sims.md`.
 - **Still open:** C2 proper (incremental mesh/image/AS updates), C3 asynchronous uploads, C4 frame
   ring; isolated late geometry changes still pay a full repack hitch. Older hang reports from
   pre-M8-B builds were not individually re-tested.
+
+## 11. M8-C C2 first pass — incremental geometry (2027-01-01)
+
+Implemented in `src/render/dxr/native_dxr_renderer.cpp`; see §9 C2 for the mechanism.
+
+Verification (local artefacts, logs under `build/Release/logs/`):
+
+| Run | Result |
+| --- | --- |
+| Default lot 82 off-screen, `--renderer dxr --gpu-debug`, 1280×800 (`c2_release_shot.png`, `neots2-20270101-155728.log`) | Initial upload 2064 meshes, then `incremental geometry update: +10 meshes, 0 replaced; +1.05 MB vertices, +0.06 MB indices, +17 images, cut-outs refreshed; generation geometry 1 mesh 1 appearance 1`. Hash `EE930246…` identical to the full-rebuild baseline, `0 debug errors, 0 debug warnings`. Exercises new skin buffer creation, skinned CPU copies, new images, refreshed cut-outs and BLAS build for the appended meshes under GPU-based validation. |
+| Forced replacement check (temporary test hook, removed): replace mesh index 0 and index 1500 during the same default-lot update, `--gpu-debug` (`c2_replace0.png`, `c2_replace1500.png`) | `+10 meshes, 1 replaced; … generation geometry 1 mesh 2 …`; both shots keep hash `EE930246…`, `0 debug errors, 0 debug warnings` — old BLAS/caches dropped and the slot rebuilt correctly. |
+| Live N002 lot 10, 1920×1080, unpaused high speed, 75 s (`c2_final_live`, `neots2-20270101-155407.log`) | Initial lot upload `1376 meshes / 448 images`; one first fallback (`terrain object changed`, when the lot's terrain object first appears) rebuilt to `1422 meshes / 515 images`; then **6 incremental updates applied, 0 further full rebuilds**: +2/+1/+4/+2/+2/+4 meshes (up to generation geometry 6 mesh 6 appearance 6). Slow frames dropped from 2–4 s rebuild stalls to at most 543 ms (initial load) and ~230–250 ms on incremental updates; steady GPU passes 22–24 ms; no `nvlddmkm`/`Display` events, no device loss. |
+| Same live run with `--gpu-debug` (`c2_live_dbg`, `neots2-20270101-155058.log`) | 5 incremental updates applied, 1 first-terrain fallback; only the debug-layer startup message, **0 D3D12 errors/warnings**; no device loss. |
+
+Remaining: `setSurroundings` full-rebuild fallback, incremental surroundings refresh (C1 remainder),
+dead-range compaction, C3 asynchronous uploads and C4 frame resource ring/fences.

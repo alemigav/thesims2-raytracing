@@ -245,9 +245,11 @@ Details: [docs/materials-m7.md](docs/materials-m7.md).
   rely on `drawInstancesToImage`, which the DXR backend does not implement yet, so those pictures do
   not appear.
 - **Sims:** GPU skinning is implemented and animated Sims are in the ray scene (traced sun
-  shadows, AO, reflections), but close-up pose/hair/face verification is pending. Geometry changes
-  during play are coalesced full rebuilds for now, so an isolated late outfit or mesh change can
-  still cause a short hitch until incremental uploads land.
+  shadows, AO, reflections), but close-up pose/hair/face verification is pending. Mesh additions and
+  replacements during play are now applied incrementally into reserved geometry buffers (only the
+  new mesh bytes, images and cut-outs are uploaded; existing ray BLASes stay valid). A changed
+  terrain/surroundings (`setSurroundings`) or exhausting the reserved room still uses the full
+  rebuild path, so rare hitches remain.
 - **Neighbourhood hangs on earlier builds:** older crash reports (high-resolution neighbourhood
   flight, builds before the animated-household fix) were not individually re-tested; see
   [docs/device-hang-t19.md](docs/device-hang-t19.md) and
