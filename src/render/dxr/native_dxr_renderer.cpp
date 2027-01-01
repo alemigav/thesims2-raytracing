@@ -315,7 +315,7 @@ struct NativeDxrRenderer::SceneState {
     // Resource generations: bumped when the corresponding GPU/CPU resource set changes. Geometry
     // (append/replace) changes geometryGeneration, textures/images appearanceGeneration, and each
     // mesh replacement meshGeneration. Logged with incremental updates for diagnostics.
-    std::uint64_t geometryGeneration = 0, appearanceGeneration = 0, meshGeneration = 0;
+    std::uint64_t geometryGeneration = 0, appearanceGeneration = 0, meshGeneration = 0, surroundingsGeneration = 0;
     // M8-B: CPU copies of the skinned primitives' positions/skin stream and the morph deltas, kept
     // after upload so the per-frame deformation into the ray-tracing position buffer can be done.
     struct SkinnedPrimCpu {
@@ -621,6 +621,7 @@ struct NativeDxrRenderer::Impl {
     // M8-C/C2 diagnostics: incremental updates applied vs full rebuilds fallen back to.
     std::uint64_t incrementalUpdates = 0, incrementalMeshesAdded = 0, incrementalMeshesReplaced = 0;
     std::uint64_t incrementalImagesUploaded = 0, incrementalFallbacks = 0;
+    std::uint64_t incrementalSurroundingsRefreshes = 0, surroundingsFallbacks = 0;
     std::string incrementalFailReason;
     UINT aoWidth = 0, aoHeight = 0;                 // the AO buffer's size in pixels
     bool giHalf = false;                            // the half-size flag the targets were made for
@@ -4538,6 +4539,65 @@ struct NativeDxrRenderer::Impl {
         return out;
     }
 
+    // T19: the neighborhood's lot imposters as packed CPU data: absolute-indexed mesh, one draw per
+    // part, and only the textures parts use decoded to RGBA8. Used by the full pack and by the
+    // incremental surroundings refresh (the lot's margin changes only the imposters).
+    static void packImposters(const scene::PaintedTerrain& t, SceneState& state) {
+        state.imposterDraws.clear();
+        state.imposterVertices.clear();
+        state.imposterIndices.clear();
+        state.imposterTextureData.clear();
+        if (t.imposters.empty() || t.imposterTextures.empty()) {
+            return;
+        }
+        const ImposterMesh im = imposterParts(t);
+        if (im.mesh.indices.empty() || im.mesh.vertices.empty() || im.draws.empty()) {
+            return;
+        }
+        state.imposterVertices = im.mesh.vertices;
+        state.imposterIndices = im.mesh.indices;
+        state.imposterDraws.reserve(im.draws.size());
+        std::vector<std::uint8_t> used(t.imposterTextures.size(), 0);
+        for (const auto& p : im.draws) {
+            SceneState::ImposterDraw d;
+            d.kind = static_cast<int>(p.kind);
+            d.lot = p.lot;
+            d.texture = p.texture;
+            d.lightMap = p.lightMap;
+            std::copy_n(p.tint.begin(), 3, d.tint);
+            d.firstIndex = p.firstIndex;
+            d.indexCount = p.indexCount;
+            d.vertexOffset = p.vertexOffset;
+            state.imposterDraws.push_back(d);
+            if (p.texture < used.size()) {
+                used[p.texture] = 1;
+            }
+            if (p.lightMap >= 0 && static_cast<std::size_t>(p.lightMap) < used.size()) {
+                used[static_cast<std::size_t>(p.lightMap)] = 1;
+            }
+        }
+        // T19: the parts' index lists are local to each part's vertex block; made absolute here
+        // (plus the part's vertex offset) so the whole imposter mesh can be one ray-tracing BLAS as
+        // well as the raster draws, which then pass no base vertex.
+        for (auto& d : state.imposterDraws) {
+            for (std::uint32_t k = d.firstIndex; k < d.firstIndex + d.indexCount; ++k) {
+                state.imposterIndices[k] += static_cast<std::uint32_t>(d.vertexOffset);
+            }
+            d.vertexOffset = 0;
+        }
+        state.imposterTextureData.resize(used.size());
+        for (std::size_t i = 0; i < used.size(); ++i) {
+            if (!used[i]) {
+                continue;
+            }
+            scene::Image decoded;
+            const scene::Image& plain = withPixels(t.imposterTextures[i], decoded);
+            if (complete(plain)) {
+                state.imposterTextureData[i] = {plain.width, plain.height, plain.rgba};
+            }
+        }
+    }
+
     // All the scene's meshes packed into one vertex/index set, its images decoded to RGBA8 (DXT
     // decoded through withPixels), and its painted terrain gathered; the CPU bytes wait in the
     // state until the buffers and textures are made.
@@ -4780,53 +4840,7 @@ struct NativeDxrRenderer::Impl {
                     }
                 }
             }
-            if (!t.imposters.empty() && !t.imposterTextures.empty()) {
-                const ImposterMesh im = imposterParts(t);
-                if (!im.mesh.indices.empty() && !im.mesh.vertices.empty() && !im.draws.empty()) {
-                    state->imposterVertices = im.mesh.vertices;
-                    state->imposterIndices = im.mesh.indices;
-                    state->imposterDraws.reserve(im.draws.size());
-                    std::vector<std::uint8_t> used(t.imposterTextures.size(), 0);
-                    for (const auto& p : im.draws) {
-                        SceneState::ImposterDraw d;
-                        d.kind = static_cast<int>(p.kind);
-                        d.lot = p.lot;
-                        d.texture = p.texture;
-                        d.lightMap = p.lightMap;
-                        std::copy_n(p.tint.begin(), 3, d.tint);
-                        d.firstIndex = p.firstIndex;
-                        d.indexCount = p.indexCount;
-                        d.vertexOffset = p.vertexOffset;
-                        state->imposterDraws.push_back(d);
-                        if (p.texture < used.size()) {
-                            used[p.texture] = 1;
-                        }
-                        if (p.lightMap >= 0 && static_cast<std::size_t>(p.lightMap) < used.size()) {
-                            used[static_cast<std::size_t>(p.lightMap)] = 1;
-                        }
-                    }
-                    // T19: the parts' index lists are local to each part's vertex block; made absolute
-                    // here (plus the part's vertex offset) so the whole imposter mesh can be one
-                    // ray-tracing BLAS as well as the raster draws, which then pass no base vertex.
-                    for (auto& d : state->imposterDraws) {
-                        for (std::uint32_t k = d.firstIndex; k < d.firstIndex + d.indexCount; ++k) {
-                            state->imposterIndices[k] += static_cast<std::uint32_t>(d.vertexOffset);
-                        }
-                        d.vertexOffset = 0;
-                    }
-                    state->imposterTextureData.resize(used.size());
-                    for (std::size_t i = 0; i < used.size(); ++i) {
-                        if (!used[i]) {
-                            continue;
-                        }
-                        scene::Image decoded;
-                        const scene::Image& plain = withPixels(t.imposterTextures[i], decoded);
-                        if (complete(plain)) {
-                            state->imposterTextureData[i] = {plain.width, plain.height, plain.rgba};
-                        }
-                    }
-                }
-            }
+            packImposters(t, *state);
             // T19: the neighborhood water sheet (one quad per wet tile at the water level), when the
             // scene has its six sky faces and its ripple map Ã¢â‚¬â€ the SDL renderer's uploadWater checks.
             // Repacked into MeshPack's 17-float vertex layout (position, normal up, tile uv, alpha 1,
@@ -4859,6 +4873,57 @@ struct NativeDxrRenderer::Impl {
         }
         state->sceneTerrainSeen = scene.terrain ? &*scene.terrain : nullptr;
         return state;
+    }
+
+    // T19: uploads the packed lot-imposter mesh, its index/vertex buffers and the textures its
+    // parts use. Shared by the full scene upload and the incremental surroundings refresh.
+    bool uploadImposters(SceneState& state) {
+        if (state.imposterDraws.empty() || state.imposterVertices.empty() || state.imposterIndices.empty()) {
+            return true;
+        }
+        const std::size_t ivBytes = state.imposterVertices.size() * sizeof(float);
+        const std::size_t iiBytes = state.imposterIndices.size() * sizeof(std::uint32_t);
+        ComPtr<ID3D12Resource> iv = uploadBuffer(state.imposterVertices.data(), ivBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                 "imposter vertex buffer");
+        ComPtr<ID3D12Resource> ii = uploadBuffer(state.imposterIndices.data(), iiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                                                 "imposter index buffer");
+        if (!iv || !ii) {
+            return false;
+        }
+        state.imposterVertexBuffer = iv;
+        state.imposterIndexBuffer = ii;
+        state.imposterVertexView = {iv->GetGPUVirtualAddress(), static_cast<UINT>(ivBytes), kImposterFloats * sizeof(float)};
+        state.imposterIndexView = {ii->GetGPUVirtualAddress(), static_cast<UINT>(iiBytes), DXGI_FORMAT_R32_UINT};
+        state.imposterVertexCount = static_cast<std::uint32_t>(state.imposterVertices.size() / kImposterFloats);
+        state.imposterIndexCount = static_cast<std::uint32_t>(state.imposterIndices.size());
+        state.imposterVertices.clear();
+        state.imposterVertices.shrink_to_fit();
+        state.imposterIndices.clear();
+        state.imposterIndices.shrink_to_fit();
+        std::vector<TextureJob> jobs;
+        state.imposterTextures.assign(state.imposterTextureData.size(), nullptr);
+        std::size_t uploaded = 0;
+        for (std::size_t i = 0; i < state.imposterTextureData.size(); ++i) {
+            const ImageBytes& p = state.imposterTextureData[i];
+            if (p.width == 0 || p.height == 0 || p.rgba.empty()) {
+                continue;
+            }
+            ComPtr<ID3D12Resource> tex = makeTexture2D(p.width, p.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+            if (!tex) {
+                continue;
+            }
+            jobs.push_back({tex.Get(), 0, p.rgba.data(), p.width, p.height, p.width * 4});
+            state.imposterTextures[i] = std::move(tex);
+            ++uploaded;
+        }
+        if (!jobs.empty() && !uploadTextures(jobs)) {
+            return false;
+        }
+        state.imposterTextureData.clear();
+        state.imposterTextureData.shrink_to_fit();
+        diag::info(std::format("dxr: neighborhood: {} road quads ({} indices), {} lot imposter parts ({} textures)", state.roadIndexCount / 6,
+                               state.roadIndexCount, state.imposterDraws.size(), uploaded));
+        return true;
     }
 
     // Makes the native buffers and textures for a packed scene (once).
@@ -5186,49 +5251,8 @@ struct NativeDxrRenderer::Impl {
             }
         }
         // T19: the lot imposters: their vertices and indices, and one texture per picture the parts use.
-        if (!state->imposterDraws.empty() && !state->imposterVertices.empty() && !state->imposterIndices.empty()) {
-            const std::size_t ivBytes = state->imposterVertices.size() * sizeof(float);
-            const std::size_t iiBytes = state->imposterIndices.size() * sizeof(std::uint32_t);
-            ComPtr<ID3D12Resource> iv = uploadBuffer(state->imposterVertices.data(), ivBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                     "imposter vertex buffer");
-            ComPtr<ID3D12Resource> ii = uploadBuffer(state->imposterIndices.data(), iiBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
-                                                     "imposter index buffer");
-            if (!iv || !ii) {
-                return;
-            }
-            state->imposterVertexBuffer = iv;
-            state->imposterIndexBuffer = ii;
-            state->imposterVertexView = {iv->GetGPUVirtualAddress(), static_cast<UINT>(ivBytes), kImposterFloats * sizeof(float)};
-            state->imposterIndexView = {ii->GetGPUVirtualAddress(), static_cast<UINT>(iiBytes), DXGI_FORMAT_R32_UINT};
-            state->imposterVertexCount = static_cast<std::uint32_t>(state->imposterVertices.size() / kImposterFloats);
-            state->imposterIndexCount = static_cast<std::uint32_t>(state->imposterIndices.size());
-            state->imposterVertices.clear();
-            state->imposterVertices.shrink_to_fit();
-            state->imposterIndices.clear();
-            state->imposterIndices.shrink_to_fit();
-            std::vector<TextureJob> jobs;
-            state->imposterTextures.resize(state->imposterTextureData.size());
-            std::size_t uploaded = 0;
-            for (std::size_t i = 0; i < state->imposterTextureData.size(); ++i) {
-                const ImageBytes& p = state->imposterTextureData[i];
-                if (p.width == 0 || p.height == 0 || p.rgba.empty()) {
-                    continue;
-                }
-                ComPtr<ID3D12Resource> tex = makeTexture2D(p.width, p.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
-                if (!tex) {
-                    continue;
-                }
-                jobs.push_back({tex.Get(), 0, p.rgba.data(), p.width, p.height, p.width * 4});
-                state->imposterTextures[i] = std::move(tex);
-                ++uploaded;
-            }
-            if (!jobs.empty() && !uploadTextures(jobs)) {
-                return;
-            }
-            state->imposterTextureData.clear();
-            state->imposterTextureData.shrink_to_fit();
-            diag::info(std::format("dxr: neighborhood: {} road quads ({} indices), {} lot imposter parts ({} textures)", state->roadIndexCount / 6,
-                                   state->roadIndexCount, state->imposterDraws.size(), uploaded));
+        if (!uploadImposters(*state)) {
+            return;
         }
         // T19: the neighborhood water sheet's vertex and index buffers.
         if (state->hasWaterSheet && !state->waterSheetVertices.empty() && !state->waterSheetIndices.empty()) {
@@ -5700,6 +5724,79 @@ struct NativeDxrRenderer::Impl {
                                uploadedImages, cutoutsSame ? "unchanged" : "refreshed", state.geometryGeneration, state.meshGeneration,
                                state.appearanceGeneration, incrementalUpdates));
         prebuildCasterBlas(r);
+        return true;
+    }
+
+    // M8-C C1 remainder: incremental surroundings refresh. The app's setSurroundings currently
+    // changes a lot's terrain surroundings: its lot imposters (neighbouring houses' backdrop cards)
+    // and whether the sea hazes the ground. Those alone are refreshed here — the imposter mesh,
+    // its textures and its ray BLAS — leaving terrain paints, roads, the water sheet, the scene's
+    // geometry buffers, images and every static mesh BLAS untouched. Anything else falls back to a
+    // full rebuild in setSurroundings.
+    bool refreshSurroundings(NativeDxrRenderer& r, const scene::Scene& scene) {
+        if (!r.scene_ || lost || !device || !queue) {
+            return false;
+        }
+        SceneState& state = *r.scene_;
+        auto fail = [this](const char* why) {
+            incrementalFailReason = why;
+            return false;
+        };
+        const scene::PaintedTerrain* t = scene.terrain ? &*scene.terrain : nullptr;
+        // A lot view can carry a terrain object whose painted grid produced no terrain pass (terrain
+        // no), yet whose neighbours' lot imposters are still drawn; the refresh is valid for it too.
+        if (!state.uploaded || t == nullptr || t != state.sceneTerrainSeen) {
+            return fail("surroundings: state not ready or terrain object changed");
+        }
+        if (scene.meshes.size() != state.meshes.size() || scene.images.size() != state.images.size() ||
+            scene.envCubes.size() != state.envCubeValid.size()) {
+            return fail("surroundings: mesh/image/env-cube counts differ");
+        }
+        // Everything except the imposters and seaHazesGround must still match the packed terrain.
+        // (The app builds a new margin by replacing imposters and seaHazesGround only.)
+        const bool roadsNow = !t->roads.empty() && !t->roadTextures.empty();
+        const bool sheetNow = !t->poolStyleSea && t->sky.size() == 6 && t->ripples.width != 0;
+        if (state.hasTerrain) {
+            if (static_cast<std::uint32_t>(t->paints()) != state.terrainPaints || t->alphaSize != state.terrainAlphaSize ||
+                t->cellsX != state.terrainCellsX || t->cellsY != state.terrainCellsY ||
+                static_cast<std::uint32_t>(t->textures.size()) != state.terrainPaintCount || roadsNow != state.hasRoads ||
+                (roadsNow && static_cast<std::uint32_t>(t->roadTextures.size()) != state.roadTextureCount) || sheetNow != state.hasWaterSheet) {
+                return fail("surroundings: terrain paints/roads/water sheet changed");
+            }
+        }
+        // A terrain-less lot view packs no terrain grid, roads or water sheet (only its imposters),
+        // so roads/sheet data on its terrain object does not reach the GPU and needs no check.
+        if (!waitForGpu()) {
+            return fail("surroundings: GPU wait failed");
+        }
+        // Drop the old imposters' BLAS and textures first; the wait above makes that safe.
+        state.imposterBlasBuffer.Reset();
+        state.imposterBlasAddress = 0;
+        state.imposterBlasTried = false;
+        state.imposterTextures.clear();
+        state.imposterTextureData.clear();
+        state.imposterDraws.clear();
+        state.imposterVertices.clear();
+        state.imposterIndices.clear();
+        state.imposterVertexBuffer.Reset();
+        state.imposterIndexBuffer.Reset();
+        state.imposterVertexView = {};
+        state.imposterIndexView = {};
+        state.imposterVertexCount = 0;
+        state.imposterIndexCount = 0;
+        packImposters(*t, state);
+        if (!uploadImposters(state)) {
+            return fail("surroundings: imposter upload failed");
+        }
+        state.terrainPoolStyleSea = t->poolStyleSea;
+        state.terrainUniforms.seaHaze = t->poolStyleSea ? 1.0f : t->seaHazesGround ? 2.0f : 0.0f;
+        state.surroundingsGeneration += 1;
+        tlasValid = false;  // the GI ray scene's imposter stand-in (if any) now points at a new BLAS
+        ++incrementalSurroundingsRefreshes;
+        diag::info(std::format("dxr: incremental surroundings refresh: {} lot imposter parts, {} imposter textures, sea haze {}; terrain, roads, water "
+                               "sheet and scene geometry untouched; generation surroundings {} (refresh #{})",
+                               state.imposterDraws.size(), state.imposterTextures.size(), state.terrainUniforms.seaHaze > 1.5f ? "on" : "off",
+                               state.surroundingsGeneration, incrementalSurroundingsRefreshes));
         return true;
     }
 
@@ -7432,10 +7529,26 @@ void NativeDxrRenderer::setNeighborhoodSky(const std::vector<scene::Image>& face
 }
 
 void NativeDxrRenderer::setSurroundings(const scene::Scene& scene) {
-    // M8-C first pass: functional fallback until surroundings are re-uploaded incrementally.
-    if (impl_ && scene_ && !impl_->lost) {
-        rebuildScene(scene);
+    if (!impl_ || !scene_ || impl_->lost) {
+        return;
     }
+    // Apply any deferred mesh/image change of the same scene first, so the incremental
+    // surroundings refresh sees mesh/image counts that match the state.
+    if (impl_->pendingGeometryScene != nullptr || !impl_->pendingReplacedMeshes.empty()) {
+        const scene::Scene* pending = impl_->pendingGeometryScene != nullptr ? impl_->pendingGeometryScene : &scene;
+        std::vector<std::size_t> replaced = std::move(impl_->pendingReplacedMeshes);
+        impl_->pendingReplacedMeshes.clear();
+        impl_->pendingGeometryScene = nullptr;
+        impl_->pendingGeometryEvents = 0;
+        updateSceneGeometry(*pending, replaced);
+    }
+    if (impl_->refreshSurroundings(*this, scene)) {
+        return;
+    }
+    ++impl_->surroundingsFallbacks;
+    diag::info(std::format("dxr: surroundings refresh fell back to a full rebuild: {}", impl_->incrementalFailReason));
+    impl_->incrementalFailReason.clear();
+    rebuildScene(scene);
 }
 
 void NativeDxrRenderer::setWaitForScreen(bool on) {

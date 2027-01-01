@@ -273,8 +273,12 @@ the exact mirror/tree play-test views remain to be recorded under A3.
   - `setLightMapFade(fade)` records the requested fade (`Impl::lightMapFade`); `setLightMapFadeFrom`
     holds new maps at once instead of cross-fading — the native scene shader still has a single
     light-map sample, so visual cross-fade is not implemented yet.
-  - `setSurroundings(scene)` is functional through the full `rebuildScene` fallback; incremental
-    imposter-only refresh is still open.
+  - `setSurroundings(scene)` now refreshes the lot surroundings incrementally when only the lot's
+    imposters and sea-haze setting changed (as `Game::showMargin` does): the existing imposter BLAS
+    and textures are dropped, the new imposter mesh/textures are uploaded into the same state
+    (`packImposters` / `uploadImposters`), `seaHaze` is updated and the TLAS is invalidated for
+    the next frame; terrain paints, roads, the water sheet, geometry buffers, images and static
+    mesh BLASes stay untouched. Other surroundings changes fall back to a full rebuild — see §12.
   - Corrected the stale `capabilities()` comment (posed skinned geometry now does enter the ray
     scene through M8-B dynamic BLASes).
 - **C2 — first pass landed (incremental append/replace + resource generations):**
@@ -307,9 +311,10 @@ the exact mirror/tree play-test views remain to be recorded under A3.
     `appearanceGeneration` increment with incremental updates; diagnostics count applied updates and
     fallbacks. The log line is `dxr: incremental geometry update: +N meshes, M replaced; … generation
     geometry X mesh Y appearance Z (update #K)`; a fallback logs why.
-  - Still open (C1 remainder/C2 follow-up): `setSurroundings` is still a full rebuild (incremental
-    imposter/road/water-sheet refresh), replaced meshes leave dead ranges until a full rebuild
-    compacts them, and material-only changes still rely on the existing `addMaterials` copy path.
+  - Still open (C1 remainder/C2 follow-up): terrain paints, roads or the water sheet changing in
+    `setSurroundings` still need a full rebuild; replaced meshes leave dead ranges until a full
+    rebuild compacts them (or reserved room runs out and triggers that rebuild); material-only
+    changes still rely on the existing `addMaterials` copy path.
 - **C3 — not started:** uploads are still synchronous (`uploadTextures`/`uploadBuffer` wait on their
   own command lists); no asynchronous upload queue.
 - **C4 — not started:** single frame allocator/list with `waitForGpu()` after every Present; the
@@ -359,3 +364,29 @@ Verification (local artefacts, logs under `build/Release/logs/`):
 
 Remaining: `setSurroundings` full-rebuild fallback, incremental surroundings refresh (C1 remainder),
 dead-range compaction, C3 asynchronous uploads and C4 frame resource ring/fences.
+
+## 12. M8-C C1 remainder — incremental surroundings refresh (2027-01-01)
+
+Implemented in `src/render/dxr/native_dxr_renderer.cpp`: `Impl::packImposters` and
+`Impl::uploadImposters` are now shared by the full scene upload and `Impl::refreshSurroundings`.
+`NativeDxrRenderer::setSurroundings` first applies any pending incremental geometry change of the
+same scene, then calls `refreshSurroundings`: when the terrain object is the packed one and (for
+terrain-grid scenes) paints/roads/water sheet are unchanged, it waits for the GPU, drops only the
+old imposter BLAS/textures, repacks and uploads the new imposter mesh and its textures, updates
+`seaHaze`, bumps `SceneState::surroundingsGeneration`, invalidates the TLAS for the next frame and
+logs `dxr: incremental surroundings refresh: …`. It works for terrain-less lot views too (their
+terrain object carries neighbour backdrop imposters without a terrain grid). Any other change falls
+back to `rebuildScene` with a logged reason.
+
+Verification (local):
+
+| Run | Result |
+| --- | --- |
+| Default lot 82 off-screen, `--gpu-debug` (`c1s_final_shot.png`, `neots2-20270101-164047.log`) | Hash `EE930246…` unchanged; incremental geometry `+10 meshes …`; `0 debug errors, 0 debug warnings`. |
+| Live N002 lot 10, 1920×1080, 32 s, with a temporary test hook calling `setSurroundings` after each geometry update (`c1s_hook3`, `neots2-20270101-163821.log`) | 4 incremental surroundings refreshes (`93 lot imposter parts, 146 imposter textures, sea haze off; … generation surroundings 1…4`), 0 surroundings fallbacks, no device loss; geometry updates continued incrementally between them. |
+| Same with `--gpu-debug` (`c1s_hook_dbg`, `neots2-20270101-163911.log`) | 4 surroundings refreshes, 0 fallbacks; only the debug-layer startup message, **0 D3D12 errors/warnings** (validates dropping the old imposter BLAS/textures, re-uploading the imposter mesh, and the refreshed TLAS build). |
+
+The test hook was removed before commit. A real UI margin change (`Game::showMargin`) was not
+scripted in this pass; it calls the same `setSurroundings(lot_)` path the hook exercised.
+Remaining: terrain paint/road/water-sheet changes still take the full rebuild path, dead ranges are
+compacted by a full rebuild, then C4 (frame resource ring/fences) and C3 (asynchronous uploads).

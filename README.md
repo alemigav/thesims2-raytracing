@@ -246,10 +246,11 @@ Details: [docs/materials-m7.md](docs/materials-m7.md).
   not appear.
 - **Sims:** GPU skinning is implemented and animated Sims are in the ray scene (traced sun
   shadows, AO, reflections), but close-up pose/hair/face verification is pending. Mesh additions and
-  replacements during play are now applied incrementally into reserved geometry buffers (only the
-  new mesh bytes, images and cut-outs are uploaded; existing ray BLASes stay valid). A changed
-  terrain/surroundings (`setSurroundings`) or exhausting the reserved room still uses the full
-  rebuild path, so rare hitches remain.
+  replacements during play are applied incrementally into reserved geometry buffers (only the new
+  mesh bytes, images and cut-outs are uploaded; existing ray BLASes stay valid). `setSurroundings`
+  refreshes the lot's imposter surroundings and sea haze incrementally too; a changed terrain
+  paint/road/water-sheet, mesh removal or exhausting the reserved room still uses the full rebuild
+  path, so rare hitches remain.
 - **Neighbourhood hangs on earlier builds:** older crash reports (high-resolution neighbourhood
   flight, builds before the animated-household fix) were not individually re-tested; see
   [docs/device-hang-t19.md](docs/device-hang-t19.md) and
