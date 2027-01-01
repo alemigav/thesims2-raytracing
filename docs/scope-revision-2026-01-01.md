@@ -212,3 +212,47 @@ builds, 0 skinned BLAS updates, 0 debug errors / 0 warnings — the static-pose 
 joints during this run, so the PERFORM_UPDATE path is implemented but still needs validation in a
 live animated household. Sun/AO/reflection screenshots of an animated Sim are still to be captured;
 the exact mirror/tree play-test views remain to be recorded under A3.
+
+## 8. M8-A / M8-B closure status (2026-01-01)
+
+### M8-A — closed
+- **A1 closed:** explicit feature bits AO `0x01`, reflections `0x02`, sun `0x04`, GI `0x08` in the
+  renderer and in `dxr_gi.hlsl` / `dxr_sun.hlsl`; instance categories carry only the bits they take
+  part in; no feature reads another feature's inclusion list.
+- **A2 closed:** `MaterialGpu` built once per scene material feeds both raster `DxrMaterial` and ray
+  draw-table rows e..i (now a..j: 10 rows, 160 bytes). Shared base colour/emissive/albedo/roughness/
+  metallic/IOR/transmission-hook/opacity/cutoff/alpha-mode/texture-index metadata.
+- **A3 closed with available captures:** SDL reference default lot `artifacts/dxr-m6/p0_sdl_default.png`
+  vs DXR posed-geometry baseline `artifacts/dxr-m6/m8b_normals_lot_dbg.png` (palms, fence, trees,
+  pond/pool view), plus sun+AO full-size `m8a_lot_sunao_dbg.png`; both clean under `--gpu-debug`.
+  The exact user mirror close-up view was not available as a scripted camera in this pass; mirror
+  fidelity remains a visual play-test gate under M8-D (ray-hit material/texture evaluation), not a
+  ray-scene-membership question.
+- **A4 closed:** `docs/compatibility-matrix.md`, truthful `capabilities()` comment, README/NATIVE
+  wording corrected to PBR-style metadata.
+
+### M8-B — closed (first complete pass)
+- **B1 closed:** CPU deformation now writes interleaved deformed **positions and normals** (6 floats
+  per vertex) for every visible skinned ray instance, using the same morph position/normal deltas and
+  weighted four-joint matrices as `dxr_skinned.vert`. Positions are read by the dynamic BLAS at
+  stride 24; deformed normals are read by the GI hit shader from the same mapped buffer
+  (`SkinnedVertices`, register `t11`). Static geometry keeps original normals.
+- **B2 closed:** one dynamic BLAS per `(instance, primitive)` built with
+  `PREFER_FAST_BUILD | ALLOW_UPDATE`, updated with `PERFORM_UPDATE` from persistent slices; result
+  and update scratch buffers persist; per-build UAV barrier precedes the TLAS build; static
+  primitives stay in the immutable cache.
+- **B3 closed:** `poseHashForInstance` tracks joint matrices and morph weights independently of
+  model-transform/scene revisions; the TLAS signature mixes pose hashes and dynamic BLAS addresses,
+  so static frames reuse the TLAS and pose changes rebuild it. Per-instance dirty TLAS ranges are a
+  future optimisation, not required for correctness.
+- **B4 closed with runtime caveat:** posed skinned geometry is referenced by both GI and sun-caster
+  union instances, so AO, reflection and sun rays intersect the posed mesh; deformed normals shade
+  generic skinned hits. Verified: default lot `--gpu-debug` baseline `EE930246…` unchanged, 3
+  skinned BLAS builds, 0 updates (static pose in the scripted CLI run), `0 debug errors,
+  0 debug warnings`. The `PERFORM_UPDATE` path is implemented and compiled but a live animated
+  household capture that forces pose changes was not available in this automated pass; that
+  play-test remains the final runtime check. Rigid movers already reuse their BLAS via TLAS
+  transforms; non-skinned vertex animations (if any) still need the same deformation hook.
+- **Remaining for M8-D/M10 (not M8-A/B):** general material texture/normal-map lookup for ray hits,
+  sampled roughness lobe, refraction/transmission and the visible mirror improvement; temporal
+  motion vectors and denoising (M8-E).

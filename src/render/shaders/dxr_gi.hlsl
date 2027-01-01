@@ -39,6 +39,7 @@ StructuredBuffer<uint> Indices : register(t2, space0);
 Texture2D<float> DepthTexture : register(t3, space0);
 Texture2DArray<float4> CutoutTextures : register(t4, space0);
 StructuredBuffer<float4> Draws : register(t5, space0);
+StructuredBuffer<float> SkinnedVertices : register(t11, space0);  // M8-B: interleaved deformed pos+normal (6 floats per vertex)
 Texture2D<float4> GbufferTexture : register(t6, space0);  // xyz: world normal, w: 1 when reflective
 TextureCube<float4> SkyCube : register(t7, space0);
 Texture2D<float4> ColourTexture : register(t8, space0);   // the frame's rendered colour copy (reflection pass)
@@ -380,16 +381,17 @@ void Miss(inout GiPayload p) {
 [shader("closesthit")]
 void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
     const uint inst = InstanceID();
-    const float4 a = Draws[inst * 9 + 0];
-    const float4 b = Draws[inst * 9 + 1];
-    const float4 c = Draws[inst * 9 + 2];
-    const float4 d = Draws[inst * 9 + 3];
-    const float4 e = Draws[inst * 9 + 4];
-    const float4 f = Draws[inst * 9 + 5];  // T20: PBR albedo multiplier rgb, metallic
-    const float4 g = Draws[inst * 9 + 6];  // T20: emission coefficient rgb, roughness
+    const float4 a = Draws[inst * 10 + 0];
+    const float4 b = Draws[inst * 10 + 1];
+    const float4 c = Draws[inst * 10 + 2];
+    const float4 d = Draws[inst * 10 + 3];
+    const float4 e = Draws[inst * 10 + 4];
+    const float4 f = Draws[inst * 10 + 5];  // T20: PBR albedo multiplier rgb, metallic
+    const float4 g = Draws[inst * 10 + 6];  // T20: emission coefficient rgb, roughness
     // M8-A: rows h/i carry the shared MaterialGpu record (not read yet; reserved for M8-D ray-hit evaluation).
-    const float4 h = Draws[inst * 9 + 7];
-    const float4 i = Draws[inst * 9 + 8];
+    const float4 h = Draws[inst * 10 + 7];
+    const float4 i = Draws[inst * 10 + 8];
+    const float4 jrow = Draws[inst * 10 + 9];  // M8-B: first deformed skinned vertex slot (-1: static)
     const uint flags = (uint)c.z;
     if ((flags & 8u) != 0u) {
         // T16: the terrain grid (its vertices are the terrain pass's layout, not MeshPack's): always
@@ -466,10 +468,24 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
         return;
     }
     // The hit's world normal (vertex normals through the instance's rotation).
-    const float3 n0 = float3(Vertices[i0 * 17 + 3], Vertices[i0 * 17 + 4], Vertices[i0 * 17 + 5]);
-    const float3 n1 = float3(Vertices[i1 * 17 + 3], Vertices[i1 * 17 + 4], Vertices[i1 * 17 + 5]);
-    const float3 n2 = float3(Vertices[i2 * 17 + 3], Vertices[i2 * 17 + 4], Vertices[i2 * 17 + 5]);
-    const float3 nObj = n0 * w0 + n1 * w1 + n2 * w2;
+    float3 nObj;
+    if (jrow.x >= 0.0) {
+        // M8-B: posed skinned geometry. The indices are primitive-local; read the deformed normals
+        // written by deformSkinnedPrimitive from the shared skinned ray buffer (slot + local vertex).
+        const uint slot = (uint)jrow.x;
+        const uint l0 = Indices[base + 0];
+        const uint l1 = Indices[base + 1];
+        const uint l2 = Indices[base + 2];
+        const float3 sk0 = float3(SkinnedVertices[(slot + l0) * 6 + 3], SkinnedVertices[(slot + l0) * 6 + 4], SkinnedVertices[(slot + l0) * 6 + 5]);
+        const float3 sk1 = float3(SkinnedVertices[(slot + l1) * 6 + 3], SkinnedVertices[(slot + l1) * 6 + 4], SkinnedVertices[(slot + l1) * 6 + 5]);
+        const float3 sk2 = float3(SkinnedVertices[(slot + l2) * 6 + 3], SkinnedVertices[(slot + l2) * 6 + 4], SkinnedVertices[(slot + l2) * 6 + 5]);
+        nObj = sk0 * w0 + sk1 * w1 + sk2 * w2;
+    } else {
+        const float3 n0 = float3(Vertices[i0 * 17 + 3], Vertices[i0 * 17 + 4], Vertices[i0 * 17 + 5]);
+        const float3 n1 = float3(Vertices[i1 * 17 + 3], Vertices[i1 * 17 + 4], Vertices[i1 * 17 + 5]);
+        const float3 n2 = float3(Vertices[i2 * 17 + 3], Vertices[i2 * 17 + 4], Vertices[i2 * 17 + 5]);
+        nObj = n0 * w0 + n1 * w1 + n2 * w2;
+    }
     const float3 nWorld = normalize(mul(ObjectToWorld3x4(), float4(nObj, 0.0)).xyz);
     if ((flags & 16u) != 0u) {
         // A mirror glass: the ray generator reflects again from this normal (bounces stay in its loop).

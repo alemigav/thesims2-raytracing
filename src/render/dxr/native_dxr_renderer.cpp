@@ -200,8 +200,9 @@ struct alignas(16) ShadowDraw {
     float g[4];  // emission coefficient rgb (material emissive x emission scale), roughness
     float h[4];  // M8-A: base/normal/mask texture image indices, alpha mode
     float i[4];  // M8-A: transmission hook, emission scale, effective alpha cutoff, IOR hook
+    float j[4];  // M8-B: x = first deformed skinned vertex slot in the skinned ray buffer (-1: static mesh)
 };
-static_assert(sizeof(ShadowDraw) == 144);
+static_assert(sizeof(ShadowDraw) == 160);
 
 // The sun shadow ray pass's constants (dxr_sun.hlsl, cbuffer Sun, 48 floats).
 struct alignas(16) SunConstants {
@@ -306,7 +307,7 @@ struct NativeDxrRenderer::SceneState {
     // M8-B: CPU copies of the skinned primitives' positions/skin stream and the morph deltas, kept
     // after upload so the per-frame deformation into the ray-tracing position buffer can be done.
     struct SkinnedPrimCpu {
-        std::vector<float> positions;      // 3 floats per vertex, MeshPack model space (bind pose)
+        std::vector<float> vertices;       // 6 floats per vertex: position xyz, normal xyz (MeshPack model space, bind pose)
         std::vector<std::uint8_t> skin;    // kSkinBytes per vertex
     };
     std::unordered_map<const GpuPrimitive*, SkinnedPrimCpu> skinnedCpu;
@@ -2594,7 +2595,7 @@ struct NativeDxrRenderer::Impl {
         aoHistOutRange.NumDescriptors = 1;
         aoHistOutRange.BaseShaderRegister = 2;  // u2: this frame's accumulated AO history
         aoHistOutRange.RegisterSpace = 0;
-        D3D12_ROOT_PARAMETER params[15]{};
+        D3D12_ROOT_PARAMETER params[16]{};
         // The constants are a root CBV (b1) to a small upload buffer (a 256-byte root-constant block
         // plus four root SRVs and eight tables would exceed the 64-unit root signature limit).
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -2623,6 +2624,10 @@ struct NativeDxrRenderer::Impl {
         params[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[14].DescriptorTable = {1, &aoHistOutRange};
         params[14].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        // M8-B: deformed skinned vertices (position + normal, 6 floats each) for posed ray hits.
+        params[15].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[15].Descriptor = {11, 0};
+        params[15].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -2639,7 +2644,7 @@ struct NativeDxrRenderer::Impl {
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samplers[1].ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC rs{};
-        rs.NumParameters = 15;
+        rs.NumParameters = 16;
         rs.pParameters = params;
         rs.NumStaticSamplers = 2;
         rs.pStaticSamplers = samplers;
@@ -3250,8 +3255,10 @@ struct NativeDxrRenderer::Impl {
         }
         return h;
     }
-    // Deforms one skinned primitive's bind-pose positions into model space exactly as
-    // dxr_skinned.vert does (morph deltas, then four weighted joint matrices).
+    // Deforms one skinned primitive's bind-pose positions and normals into model space exactly as
+    // dxr_skinned.vert does (morph deltas, then four weighted joint matrices). Output is interleaved
+    // position xyz + normal xyz (6 floats per vertex): the BLAS reads positions at stride 24 and the
+    // GI hit shader reads the deformed normals from the same buffer.
     bool deformSkinnedPrimitive(const NativeDxrRenderer& r, const Draw& d, float* out) const {
         SceneState& state = *r.scene_;
         const auto cpuIt = state.skinnedCpu.find(d.primitive);
@@ -3275,9 +3282,9 @@ struct NativeDxrRenderer::Impl {
         const std::size_t morphFloats = state.morphCpu.size();
         const std::uint32_t vertexCount = d.primitive->vertices;
         for (std::uint32_t v = 0; v < vertexCount; ++v) {
-            float px = cpu.positions[static_cast<std::size_t>(v) * 3 + 0];
-            float py = cpu.positions[static_cast<std::size_t>(v) * 3 + 1];
-            float pz = cpu.positions[static_cast<std::size_t>(v) * 3 + 2];
+            const float* src = &cpu.vertices[static_cast<std::size_t>(v) * 6];
+            float px = src[0], py = src[1], pz = src[2];
+            float nx = src[3], ny = src[4], nz = src[5];
             const std::uint8_t* sk = (static_cast<std::size_t>(v) + 1) * kSkinBytes <= cpu.skin.size() ? &cpu.skin[static_cast<std::size_t>(v) * kSkinBytes] : nullptr;
             if (sk != nullptr && morphs != nullptr && morphRow != 0xFFFFFFFFu) {
                 std::uint32_t mv = 0;
@@ -3286,16 +3293,21 @@ struct NativeDxrRenderer::Impl {
                     const std::size_t row = static_cast<std::size_t>(mv) * kMorphVertexFloats;
                     for (std::uint32_t s = 0; s < scene::Primitive::kMorphStreams; ++s) {
                         const float* move = morphs + row + s * 4;
+                        const float* nmove = morphs + row + (8 + s) * 4;
                         const std::uint32_t morph = static_cast<std::uint32_t>(move[3]);
                         const std::size_t wi = static_cast<std::size_t>(morphRow) * 4 + morph;
                         const float w = wi < jdSize ? jd[wi] : 0.0f;
                         px += w * move[0];
                         py += w * move[1];
                         pz += w * move[2];
+                        nx += w * nmove[0];
+                        ny += w * nmove[1];
+                        nz += w * nmove[2];
                     }
                 }
             }
             float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+            float onx = 0.0f, ony = 0.0f, onz = 0.0f;
             bool posed = false;
             if (sk != nullptr) {
                 float wt[4];
@@ -3314,17 +3326,32 @@ struct NativeDxrRenderer::Impl {
                     ox += w * (m[0] * px + m[1] * py + m[2] * pz + m[3]);
                     oy += w * (m[4] * px + m[5] * py + m[6] * pz + m[7]);
                     oz += w * (m[8] * px + m[9] * py + m[10] * pz + m[11]);
+                    // Normals follow the 3x3 part of the joint matrix (as skinned.vert.hlsl).
+                    onx += w * (m[0] * nx + m[1] * ny + m[2] * nz);
+                    ony += w * (m[4] * nx + m[5] * ny + m[6] * nz);
+                    onz += w * (m[8] * nx + m[9] * ny + m[10] * nz);
                     posed = true;
                 }
             }
-            out[static_cast<std::size_t>(v) * 3 + 0] = posed ? ox : px;
-            out[static_cast<std::size_t>(v) * 3 + 1] = posed ? oy : py;
-            out[static_cast<std::size_t>(v) * 3 + 2] = posed ? oz : pz;
+            if (!posed) {
+                ox = px; oy = py; oz = pz;
+                onx = nx; ony = ny; onz = nz;
+            }
+            const float nl = std::sqrt(onx * onx + ony * ony + onz * onz);
+            if (nl > 1e-12f) {
+                onx /= nl; ony /= nl; onz /= nl;
+            }
+            out[static_cast<std::size_t>(v) * 6 + 0] = ox;
+            out[static_cast<std::size_t>(v) * 6 + 1] = oy;
+            out[static_cast<std::size_t>(v) * 6 + 2] = oz;
+            out[static_cast<std::size_t>(v) * 6 + 3] = onx;
+            out[static_cast<std::size_t>(v) * 6 + 4] = ony;
+            out[static_cast<std::size_t>(v) * 6 + 5] = onz;
         }
         return true;
     }
     bool ensureSkinnedRayPositions(std::size_t vertices) {
-        const std::size_t bytes = std::max<std::size_t>(vertices * 3 * sizeof(float), 4096);
+        const std::size_t bytes = std::max<std::size_t>(vertices * 6 * sizeof(float), 4096);
         if (skinnedRayPositions && skinnedRayPositionBytes >= bytes) {
             return true;
         }
@@ -3355,8 +3382,8 @@ struct NativeDxrRenderer::Impl {
         g.Triangles.IndexCount = p.count;
         g.Triangles.VertexCount = p.vertices;
         g.Triangles.IndexBuffer = state.indexBuffer->GetGPUVirtualAddress() + static_cast<UINT64>(p.firstIndex) * 4;
-        g.Triangles.VertexBuffer.StartAddress = skinnedRayPositions->GetGPUVirtualAddress() + static_cast<UINT64>(dyn.vertexSlot) * 12;
-        g.Triangles.VertexBuffer.StrideInBytes = 12;
+        g.Triangles.VertexBuffer.StartAddress = skinnedRayPositions->GetGPUVirtualAddress() + static_cast<UINT64>(dyn.vertexSlot) * 24;
+        g.Triangles.VertexBuffer.StrideInBytes = 24;
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in{};
         in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
         in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
@@ -3624,7 +3651,7 @@ struct NativeDxrRenderer::Impl {
                     dyn.poseHash = 0;
                     dyn.valid = false;
                 }
-                const std::size_t base = static_cast<std::size_t>(dyn.vertexSlot) * 3;
+                const std::size_t base = static_cast<std::size_t>(dyn.vertexSlot) * 6;
                 if (!deformSkinnedPrimitive(r, *sw.draw, skinnedRayPositionsMapped + base)) {
                     return false;
                 }
@@ -3713,6 +3740,13 @@ struct NativeDxrRenderer::Impl {
             }
             ShadowDraw& sd = shadowDrawsMapped[i];
             std::memset(&sd, 0, sizeof sd);
+            sd.j[0] = -1.0f;  // M8-B: static mesh unless this is a posed skinned instance
+            if (d.primitive->skinned) {
+                const auto dyn = skinnedBlas.find(SkinnedKey{d.primitive, d.instance});
+                if (dyn != skinnedBlas.end()) {
+                    sd.j[0] = static_cast<float>(dyn->second.vertexSlot);
+                }
+            }
             const scene::Material* mat = d.material;
             const SunCasterUniforms cut = FramePlan::sunCasterUniforms(r, r, d, true);
             sd.a[0] = static_cast<float>(d.primitive->firstVertex);
@@ -4169,6 +4203,7 @@ struct NativeDxrRenderer::Impl {
             cmd->SetComputeRootDescriptorTable(12, srvGpu(c->sunExtra[0] > 0.5f ? kSrvSunMask : kSrvWhite));
             cmd->SetComputeRootDescriptorTable(13, srvGpu(kSrvAoHistPrev));
             cmd->SetComputeRootDescriptorTable(14, srvGpu(kSrvAoHistOut));
+            cmd->SetComputeRootShaderResourceView(15, (skinnedRayPositions ? skinnedRayPositions : jointGpuBuffer)->GetGPUVirtualAddress());
             const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
             D3D12_DISPATCH_RAYS_DESC gr{};
             gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -4320,6 +4355,7 @@ struct NativeDxrRenderer::Impl {
         // P0.2: the reflection pass does not read the AO history, but binds valid tables to its slots.
         cmd->SetComputeRootDescriptorTable(13, srvGpu(kSrvAoHistPrev));
         cmd->SetComputeRootDescriptorTable(14, srvGpu(kSrvAoHistOut));
+            cmd->SetComputeRootShaderResourceView(15, (skinnedRayPositions ? skinnedRayPositions : jointGpuBuffer)->GetGPUVirtualAddress());
         const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
         D3D12_DISPATCH_RAYS_DESC gr{};
         gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -4848,12 +4884,15 @@ struct NativeDxrRenderer::Impl {
                         continue;
                     }
                     SceneState::SkinnedPrimCpu c;
-                    c.positions.resize(static_cast<std::size_t>(p.vertices) * 3);
+                    c.vertices.resize(static_cast<std::size_t>(p.vertices) * 6);
                     for (unsigned v = 0; v < p.vertices; ++v) {
                         const float* src = &state->vertices[(static_cast<std::size_t>(p.firstVertex) + v) * kVertexFloats];
-                        c.positions[static_cast<std::size_t>(v) * 3 + 0] = src[0];
-                        c.positions[static_cast<std::size_t>(v) * 3 + 1] = src[1];
-                        c.positions[static_cast<std::size_t>(v) * 3 + 2] = src[2];
+                        c.vertices[static_cast<std::size_t>(v) * 6 + 0] = src[0];
+                        c.vertices[static_cast<std::size_t>(v) * 6 + 1] = src[1];
+                        c.vertices[static_cast<std::size_t>(v) * 6 + 2] = src[2];
+                        c.vertices[static_cast<std::size_t>(v) * 6 + 3] = src[3];
+                        c.vertices[static_cast<std::size_t>(v) * 6 + 4] = src[4];
+                        c.vertices[static_cast<std::size_t>(v) * 6 + 5] = src[5];
                     }
                     if (p.firstSkin + static_cast<std::size_t>(p.vertices) * kSkinBytes <= state->skin.size()) {
                         c.skin.assign(state->skin.begin() + p.firstSkin, state->skin.begin() + p.firstSkin + static_cast<std::size_t>(p.vertices) * kSkinBytes);

@@ -169,10 +169,10 @@ void Miss(inout Payload p) {
 [shader("closesthit")]
 void ShadowHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) {
     const uint inst = InstanceID();
-    const float4 a = Draws[inst * 9 + 0];
-    const float4 b = Draws[inst * 9 + 1];
-    const float4 c = Draws[inst * 9 + 2];
-    const float4 d = Draws[inst * 9 + 3];
+    const float4 a = Draws[inst * 10 + 0];
+    const float4 b = Draws[inst * 10 + 1];
+    const float4 c = Draws[inst * 10 + 2];
+    const float4 d = Draws[inst * 10 + 3];
     const uint hitFlags = (uint)c.z;
     if ((hitFlags & 8u) != 0u) {
         // T16: the terrain grid: always opaque, no cut-outs (its vertices are not MeshPack's).
