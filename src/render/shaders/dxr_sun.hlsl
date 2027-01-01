@@ -90,9 +90,9 @@ void RayGen() {
             Payload p;
             p.t = 0.0;
             p.opaque = 0u;
-            // P0.3 decoupling: mask 0x02 selects the sun-caster instances of the shared TLAS (the
+            // P0.3 decoupling: mask 0x04 selects the sun-caster instances of the shared TLAS (M8-A feature bits: 0x01 AO, 0x02 reflections, 0x04 sun, 0x08 GI; the
             // GI scene's instances carry bit 0x01 and are invisible to sun rays).
-            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x02, 0, 0, 0, ray, p);
+            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x04, 0, 0, 0, ray, p);
             if (p.t <= 0.0) {
                 break;  // this sample sees the sun
             }
@@ -169,10 +169,10 @@ void Miss(inout Payload p) {
 [shader("closesthit")]
 void ShadowHit(inout Payload p, in BuiltInTriangleIntersectionAttributes attr) {
     const uint inst = InstanceID();
-    const float4 a = Draws[inst * 7 + 0];
-    const float4 b = Draws[inst * 7 + 1];
-    const float4 c = Draws[inst * 7 + 2];
-    const float4 d = Draws[inst * 7 + 3];
+    const float4 a = Draws[inst * 9 + 0];
+    const float4 b = Draws[inst * 9 + 1];
+    const float4 c = Draws[inst * 9 + 2];
+    const float4 d = Draws[inst * 9 + 3];
     const uint hitFlags = (uint)c.z;
     if ((hitFlags & 8u) != 0u) {
         // T16: the terrain grid: always opaque, no cut-outs (its vertices are not MeshPack's).

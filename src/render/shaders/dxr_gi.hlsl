@@ -209,6 +209,7 @@ void RayGen() {
                 ray.TMin = tMin;
                 ray.TMax = params.y;
                 GiPayload p = { float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), 0u };
+                // M8-A feature mask: AO rays trace instances with the AO bit (0x01).
                 TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 0, 0, 0, ray, p);
                 if (p.normalT.w <= 0.0) {
                     break;  // nothing more along this sample
@@ -285,7 +286,8 @@ void RayGen() {
             ray.TMin = tMin;
             ray.TMax = 10000.0;
             GiPayload p = { float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), 0u };
-            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x01, 0, 0, 0, ray, p);
+            // M8-A feature mask: reflection rays trace instances with the reflection bit (0x02).
+            TraceRay(SceneBVH, RAY_FLAG_NONE, 0x02, 0, 0, 0, ray, p);
             if (p.normalT.w <= 0.0) {
                 colour = extra.x > 0.5 ? SkyCube.SampleLevel(linearWrap, dir, 0).rgb : ambient.rgb;
                 break;
@@ -378,13 +380,16 @@ void Miss(inout GiPayload p) {
 [shader("closesthit")]
 void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
     const uint inst = InstanceID();
-    const float4 a = Draws[inst * 7 + 0];
-    const float4 b = Draws[inst * 7 + 1];
-    const float4 c = Draws[inst * 7 + 2];
-    const float4 d = Draws[inst * 7 + 3];
-    const float4 e = Draws[inst * 7 + 4];
-    const float4 f = Draws[inst * 7 + 5];  // T20: PBR albedo multiplier rgb, metallic
-    const float4 g = Draws[inst * 7 + 6];  // T20: emission coefficient rgb, roughness
+    const float4 a = Draws[inst * 9 + 0];
+    const float4 b = Draws[inst * 9 + 1];
+    const float4 c = Draws[inst * 9 + 2];
+    const float4 d = Draws[inst * 9 + 3];
+    const float4 e = Draws[inst * 9 + 4];
+    const float4 f = Draws[inst * 9 + 5];  // T20: PBR albedo multiplier rgb, metallic
+    const float4 g = Draws[inst * 9 + 6];  // T20: emission coefficient rgb, roughness
+    // M8-A: rows h/i carry the shared MaterialGpu record (not read yet; reserved for M8-D ray-hit evaluation).
+    const float4 h = Draws[inst * 9 + 7];
+    const float4 i = Draws[inst * 9 + 8];
     const uint flags = (uint)c.z;
     if ((flags & 8u) != 0u) {
         // T16: the terrain grid (its vertices are the terrain pass's layout, not MeshPack's): always

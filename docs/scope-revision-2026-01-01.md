@@ -144,3 +144,36 @@ model needed by ray hits; feature breadth waits on the M8 foundation.
 
 Do not start M9 path tracing before M8-A/B/D acceptance criteria are met: building impressive
 shaders on inconsistent geometry and material data is explicitly out of scope.
+
+## 6. M8-A implementation progress (started 2026-01-01)
+
+- **A1 — implemented (first pass):** ray-scene feature bits are now explicit in
+  `native_dxr_renderer.cpp` (`kRayMaskAo=0x01`, `kRayMaskReflections=0x02`, `kRayMaskSun=0x04`,
+  `kRayMaskGi=0x08`; scene/GI entries `0x0B`, sun-caster entries and terrain `0x0F`). `dxr_gi.hlsl`
+  AO rays trace mask `0x01`, reflection rays trace mask `0x02`; `dxr_sun.hlsl` traces mask `0x04`.
+  No feature reads another feature's inclusion list: sun casters and the GI list are classified
+  into separate feature bits on their union instances. Categories are documented in code comments
+  and in the compatibility matrix (opaque/layers scene, glass/mirror as GI geometry, terrain,
+  raster-only imposter/road stand-ins).
+- **A2 — implemented (shared material record):** `Impl::MaterialGpu` is built once per scene
+  material (cached, cleared with scene upload) from the material fields plus optional PBR-style
+  metadata: base colour/emissive/albedo multiplier, roughness, metallic, IOR, transmission hook,
+  opacity, effective cutoff + override flag, alpha mode, base/normal/mask texture indices and
+  emission scale. The raster `DxrMaterial` pbr fields and the ray draw table rows e..i are both
+  filled from this record. `ShadowDraw` grew from 7 to 9 float4 rows (144 bytes); both ray shaders
+  use stride 9; rows h/i are reserved for the M8-D ray-hit evaluator. Water keeps its own model
+  with identity metadata as before.
+- **A4 — implemented:** `capabilities()` comment corrected (GPU skinning is advertised for raster;
+  ray scene does not include deformed geometry yet; off-screen instance pictures/projected shadows/
+  env-cube textures etc. listed honestly); README/NATIVE wording changed from PBR to PBR-style
+  metadata; new `docs/compatibility-matrix.md` lists every capability/interface method with status
+  and evidence/test pointer.
+- **A3 — not yet:** the mirror (on-screen/off-screen/bounce) and lot tree/fence regression capture
+  set still needs to be recorded from user-visible mirror/tree views; current captures are the
+  default lot and sun+AO lot shots only.
+
+Verification at this point: default lot `--renderer dxr --gpu-debug`
+(`artifacts/dxr-m6/m8a_lot_dbg.png`) gives the unchanged baseline `EE930246…` with 0 debug errors
+/ 0 debug warnings, 7398-instance union TLAS, sun/reflection frames clean; sun + AO 1.4 full-size
+`--gpu-debug` (`m8a_lot_sunao_dbg.png`, log `neots2-20270101-131021.log`) gives `B4D4A5CD…`,
+1 sun / 1 reflection / 1 AO frame, `0 debug errors, 0 debug warnings`.

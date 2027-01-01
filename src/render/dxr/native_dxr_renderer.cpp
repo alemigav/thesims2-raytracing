@@ -168,6 +168,13 @@ constexpr float kSunHalfAngleTan = 0.02f;
 constexpr UINT kAoSamples = 8;
 constexpr float kAoRadius = 1.0f;
 constexpr UINT kGiMaxRetrace = 8;
+// M8-A: independent ray-scene feature bits (D3D12 InstanceMask). Rays trace with exactly the bit
+// of the feature they serve; instance categories set the bits they take part in. This replaces
+// reading one feature's inclusion list (sun casters) for another feature's rays.
+constexpr std::uint8_t kRayMaskAo = 0x01, kRayMaskReflections = 0x02, kRayMaskSun = 0x04, kRayMaskGi = 0x08;
+// Opaque/GI-visible scene geometry takes part in AO, reflections and future GI; sun casters add sun.
+constexpr std::uint8_t kRayMaskScene = kRayMaskAo | kRayMaskReflections | kRayMaskGi;   // 0x0B
+constexpr std::uint8_t kRayMaskSceneAndSun = kRayMaskScene | kRayMaskSun;                // 0x0F
 constexpr UINT kSamplerSprite = 3, kSamplerTerrain = 4;
 constexpr UINT kSamplerPairRepeat = 9, kSamplerPairClamped = 12, kSamplerPairPoint = 15;
 
@@ -177,19 +184,24 @@ struct ImageBytes {
     std::vector<std::uint8_t> rgba;
 };
 
-// One ray instance's record for dxr_sun.hlsl and dxr_gi.hlsl (7 float4 rows, see the shaders'
-// comments; rows e..g are only read by the GI pass: e the material colour, f/g the T20 per-hit PBR
-// metadata Ã¢â‚¬â€ albedo multiplier + metallic, emission coefficient + roughness).
+// One ray instance's record for dxr_sun.hlsl and dxr_gi.hlsl (9 float4 rows, see the shaders'
+// comments; rows e..i are only read by the GI pass). M8-A: rows a..i are filled from the shared
+// MaterialGpu record produced once per material, so raster material constants and ray-hit shading
+// consume the same interpretation. Rows h/i carry the hook fields for the M8-D ray-hit evaluator:
+//   h = (baseTexture, normalTexture, maskTexture image indices; alphaMode)
+//   i = (transmission, emissionScale, effectiveCutoff, ior)
 struct alignas(16) ShadowDraw {
     float a[4];  // firstVertex, firstIndex, uvTile.x, uvTile.y
-    float b[4];  // uvTile.z, uvTile.w, alphaReference, material colour alpha
+    float b[4];  // uvTile.z, uvTile.w, alphaReference, material colour alpha (times opacity)
     float c[4];  // cut-out slice + 1, wall-mask slice + 1, flags, hair flag
     float d[4];  // turning uv: add v to u, add u to v
     float e[4];  // material colour rgb, 0
-    float f[4];  // T20: PBR albedo multiplier rgb, metallic
-    float g[4];  // T20: emission coefficient rgb (material emissive Ãƒâ€” emission scale), roughness
+    float f[4];  // M8-A: albedo multiplier rgb, metallic
+    float g[4];  // emission coefficient rgb (material emissive x emission scale), roughness
+    float h[4];  // M8-A: base/normal/mask texture image indices, alpha mode
+    float i[4];  // M8-A: transmission hook, emission scale, effective alpha cutoff, IOR hook
 };
-static_assert(sizeof(ShadowDraw) == 112);
+static_assert(sizeof(ShadowDraw) == 144);
 
 // The sun shadow ray pass's constants (dxr_sun.hlsl, cbuffer Sun, 48 floats).
 struct alignas(16) SunConstants {
@@ -636,6 +648,68 @@ struct NativeDxrRenderer::Impl {
     std::unordered_map<std::string, PbrMaterial> pbrRegistry;
     std::unordered_map<const scene::Material*, PbrMaterial> pbrCache;  // resolved per material of the current scene
     std::size_t pbrMatched = 0;                                        // scene materials with a sidecar entry
+
+    // M8-A: the single material record shared by raster material constants and ray-hit shading.
+    // Built once per scene material from the material's own fields + optional PBR-style metadata;
+    // the raster DxrMaterial (pbr0..pbr2) and the ray draw table's rows e..i are both filled from it.
+    struct MaterialGpu {
+        float baseColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        float emissive[3] = {0.0f, 0.0f, 0.0f};
+        float emissionScale = 1.0f;
+        float albedoMul[3] = {1.0f, 1.0f, 1.0f};
+        float roughness = 0.0f;
+        float metallic = 0.0f;
+        float ior = 1.5f;
+        float transmission = 0.0f;  // hook for M10 (not driven by metadata yet)
+        float opacity = 1.0f;
+        float cutoff = 0.0f;         // effective alpha-test cutoff (sidecar override or material's own)
+        float cutoffOverride = -1.0f;  // >= 0: sidecar replaced the material's cutoff (-1: faithful)
+        float alphaMode = 0.0f;      // scene::AlphaMode as a float (0 Opaque, 1 Mask, 2 Blend, 3 Layer, 4 Add, 5 Sum, 6 Brighten)
+        float baseTexture = -1.0f;   // image index or -1
+        float normalTexture = -1.0f;
+        float maskTexture = -1.0f;
+    };
+    std::unordered_map<const scene::Material*, MaterialGpu> materialGpuCache;
+    static float alphaModeCode(scene::AlphaMode mode) {
+        switch (mode) {
+        case scene::AlphaMode::Opaque: return 0.0f;
+        case scene::AlphaMode::Mask: return 1.0f;
+        case scene::AlphaMode::Blend: return 2.0f;
+        case scene::AlphaMode::Layer: return 3.0f;
+        case scene::AlphaMode::Add: return 4.0f;
+        case scene::AlphaMode::Sum: return 5.0f;
+        case scene::AlphaMode::Brighten: return 6.0f;
+        }
+        return 0.0f;
+    }
+    const MaterialGpu& materialGpuFor(const scene::Material* material) {
+        static const MaterialGpu fallback;
+        if (material == nullptr) {
+            return fallback;
+        }
+        if (const auto cached = materialGpuCache.find(material); cached != materialGpuCache.end()) {
+            return cached->second;
+        }
+        MaterialGpu m;
+        std::copy(material->color.begin(), material->color.end(), m.baseColor);
+        for (int k = 0; k < 3; ++k) {
+            m.emissive[k] = material->emissive[k];
+        }
+        const PbrMaterial& pbr = pbrFor(material);
+        std::copy(pbr.albedo, pbr.albedo + 3, m.albedoMul);
+        m.emissionScale = pbr.emission;
+        m.roughness = pbr.roughness;
+        m.metallic = pbr.metallic;
+        m.ior = pbr.ior;
+        m.opacity = pbr.opacity;
+        m.cutoff = pbr.cutoff >= 0.0f ? pbr.cutoff : material->alphaReference;
+        m.cutoffOverride = pbr.cutoff;
+        m.alphaMode = alphaModeCode(material->alpha);
+        m.baseTexture = static_cast<float>(material->image);
+        m.normalTexture = static_cast<float>(material->normalMap);
+        m.maskTexture = static_cast<float>(material->mask);
+        return materialGpuCache.emplace(material, m).first->second;
+    }
 
     static std::string pbrLower(std::string s) {
         for (char& c : s) {
@@ -3216,10 +3290,10 @@ struct NativeDxrRenderer::Impl {
         std::vector<RayEntry> entries;
         entries.reserve(sunCasters.size() + giDraws.size());
         for (const Draw& d : sunCasters) {
-            entries.push_back({&d, 3});
+            entries.push_back({&d, kRayMaskSceneAndSun});
         }
         for (const Draw& d : giDraws) {
-            entries.push_back({&d, 1});
+            entries.push_back({&d, kRayMaskScene});
         }
         const bool giScene = !giDraws.empty();
         // T16/T19: extra slots for the terrain grid's, the lot imposters' and the roads' instances.
@@ -3374,23 +3448,29 @@ struct NativeDxrRenderer::Impl {
             // T20 (M7): the material's optional PBR metadata for the ray-hit shading (albedo,
             // metallic, emission, roughness) and the opacity / alpha-test cutoff overrides for the
             // cut-out test above. Defaults leave the faithful values untouched.
-            const PbrMaterial& pbr = pbrFor(mat);
-            sd.f[0] = pbr.albedo[0];
-            sd.f[1] = pbr.albedo[1];
-            sd.f[2] = pbr.albedo[2];
-            sd.f[3] = pbr.metallic;
-            sd.g[0] = sd.g[1] = sd.g[2] = 0.0f;
-            sd.g[3] = pbr.roughness;
-            if (mat != nullptr) {
-                sd.g[0] = mat->emissive[0] * pbr.emission;
-                sd.g[1] = mat->emissive[1] * pbr.emission;
-                sd.g[2] = mat->emissive[2] * pbr.emission;
+            // M8-A: rows e..i from the shared MaterialGpu record (same interpretation as raster).
+            const MaterialGpu& mg = materialGpuFor(mat);
+            sd.f[0] = mg.albedoMul[0];
+            sd.f[1] = mg.albedoMul[1];
+            sd.f[2] = mg.albedoMul[2];
+            sd.f[3] = mg.metallic;
+            sd.g[0] = mg.emissive[0] * mg.emissionScale;
+            sd.g[1] = mg.emissive[1] * mg.emissionScale;
+            sd.g[2] = mg.emissive[2] * mg.emissionScale;
+            sd.g[3] = mg.roughness;
+            sd.h[0] = mg.baseTexture;
+            sd.h[1] = mg.normalTexture;
+            sd.h[2] = mg.maskTexture;
+            sd.h[3] = mg.alphaMode;
+            sd.i[0] = mg.transmission;
+            sd.i[1] = mg.emissionScale;
+            sd.i[2] = mg.cutoff;
+            sd.i[3] = mg.ior;
+            if (mg.cutoffOverride >= 0.0f) {
+                sd.b[2] = mg.cutoffOverride;
             }
-            if (pbr.cutoff >= 0.0f) {
-                sd.b[2] = pbr.cutoff;
-            }
-            if (pbr.opacity != 1.0f) {
-                sd.b[3] *= pbr.opacity;
+            if (mg.opacity != 1.0f) {
+                sd.b[3] *= mg.opacity;
             }
         }
         // T16: the terrain grid as the last instance: identity transform, an opaque hit with no
@@ -3402,7 +3482,7 @@ struct NativeDxrRenderer::Impl {
             std::memset(&desc, 0, sizeof desc);
             desc.Transform[0][0] = desc.Transform[1][1] = desc.Transform[2][2] = 1.0f;
             desc.InstanceID = at;
-            desc.InstanceMask = 0x01;
+            desc.InstanceMask = kRayMaskScene;
             desc.InstanceContributionToHitGroupIndex = 0;
             desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             desc.AccelerationStructure = blas;
@@ -3415,7 +3495,7 @@ struct NativeDxrRenderer::Impl {
         };
         if (terrainRay) {
             fixedInstance(terrainIndex, state.terrainBlasAddress, 8.0f, 0.33f, 0.40f, 0.22f);  // flags bit 3: the terrain grid
-            shadowInstancesMapped[terrainIndex].InstanceMask = 0x03;  // terrain blocks sun as well as AO/reflection rays
+            shadowInstancesMapped[terrainIndex].InstanceMask = kRayMaskSceneAndSun;  // terrain blocks sun as well as AO/reflection rays
         }
         if (imposterRay) {
             // T19: the lot imposters' mesh (flag bit 5); flat fallback a light warm wall tone.
@@ -4403,6 +4483,7 @@ struct NativeDxrRenderer::Impl {
         }
         srvCache.clear();  // new textures mean new descriptor resources
         pbrCache.clear();  // and new material objects to resolve the PBR metadata for
+        materialGpuCache.clear();  // M8-A shared material records belong to the old scene's material objects
         // The shadow cut-out array is rebuilt from the new scene's images on its first shadow frame.
         cutoutArray.Reset();
         cutoutSliceOf.clear();
@@ -5192,24 +5273,24 @@ struct NativeDxrRenderer::Impl {
                     if (water == 0) {
                         // T20 (M7): the material's optional PBR metadata; faithful defaults (albedo 1,
                         // roughness 0, metallic 0, IOR 1.5, emission 1) when no sidecar names it.
-                        const PbrMaterial& pbr = pbrFor(d.material);
-                        mat.pbr0[0] = pbr.albedo[0];
-                        mat.pbr0[1] = pbr.albedo[1];
-                        mat.pbr0[2] = pbr.albedo[2];
-                        mat.pbr0[3] = pbr.roughness;
-                        mat.pbr1[0] = pbr.metallic;
-                        mat.pbr1[1] = pbr.ior;
-                        mat.pbr1[2] = pbr.emission;
+                        const MaterialGpu& mg = materialGpuFor(d.material);
+                        mat.pbr0[0] = mg.albedoMul[0];
+                        mat.pbr0[1] = mg.albedoMul[1];
+                        mat.pbr0[2] = mg.albedoMul[2];
+                        mat.pbr0[3] = mg.roughness;
+                        mat.pbr1[0] = mg.metallic;
+                        mat.pbr1[1] = mg.ior;
+                        mat.pbr1[2] = mg.emissionScale;
                         mat.pbr1[3] = 0.0f;
-                        mat.pbr2[0] = pbr.opacity;
-                        mat.pbr2[1] = pbr.cutoff;
+                        mat.pbr2[0] = mg.opacity;
+                        mat.pbr2[1] = mg.cutoffOverride;
                         mat.pbr2[2] = 1.0f;
                         mat.pbr2[3] = 0.0f;
-                        if (pbr.cutoff >= 0.0f) {
+                        if (mg.cutoffOverride >= 0.0f) {
                             // The metadata's alpha-test cutoff replaces the material's: the scene shader
                             // and the G-buffer prepass both test alpha against extra.w, and a material
                             // that had no cut-out becomes alpha-tested.
-                            mat.extra[3] = pbr.cutoff;
+                            mat.extra[3] = mg.cutoff;
                         }
                     }
                     if (water != 0) {
@@ -6060,11 +6141,13 @@ void NativeDxrRenderer::noteFrame(bool worked) {
 }
 
 Capabilities NativeDxrRenderer::capabilities() const {
-    // Honest for the backend as it stands (M5.8): the opaque and layered passes draw textured,
-    // light-mapped surfaces, the sky, the painted terrain and the UI sprites, and the sun's shadows
-    // come from ray-traced visibility (sunShadows, in the lighting state's Sun Shadows at Realistic
-    // mode). Sim/object projected shadow pictures, skinning, environment cubes, reflections, kept
-    // frames and block textures are still missing, so those features stay off. SDL GPU stays default.
+    // Honest capability report (M8-A truthfulness pass): this backend draws the opaque/layered/
+    // blended passes, sky, terrain, neighbourhood passes, water, UI sprites and ray-traced sun/AO/
+    // reflections; it poses skinned geometry on the GPU (dxr_skinned.vert, raster path only — the ray
+    // scene does not yet include deformed geometry, see docs/scope-revision-2026-01-01.md). Projected
+    // Sim/object shadow pictures, off-screen instance pictures (drawInstancesToImage), environment
+    // cube textures (replaced by ray-traced reflections), kept frames, block textures and refill are
+    // still unsupported and stay off. SDL GPU remains the default and reference renderer.
     Capabilities c;
     c.bumpMapping = false;
     c.floorWallNormalMapping = false;
