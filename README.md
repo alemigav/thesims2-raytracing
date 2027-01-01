@@ -2,7 +2,7 @@
 
 **Hardware ray tracing for The Sims 2, built as a NeoTS2-compatible modification.**
 
-[The Sims 2 Ray Tracing [NeoTS2]](https://github.com/alemigav/thesims2-raytracing) adds an opt-in,
+[The Sims 2 Ray Tracing [NeoTS2]](https://github.com/billduhr/thesims2-raytracing) adds an opt-in,
 Windows-native **Direct3D 12 + DXR** renderer to [NeoTS2](https://github.com/Asli-s/NeoTS2), the
 open-source 64-bit engine for The Sims 2. It is an independent modification on top of the NeoTS2
 source tree — not the official NeoTS2 project — and it is **alpha software**: it runs the menu, the
