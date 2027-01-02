@@ -470,3 +470,40 @@ Verification (temporary hooks removed before commit; logs under `build/Release/l
   ground shadow still appears under a specific tree, that tree's leaf material is in another
   category (for example a non-Mask, non-hair blended card that is not in the sun-caster list, or a
   caster with cutoff zero) and its material flags need to be captured from the live scene.
+
+## 15. M8-D — ray-hit material evaluation (2027-01-01)
+
+Implemented in `src/render/dxr/native_dxr_renderer.cpp` and `src/render/shaders/dxr_gi.hlsl`
+(recompiled `prebuilt/shaders/dxr_gi.dxil`):
+
+- **D1 — general ray-hit texture table.** A reserved static range of `kSrvGiMax` = 4096 SRVs in the
+  existing shader-visible heap (`kSrvGiBase`), filled by `Impl::fillGiTextureSrvs` from every
+  uploaded scene image (base maps and normal maps, full resolution). Slots are rewritten only when
+  the scene changes, new images are appended incrementally, or an image texture is replaced. The GI
+  root signature gained descriptor table t12 (`GiTextures[]`) and both AO/reflection ray dispatches
+  bind it. `GiHit` now samples the hit's real base texture through the shared material record's
+  base-image index (`row h.x`) instead of relying on the 512-px cut-out array for colour.
+- **D2 — shared material record in the hit shader.** `GiHit` evaluates `MaterialGpu` rows e..i:
+  material colour × full-res base texture × albedo multiplier; normal map (`h.y`) perturbs the
+  world shading normal through the interpolated vertex tangent frame; emission × texture; diffuse
+  fades with metallic; opacity/cutoff and wall-mask tests stay as before. The visible surface still
+  uses the screen-space colour copy; off-screen/occluded hits use this shading.
+- **D3 — roughness/IOR semantics.** When the sidecar sets roughness or metallic, off-screen hits
+  add a GGX sun specular lobe whose roughness is the sidecar roughness, F0 mixes the dielectric IOR
+  value (`i.w`, default 1.5) with the albedo for metals; the primary reflection ray's roughness
+  cone jitter was already in the G-buffer path. The faithful default (`f=(1,1,1,0)`, `g.w=0`)
+  still evaluates to the previous diffuse + emission result. Transmission (`i.x`) remains a hook
+  for M10; IOR is not used for Fresnel-weighted primary reflection weights and no refraction is
+  implemented — say so in the docs rather than claiming full PBR.
+- **Known limits after this pass:** off-screen hits have no secondary sun shadow ray (screen-space
+  sun mask is used when the hit projects on screen, otherwise sunSeen = 1) and no AO estimate; the
+  specular lobe is sun-only and active only when roughness/metallic is set; normal maps on skinned
+  hits use the bind-pose tangent stream (deformed normals are exact, tangents approximate).
+- **Verification.** Default lot 82 off-screen 1280×800 `--renderer dxr --gpu-debug`
+  (`m8d_shot.png`, `neots2-20270101-224908.log`): new baseline hash
+  `C967410FF70CA6F32CF6F34CF9E8A23C81FE37300038E8A67380A4FB532FBB36`, `0 debug errors,
+  0 debug warnings`. The reflection image changes as expected (textured/lit off-screen hits); no
+  descriptor-range or shader errors under GPU validation. Live N002 lot 10, 1080p, 50 s,
+  unpaused high speed, `--gpu-debug` (`m8d_live`, `neots2-20270101-224929.log`): 3 incremental
+  geometry updates including new images (ray-hit texture table updated incrementally), no D3D12
+  errors, no device loss, no upload-fence timeout.

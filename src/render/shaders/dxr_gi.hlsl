@@ -18,7 +18,7 @@
 //    scale: the material's env-cube colour, 1 for a mirror, or the specular weight).
 //
 // Vertex stream: MeshPack's 17 floats per vertex (see dxr_sun.hlsl).
-// Draw table per ray instance (7 float4 rows, written by the renderer):
+// Draw table per ray instance (10 float4 rows, written by the renderer):
 //   a = (firstVertex, firstIndex, uvTile.x, uvTile.y)
 //   b = (uvTile.z, uvTile.w, alphaRef, material colour alpha; alphaRef and alpha carry the T20 PBR opacity/cutoff overrides)
 //   c = (cut-out slice + 1, wall-mask slice + 1, flags, hair flag)
@@ -32,12 +32,18 @@
 //   e = (material colour rgb, 0)
 //   f = (T20 PBR albedo multiplier rgb, metallic)
 //   g = (T20 emission coefficient rgb, roughness)
+//   h = (base texture image index, normal texture image index, mask image index, alpha mode)
+//   i = (transmission hook, emission scale, effective alpha cutoff, IOR)
+//   j = (first deformed skinned vertex slot, -1: static)
 
 RaytracingAccelerationStructure SceneBVH : register(t0, space0);
 StructuredBuffer<float> Vertices : register(t1, space0);
 StructuredBuffer<uint> Indices : register(t2, space0);
 Texture2D<float> DepthTexture : register(t3, space0);
 Texture2DArray<float4> CutoutTextures : register(t4, space0);
+// M8-D: the scene's image textures (base maps and normal maps), one SRV per scene image, indexed by
+// the shared material record's image indices (rows h). The root signature binds 4096 descriptors.
+Texture2D<float4> GiTextures[] : register(t12, space0);
 StructuredBuffer<float4> Draws : register(t5, space0);
 StructuredBuffer<float> SkinnedVertices : register(t11, space0);  // M8-B: interleaved deformed pos+normal (6 floats per vertex)
 Texture2D<float4> GbufferTexture : register(t6, space0);  // xyz: world normal, w: 1 when reflective
@@ -461,6 +467,14 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
     } else if (opaque && least > 0.0) {
         opaque = b.w * alphaIn >= least;
     }
+    // M8-D: sample the hit's real base texture from the ray-hit table at full resolution. The
+    // cut-out array above stays the mask test (it may be a resampled copy); this is the colour.
+    if (h.x >= 0.0) {
+        const uint bi = (uint)(h.x + 0.5);
+        if (bi < 4096u) {
+            texRgb = GiTextures[NonUniformResourceIndex(bi)].SampleLevel(linearWrap, uv, 0).rgb;
+        }
+    }
     p.normalT = float4(0.0, 0.0, 0.0, RayTCurrent());
     if (!opaque) {
         p.opaque = 0u;
@@ -494,9 +508,33 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
         p.colour = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    // Flat shading fallback for an off-screen or occluded hit: the material's colour times its
-    // texture where the cut-out array carries it, times the sun (facing, and the frame's sun mask
-    // where the hit projects on screen) and the ambient light.
+    // M8-D: ray-hit material evaluation for an off-screen or occluded hit. The shared material
+    // record (rows e..i) supplies colour, albedo multiplier, metallic, emission, roughness and IOR;
+    // the base map comes from the full-resolution ray-hit texture table and the normal map perturbs
+    // the interpolated world normal through the vertex tangent frame.
+    float3 shadingN = nWorld;
+    if (h.y >= 0.0) {
+        const uint ni = (uint)(h.y + 0.5);
+        if (ni < 4096u) {
+            const float3 nm = GiTextures[NonUniformResourceIndex(ni)].SampleLevel(linearWrap, uv, 0).xyz * 2.0 - 1.0;
+            const float3 t0 = float3(Vertices[i0 * 17 + 14], Vertices[i0 * 17 + 15], Vertices[i0 * 17 + 16]);
+            const float3 t1 = float3(Vertices[i1 * 17 + 14], Vertices[i1 * 17 + 15], Vertices[i1 * 17 + 16]);
+            const float3 t2 = float3(Vertices[i2 * 17 + 14], Vertices[i2 * 17 + 15], Vertices[i2 * 17 + 16]);
+            const float3 tObj = t0 * w0 + t1 * w1 + t2 * w2;
+            float3 tWorld = mul(ObjectToWorld3x4(), float4(tObj, 0.0)).xyz;
+            tWorld -= nWorld * dot(nWorld, tWorld);
+            const float tl = dot(tWorld, tWorld);
+            if (tl > 1e-10) {
+                tWorld *= rsqrt(tl);
+                const float3 bWorld = cross(tWorld, nWorld);
+                shadingN = normalize(tWorld * nm.x + bWorld * nm.y + nWorld * nm.z);
+            }
+        }
+    }
+    // Two-sided: the shading normal faces the side the ray arrived from.
+    if (dot(shadingN, WorldRayDirection()) > 0.0) {
+        shadingN = -shadingN;
+    }
     const float3 hitPos = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
     float sunSeen = 1.0;
     if (sunExtra.x > 0.5) {
@@ -508,12 +546,37 @@ void GiHit(inout GiPayload p, in BuiltInTriangleIntersectionAttributes attr) {
             }
         }
     }
-    const float facing = abs(dot(nWorld, normalize(sunDirection.xyz)));  // two-sided, as the fallback light is
+    const float3 L = normalize(sunDirection.xyz);
+    const float facing = saturate(abs(dot(shadingN, L)));  // two-sided, as the fallback light is
     p.opaque = 1u;
-    // T20 (M7): per-hit material from the draw table's PBR rows. Faithful defaults are f = (1,1,1,0)
-    // and g = (material emissive, 0), so the lit term is the same albedo as before and g adds the
-    // material's own emission (an emissive surface seen off-screen now glows in a reflection too).
-    const float3 albedo = e.rgb * texRgb * f.rgb * (1.0 - saturate(f.w));
+    // Faithful defaults are f = (1,1,1,0), g = (material emissive, 0), i.w = 1.5: albedo and emission
+    // are the same as before; metallic fades diffuse into F0, roughness/metallic drive the GGX sun
+    // lobe, and i.w sets the dielectric F0. Transmission (i.x) remains a hook for M10.
+    const float3 baseAlbedo = e.rgb * texRgb * f.rgb;
+    const float metal = saturate(f.w);
+    const float3 diffuse = baseAlbedo * (1.0 - metal);
     const float3 emitted = max(g.rgb, 0.0) * texRgb;
-    p.colour = float4(albedo * (ambient.rgb + sunColor.rgb * facing * sunSeen) + emitted, 1.0);
+    float3 lit = diffuse * (ambient.rgb + sunColor.rgb * facing * sunSeen) + emitted;
+    const float rough = saturate(g.w);
+    if (metal > 0.0 || rough > 0.0) {
+        const float3 V = -normalize(WorldRayDirection());
+        const float NdotL = saturate(dot(shadingN, L));
+        const float NdotV = max(saturate(dot(shadingN, V)), 0.05);
+        if (NdotL > 0.0) {
+            const float3 H = normalize(L + V);
+            const float NdotH = saturate(dot(shadingN, H));
+            const float VdotH = saturate(dot(V, H));
+            const float a = max(rough * rough, 0.002);
+            const float a2 = a * a;
+            const float dd = NdotH * NdotH * (a2 - 1.0) + 1.0;
+            const float D = a2 / max(3.14159265 * dd * dd, 1e-7);
+            const float k = a * 0.5;
+            const float G = (NdotL / (NdotL * (1.0 - k) + k)) * (NdotV / (NdotV * (1.0 - k) + k));
+            const float f0d = (i.w - 1.0) / (i.w + 1.0);
+            const float3 F0 = lerp(float3(f0d * f0d, f0d * f0d, f0d * f0d), baseAlbedo, metal);
+            const float3 F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+            lit += D * G * F / max(4.0 * NdotL * NdotV, 1e-4) * NdotL * sunColor.rgb * sunSeen;
+        }
+    }
+    p.colour = float4(lit, 1.0);
 }

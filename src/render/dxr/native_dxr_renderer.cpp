@@ -153,7 +153,11 @@ constexpr UINT kSrvAoHistPrev = 0, kSrvAoHistOut = 1;
 constexpr UINT kSrvRoads = 21;
 // P0.3: the sun-visibility history descriptors (previous frame's history SRV, this frame's UAV).
 constexpr UINT kSrvSunHistPrev = 24, kSrvSunHistOut = 25;
-constexpr UINT kSrvDynamicBase = 26;
+// M8-D: the GI ray-hit shader's texture table. Scene images (base maps, normal maps) get one SRV
+// each in this reserved static region; GiHit indexes it with the shared material record's image
+// indices, so off-screen and occluded reflection hits sample the real GPU textures at full size.
+constexpr UINT kSrvGiBase = 26, kSrvGiMax = 4096;
+constexpr UINT kSrvDynamicBase = kSrvGiBase + kSrvGiMax;
 constexpr UINT kGiComposeTextures = 3;  // G-buffer, G-buffer scale and reflection: one table
 constexpr UINT kSrvPerDraw = 4;      // base texture, light map, normal map, wall mask
 constexpr UINT kDrawBaseCount = 3;   // the base, light map and normal map share a table and the sampler pair
@@ -681,6 +685,9 @@ struct NativeDxrRenderer::Impl {
     // T18 lean: per dynamic descriptor slot, the texture last written there, so unchanged per-draw
     // descriptors are not rewritten every frame (cleared when the heap is replaced or a scene loads).
     std::vector<const ID3D12Resource*> srvCache;
+    // M8-D: the ray-hit texture table (kSrvGiBase + image index) and the last texture written per slot.
+    std::vector<const ID3D12Resource*> giTextureCache;
+    const SceneState* giTextureState = nullptr;
 
     // T19: neighborhood roads and lot imposters (the game's road and imposter shaders).
     ComPtr<ID3D12RootSignature> roadRootSignature, imposterRootSignature;
@@ -2575,6 +2582,27 @@ struct NativeDxrRenderer::Impl {
         }
     }
 
+    // M8-D: writes SRVs for the scene's images into the GI ray-hit texture table. Runs before the
+    // ray passes; only slots whose texture changed (new scene, new image, replaced image) are rewritten.
+    void fillGiTextureSrvs(const NativeDxrRenderer* r) {
+        const SceneState* s = r != nullptr ? r->scene_.get() : nullptr;
+        if (s == nullptr || !srvHeap || whiteTexture == nullptr) {
+            return;
+        }
+        const std::size_t count = std::min<std::size_t>(s->images.size(), kSrvGiMax);
+        if (giTextureState != s || giTextureCache.size() != count) {
+            giTextureState = s;
+            giTextureCache.assign(count, nullptr);
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            ID3D12Resource* tex = s->images[i] ? s->images[i].Get() : whiteTexture.Get();
+            if (giTextureCache[i] != tex) {
+                device->CreateShaderResourceView(tex, nullptr, srvCpu(kSrvGiBase + static_cast<UINT>(i)));
+                giTextureCache[i] = tex;
+            }
+        }
+    }
+
     // Room for `needed` CBV/SRV/UAV descriptors; replaces the shader-visible heap (and rewrites the
     // static descriptors) when a frame holds more draws than any before it.
     bool ensureSrvCapacity(const NativeDxrRenderer& r, UINT needed) {
@@ -2604,6 +2632,8 @@ struct NativeDxrRenderer::Impl {
         srvCapacity = capacity;
         srvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         srvCache.clear();
+        giTextureState = nullptr;
+        giTextureCache.clear();
         fillStaticSrvs(&r);
         return true;
     }
@@ -2846,7 +2876,8 @@ struct NativeDxrRenderer::Impl {
         aoHistOutRange.NumDescriptors = 1;
         aoHistOutRange.BaseShaderRegister = 2;  // u2: this frame's accumulated AO history
         aoHistOutRange.RegisterSpace = 0;
-        D3D12_ROOT_PARAMETER params[16]{};
+        D3D12_DESCRIPTOR_RANGE giTexRange = srvRange(12, kSrvGiMax);  // M8-D: scene image table (t12)
+        D3D12_ROOT_PARAMETER params[17]{};
         // The constants are a root CBV (b1) to a small upload buffer (a 256-byte root-constant block
         // plus four root SRVs and eight tables would exceed the 64-unit root signature limit).
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -2879,6 +2910,10 @@ struct NativeDxrRenderer::Impl {
         params[15].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[15].Descriptor = {11, 0};
         params[15].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        // M8-D: the scene's image textures for ray-hit base/normal map sampling.
+        params[16].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[16].DescriptorTable = {1, &giTexRange};
+        params[16].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -2895,7 +2930,7 @@ struct NativeDxrRenderer::Impl {
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samplers[1].ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC rs{};
-        rs.NumParameters = 16;
+        rs.NumParameters = 17;
         rs.pParameters = params;
         rs.NumStaticSamplers = 2;
         rs.pStaticSamplers = samplers;
@@ -4488,6 +4523,7 @@ struct NativeDxrRenderer::Impl {
             cmd->SetComputeRootDescriptorTable(13, srvGpu(kSrvAoHistPrev));
             cmd->SetComputeRootDescriptorTable(14, srvGpu(kSrvAoHistOut));
             cmd->SetComputeRootShaderResourceView(15, (skinnedRayPositions ? skinnedRayPositions : jointGpuBuffer)->GetGPUVirtualAddress());
+            cmd->SetComputeRootDescriptorTable(16, srvGpu(kSrvGiBase));
             const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
             D3D12_DISPATCH_RAYS_DESC gr{};
             gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -4640,6 +4676,7 @@ struct NativeDxrRenderer::Impl {
         cmd->SetComputeRootDescriptorTable(13, srvGpu(kSrvAoHistPrev));
         cmd->SetComputeRootDescriptorTable(14, srvGpu(kSrvAoHistOut));
             cmd->SetComputeRootShaderResourceView(15, (skinnedRayPositions ? skinnedRayPositions : jointGpuBuffer)->GetGPUVirtualAddress());
+            cmd->SetComputeRootDescriptorTable(16, srvGpu(kSrvGiBase));
         const D3D12_GPU_VIRTUAL_ADDRESS gva = giShaderTable->GetGPUVirtualAddress();
         D3D12_DISPATCH_RAYS_DESC gr{};
         gr.RayGenerationShaderRecord = {gva, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -6578,6 +6615,9 @@ struct NativeDxrRenderer::Impl {
             // T19: this frame's lot imposter texture descriptors sit right after the dynamic slots.
             const UINT imposterSrvBase = dynamicNeeded;
             const bool srvOk = ensureSrvCapacity(r, dynamicNeeded + imposterSlots);
+            if (srvOk) {
+                fillGiTextureSrvs(&r);  // M8-D: keep the ray-hit texture table current
+            }
             if (srvOk && imposterSlots > 0) {
                 for (UINT i = 0; i < imposterSlots; ++i) {
                     ID3D12Resource* tex = r.scene_->imposterTextures[i] ? r.scene_->imposterTextures[i].Get() : whiteTexture.Get();
