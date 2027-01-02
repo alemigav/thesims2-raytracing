@@ -7715,6 +7715,7 @@ struct NativeDxrRenderer::Impl {
 
 NativeDxrRenderer::NativeDxrRenderer(platform::Window& window, const std::filesystem::path& shaderFolder)
     : impl_(std::make_unique<Impl>()) {
+    shadowOptions_.groups = false;  // fallback shadow-group proxies are not drawn under ray-traced sun/AO
     const std::uint64_t started = platform::ticksNs();
     try {
         impl_->init(window, shaderFolder);
@@ -8068,6 +8069,22 @@ void NativeDxrRenderer::setTerrainLightMap(const scene::Image& lightMap) {
 void NativeDxrRenderer::setNeighborhoodSky(const std::vector<scene::Image>& faces) {
     if (impl_) {
         impl_->setSkyCube(faces);
+    }
+}
+
+void NativeDxrRenderer::setShadowOptions(const scene::objectshadow::Options& options) {
+    // M8-F / tree-shadow caveat: models' shadow groups are the game's fallback blob proxies, meant
+    // to be drawn as dark geometry only when no projected/ray-traced shadow system replaces them.
+    // Under the native DXR renderer they were showing up as dark squares under objects and trees;
+    // keep them hidden and let the ray-traced sun/AO do the shadowing. Log once when the game asks
+    // for them so the suppression is visible in bug reports.
+    const bool wanted = options.groups;
+    scene::objectshadow::Options adjusted = options;
+    adjusted.groups = false;
+    RendererState::setShadowOptions(adjusted);
+    if (wanted && !shadowProxyLogged_) {
+        shadowProxyLogged_ = true;
+        diag::info("dxr: hiding the game's fallback shadow-group proxy meshes; ray-traced sun/AO shadows replace them");
     }
 }
 

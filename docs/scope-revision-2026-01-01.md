@@ -541,3 +541,29 @@ Verification:
 
 Remaining M8 items: M8-E temporal denoising/motion vectors, M8-C/C4 frame ring, M8-F projected
 shadows / F2–F3 remainder, and the tree-shadow caveat for non-blended-hair caster materials.
+
+## 17. Tree-shadow caveat — fallback shadow-group proxies hidden (2027-01-01)
+
+Root cause found for the black squares under trees: they were the game's fallback **shadow-group
+proxy meshes** (flat dark blob geometry the models carry for the game's projected-shadow system,
+e.g. `groundshadow` groups). `FramePlan::collectDraws` falls back to those primitives when the
+renderer reports `projectedShadows=false` and `shadowOptions_.groups` is on. The native DXR
+renderer draws ray-traced sun/AO shadows instead, so these proxies appeared as dark rectangles on
+the ground.
+
+- `NativeDxrRenderer::setShadowOptions` now forces `groups = false` and stores the adjusted
+  options, and the constructor starts with `shadowOptions_.groups = false`. The first time the game
+  asks for shadow groups, the renderer logs `dxr: hiding the game's fallback shadow-group proxy
+  meshes; ray-traced sun/AO shadows replace them`. They were already excluded from the ray casters
+  (`eachCaster` skips `p.shadowGroup`).
+- Verification: default lot 82 off-screen `--renderer dxr --gpu-debug` (`step1_shot.png`,
+  `neots2-20270101-232602.log`) now draws **4035 scene draws / 962,257 triangles** instead of
+  4606 / 964,812 — 571 shadow-group proxy draws and 2,555 proxy triangles removed — with the
+  rendered image intact (ray-traced shadows still present), `0 debug errors, 0 debug warnings`.
+  New baseline hash `8CF96B72A51BE8855D2F12A87C6AED5D15360C18EABCF6A863BF9A729B58CF75`.
+- Live N002 lot 10, 1920×1080, 42 s, unpaused high speed, `--gpu-debug`
+  (`neots2-20270101-232634.log`): suppression logged once, household portraits still render, no
+  D3D12 errors, no device loss.
+- Note: this removes the proxy squares under the ray-traced renderer. Projected shadow pictures
+  (the game's own shadow maps, M8-F/F2) remain unimplemented; a tree leaf material that is not
+  admitted as a sun caster still casts no ray-traced shadow (rather than a square).
