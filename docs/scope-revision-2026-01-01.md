@@ -507,3 +507,37 @@ Implemented in `src/render/dxr/native_dxr_renderer.cpp` and `src/render/shaders/
   unpaused high speed, `--gpu-debug` (`m8d_live`, `neots2-20270101-224929.log`): 3 incremental
   geometry updates including new images (ray-hit texture table updated incrementally), no D3D12
   errors, no device loss, no upload-fence timeout.
+
+## 16. M8-F first pass — off-screen instance pictures (2027-01-01)
+
+Implemented in `src/render/dxr/native_dxr_renderer.cpp`:
+
+- **F1 — drawInstancesToImage.** `renderOffscreen` gained an instances-only picture mode. It saves
+  and restores the shared renderer state (`instancesOnly_`, `ownLights_`, `objectLighting_`,
+  `gameAlpha_`), clears the off-screen target to transparent black, and `recordFrame` skips the sky,
+  terrain, lot imposters, roads, water sheet, ray passes and UI sprites for these pictures. The
+  opaque, layers and blended instance lists come from `FramePlan::collectDraws`, which already
+  honours `instancesOnly_`, `visible_`, own lighting and skinned primitives; the skinned pipelines
+  pose Sims with the joint/morph buffer as in normal frames. `capabilities().offscreen` is now
+  true.
+- **Depth descriptor fix.** The off-screen picture depth now has its own DSV slot in the
+  descriptor heap (slot 1); previously every off-screen picture overwrote the window depth's slot,
+  leaving the next presented frame's `ClearDepthStencilView` pointing at a released resource
+  (D3D12 debug error #1042). This was exposed once household portraits started using off-screen
+  pictures.
+- **F2 not done.** `projectedShadows` stays false: the game's projected Sim/object/lamp shadow
+  pictures and street/skirt shadow maps are still not implemented in the native renderer. Effect
+  playback, snow/cel/caustics and the remaining material branches are also unchanged.
+- **F3 partial.** Compatibility matrix rows for off-screen instance pictures and the clean-shot
+  baseline are updated; no automated test exists for drawInstancesToImage beyond the live portrait
+  capture.
+
+Verification:
+
+| Run | Result |
+| --- | --- |
+| Default lot 82 off-screen, `--renderer dxr --gpu-debug` (`m8f_shot.png`, `neots2-20270101-231545.log`) | Hash `C967410F…` unchanged, `0 debug errors, 0 debug warnings`. |
+| Live N002 lot 10, 1920×1080, 48 s, unpaused high speed, `--gpu-debug` (`m8f_live2`, `neots2-20270101-231741.log`) | `household portraits drawn`: 4 instance-only pictures at 256×256, 3–7 scene draws / 2.5k–3.7k triangles each, `sky no, terrain no`; no D3D12 messages, no device loss, no error after the dedicated DSV slot fix. A first run (`neots2-20270101-231600.log`) hit one `ClearDepthStencilView` stale-descriptor debug error before the fix. |
+
+Remaining M8 items: M8-E temporal denoising/motion vectors, M8-C/C4 frame ring, M8-F projected
+shadows / F2–F3 remainder, and the tree-shadow caveat for non-blended-hair caster materials.

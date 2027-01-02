@@ -1177,7 +1177,7 @@ struct NativeDxrRenderer::Impl {
         }
         D3D12_DESCRIPTOR_HEAP_DESC dsvDesc{};
         dsvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-        dsvDesc.NumDescriptors = 1;
+        dsvDesc.NumDescriptors = 2;  // slot 0: window depth; slot 1: the off-screen picture depth (M8-F)
         dsvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         hr = device->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(&dsvHeap));
         if (FAILED(hr)) {
@@ -6524,7 +6524,13 @@ struct NativeDxrRenderer::Impl {
     void recordFrame(NativeDxrRenderer& r, ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE rtv, ID3D12Resource* colour,
                      D3D12_CPU_DESCRIPTOR_HANDLE dsv, ID3D12Resource* depth, UINT w, UINT h, const Camera& camera) {
         (void)updateJointBuffer(r);
-        const float clear[4] = {r.clear_[0], r.clear_[1], r.clear_[2], 1.0f};
+        // M8-F: an instance-only picture (family cloud, portraits, Sim thumbnails) draws just the
+        // shown instances over a transparent clear: no sky, terrain, roads, water sheet, ray passes
+        // or sprites. The game's transient picture state (instancesOnly_/ownLights_/objectLighting_/
+        // gameAlpha_) is set by drawInstancesToImage around this call.
+        const bool pictures = r.instancesOnly_;
+        const float clear[4] = {pictures ? 0.0f : r.clear_[0], pictures ? 0.0f : r.clear_[1], pictures ? 0.0f : r.clear_[2],
+                                pictures ? 0.0f : 1.0f};
         cmd->ClearRenderTargetView(rtv, clear, 0, nullptr);
         cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
         D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<FLOAT>(w), static_cast<FLOAT>(h), 0.0f, 1.0f};
@@ -6534,8 +6540,8 @@ struct NativeDxrRenderer::Impl {
 
         const bool hasScene = scenePipelines[0][0] && r.scene_ && !r.scene_->meshes.empty() && r.scene_->indexBuffer != nullptr;
         stamp(cmd, 0);
-        const bool drawScene3D = hasScene && r.drawScene_ && !r.instancesOnly_;
-        const bool haveSprites = !r.sprites_.empty();
+        const bool drawScene3D = hasScene && (r.drawScene_ || r.instancesOnly_);
+        const bool haveSprites = !pictures && !r.sprites_.empty();
         if (!drawScene3D && !haveSprites) {
             // Nothing to draw: the diagnostic pattern keeps a visible, verifiable image.
             cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
@@ -6566,7 +6572,7 @@ struct NativeDxrRenderer::Impl {
             casters.clear();
             std::optional<SunView> sunView;
             bool sunOn = false;
-            if (sunState && sceneDepthOnly && list4 && r.shadows_.sunLight && camera.orthographic[1] <= camera.orthographic[0]) {
+            if (!pictures && sunState && sceneDepthOnly && list4 && r.shadows_.sunLight && camera.orthographic[1] <= camera.orthographic[0]) {
                 sunView = FramePlan::lotSunView(r, r);
                 if (sunView) {
                     FramePlan::sunCasters(r, r, sunView->clip, casters);
@@ -6574,7 +6580,7 @@ struct NativeDxrRenderer::Impl {
                 }
             }
             r.sunSeen_ = sunOn;
-            if (hasSky && camera.orthographic[1] <= camera.orthographic[0]) {
+            if (!pictures && hasSky && camera.orthographic[1] <= camera.orthographic[0]) {
                 cmd->SetGraphicsRootSignature(skyRootSignature.Get());
                 cmd->SetPipelineState(skyPipeline.Get());
                 const auto sky = skyCamera(view, 1.0f);
@@ -6605,7 +6611,7 @@ struct NativeDxrRenderer::Impl {
             }
             const std::size_t total = opaque.size() + layers.size() + blended.size();
             // T19: the neighborhood water sheet, when the scene has one and the water pipelines exist.
-            const bool sheetOn = r.scene_ && r.scene_->hasWaterSheet && r.scene_->waterSheetVertexBuffer && r.scene_->waterSheetIndexBuffer &&
+            const bool sheetOn = !pictures && r.scene_ && r.scene_->hasWaterSheet && r.scene_->waterSheetVertexBuffer && r.scene_->waterSheetIndexBuffer &&
                                  r.scene_->waterSheetIndexCount > 0 && waterPondPipeline && waterGbufferPipeline;
             const std::size_t drawRows = total + (sheetOn ? 1 : 0);  // the sheet's constants come last
             const bool constantsOk = drawRows == 0 || ensureDrawConstants(drawRows);
@@ -6627,7 +6633,7 @@ struct NativeDxrRenderer::Impl {
             // The ray passes' resources are readied before the draw constants, so the material constants
             // say truthfully whether this frame's mask, AO and reflection textures are there. M6: when
             // sun shadows are off the ray instances are the opaque list's casts (for reflections/AO).
-            const bool giPossible = giState && sceneGbuffer && list4 && camera.orthographic[1] <= camera.orthographic[0];
+            const bool giPossible = !pictures && giState && sceneGbuffer && list4 && camera.orthographic[1] <= camera.orthographic[0];
             bool giOn = false;
             bool raysOk = false;
             if (sunOn || giPossible) {
@@ -6975,7 +6981,7 @@ struct NativeDxrRenderer::Impl {
                 }
                 drawList(opaque, 0);
                 draws = index;
-                if (r.scene_->hasTerrain && r.scene_->terrainIndexCount > 0 && r.scene_->terrainIndexBuffer != nullptr) {
+                if (!pictures && r.scene_->hasTerrain && r.scene_->terrainIndexCount > 0 && r.scene_->terrainIndexBuffer != nullptr) {
                     TerrainUniforms tu = r.scene_->terrainUniforms;
                     if (r.terrainTiles_ > 0) {
                         tu.textureRepeat = r.terrainTiles_;
@@ -7003,12 +7009,12 @@ struct NativeDxrRenderer::Impl {
                 // T19: the neighborhood's lot imposters' ground parts, its roads and its buildings'
                 // imposters, in the SDL renderer's order (terrain, imposters' terrain, roads, then
                 // walls, object slices and roofs), between the terrain and the layers.
-                const bool impostersDrawable = r.impostersShown_ && r.scene_->imposterVertexBuffer && r.scene_->imposterIndexBuffer &&
+                const bool impostersDrawable = !pictures && r.impostersShown_ && r.scene_->imposterVertexBuffer && r.scene_->imposterIndexBuffer &&
                                                !r.scene_->imposterDraws.empty() && imposterSlots > 0;
                 if (impostersDrawable) {
                     drawImposterParts(r, cmd, view.viewProjection, false, imposterSrvBase);
                 }
-                if (r.scene_->hasRoads && r.scene_->roadIndexCount > 0 && r.scene_->roadVertexBuffer && r.scene_->roadTexturesTex) {
+                if (!pictures && r.scene_->hasRoads && r.scene_->roadIndexCount > 0 && r.scene_->roadVertexBuffer && r.scene_->roadTexturesTex) {
                     drawRoads(r, cmd, view.viewProjection, sunOn);
                 }
                 if (impostersDrawable) {
@@ -7359,7 +7365,9 @@ struct NativeDxrRenderer::Impl {
         return true;
     }
 
-    std::optional<scene::Image> renderOffscreen(NativeDxrRenderer& r, UINT w, UINT h, const Camera& camera) {
+    std::optional<scene::Image> renderOffscreen(NativeDxrRenderer& r, UINT w, UINT h, const Camera& camera,
+                                               std::optional<scene::ObjectLighting> lighting = std::nullopt, bool instancesOnly = false,
+                                               bool gameAlpha = false) {
         if (device == nullptr || w == 0 || h == 0 || w > kMaxOffscreen || h > kMaxOffscreen) {
             return std::nullopt;
         }
@@ -7368,6 +7376,27 @@ struct NativeDxrRenderer::Impl {
         }
         if (!waitForGpu()) {
             return std::nullopt;
+        }
+        // M8-F: instance-only pictures temporarily switch the shared renderer state to the game's
+        // picture mode and restore it afterwards, even on failure.
+        struct PictureState {
+            NativeDxrRenderer& r;
+            std::optional<scene::ObjectLighting> oldLighting;
+            bool oldInstances = false, oldOwnLights = false, oldGameAlpha = false;
+            ~PictureState() {
+                r.objectLighting_ = std::move(oldLighting);
+                r.instancesOnly_ = oldInstances;
+                r.ownLights_ = oldOwnLights;
+                r.gameAlpha_ = oldGameAlpha;
+            }
+        } saved{r, r.objectLighting_, r.instancesOnly_, r.ownLights_, r.gameAlpha_};
+        if (instancesOnly) {
+            r.instancesOnly_ = true;
+            r.ownLights_ = lighting.has_value();
+            if (lighting) {
+                r.objectLighting_ = std::move(lighting);
+            }
+            r.gameAlpha_ = gameAlpha;
         }
 
         D3D12_HEAP_PROPERTIES heap{};
@@ -7384,10 +7413,10 @@ struct NativeDxrRenderer::Impl {
         texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         D3D12_CLEAR_VALUE targetClear{};
         targetClear.Format = kFormat;
-        targetClear.Color[0] = r.clear_[0];
-        targetClear.Color[1] = r.clear_[1];
-        targetClear.Color[2] = r.clear_[2];
-        targetClear.Color[3] = 1.0f;
+        targetClear.Color[0] = instancesOnly ? 0.0f : r.clear_[0];
+        targetClear.Color[1] = instancesOnly ? 0.0f : r.clear_[1];
+        targetClear.Color[2] = instancesOnly ? 0.0f : r.clear_[2];
+        targetClear.Color[3] = instancesOnly ? 0.0f : 1.0f;
         ComPtr<ID3D12Resource> target;
         HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COMMON, &targetClear,
                                                      IID_PPV_ARGS(&target));
@@ -7415,7 +7444,8 @@ struct NativeDxrRenderer::Impl {
             diag::error(std::format("dxr: making a {}x{} off-screen depth buffer failed ({})", w, h, hrText(hr)));
             return std::nullopt;
         }
-        const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+        dsv.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);  // own slot: never stale for the window
         device->CreateDepthStencilView(depth.Get(), nullptr, dsv);
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         UINT64 totalBytes = 0;
@@ -7733,7 +7763,7 @@ Capabilities NativeDxrRenderer::capabilities() const {
     c.gpuSkinning = true;  // P0 bug fix: dxr_skinned.vert poses skinned (Sim) scene geometry on the GPU
     c.anisotropic = false;
     c.threadedPrepare = false;
-    c.offscreen = false;
+    c.offscreen = true;  // drawToFile, drawViewToImage and drawInstancesToImage (M8-F)
     c.projectedShadows = false;
     c.sunShadows = true;
     c.maxTextureSize = 0;
@@ -7849,8 +7879,15 @@ std::optional<scene::Image> NativeDxrRenderer::drawViewToImage(const Camera& cam
     return impl_->renderOffscreen(*this, width, height, camera);
 }
 
-std::optional<scene::Image> NativeDxrRenderer::drawInstancesToImage(const Camera&, unsigned, unsigned, std::optional<scene::ObjectLighting>, bool) {
-    return std::nullopt;
+std::optional<scene::Image> NativeDxrRenderer::drawInstancesToImage(const Camera& camera, unsigned width, unsigned height,
+                                                                    std::optional<scene::ObjectLighting> lighting, bool gameAlpha) {
+    if (!impl_ || deviceLost_ || impl_->lost) {
+        return std::nullopt;
+    }
+    // M8-F: family cloud, household portraits, Sim thumbnails, recolour/decor pictures. The shown
+    // instances are drawn over a transparent clear, lit by the given lighting or the scene's own.
+    impl_->flushPendingGeometry(*this, true);
+    return impl_->renderOffscreen(*this, width, height, camera, std::move(lighting), true, gameAlpha);
 }
 
 std::string NativeDxrRenderer::backend() const {
